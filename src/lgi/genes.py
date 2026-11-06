@@ -25,6 +25,7 @@ from pathlib import Path
 import pandas as pd
 
 from lgi.errors import DataContractError
+from lgi.tables import write_tsv
 
 _GENE_ID_COLUMNS = ["taxon_id", "wbgene", "public_name", "sequence_name", "status", "biotype"]
 _WBGENE_PATTERN = re.compile(r"^WBGene\d{8}$")
@@ -531,18 +532,7 @@ def write_gene_mapping(df: pd.DataFrame, path: Path) -> None:
     -----
     Design ref: implementation charter §7.1 and task spec 0a T4.2.
     """
-    output = df.copy()
-    for column in ("renamed", "dead_name_collision", "keep"):
-        output[column] = output[column].map({True: "true", False: "false"})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    output.to_csv(
-        path,
-        sep="\t",
-        index=False,
-        na_rep="",
-        lineterminator="\n",
-        float_format="%.10g",
-    )
+    write_tsv(df, path)
 
 
 def read_gene_mapping(path: Path) -> pd.DataFrame:

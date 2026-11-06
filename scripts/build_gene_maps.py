@@ -16,6 +16,7 @@ from lgi.genes import (
 )
 from lgi.paths import DERIVED_DIR, RAW_DIR
 from lgi.provenance import start_run
+from lgi.tables import write_tsv
 
 if __name__ == "__main__":
     run = start_run("build_gene_maps", {})
@@ -29,14 +30,7 @@ if __name__ == "__main__":
     index = build_name_index(ws290, synonyms)
     output_dir = DERIVED_DIR / "genes"
     output_dir.mkdir(parents=True, exist_ok=True)
-    ws290.sort_values("wbgene").to_csv(
-        output_dir / "ws290_genes.tsv",
-        sep="\t",
-        index=False,
-        na_rep="",
-        lineterminator="\n",
-        float_format="%.10g",
-    )
+    write_tsv(ws290.sort_values("wbgene"), output_dir / "ws290_genes.tsv")
     mappings: dict[str, pd.DataFrame] = {}
     for dataset in ("tintori", "cole", "large"):
         identifiers = read_dataset_gene_list(dataset, RAW_DIR)
@@ -47,14 +41,7 @@ if __name__ == "__main__":
         [summarize_mapping(mappings[dataset], dataset) for dataset in ("tintori", "cole", "large")],
         columns=SUMMARY_COLUMNS,
     )
-    summary.to_csv(
-        output_dir / "mapping_summary.tsv",
-        sep="\t",
-        index=False,
-        na_rep="",
-        lineterminator="\n",
-        float_format="%.10g",
-    )
+    write_tsv(summary, output_dir / "mapping_summary.tsv")
     large_annotations = pd.read_csv(large_path, dtype=str, keep_default_na=False)
     large_short_names = large_annotations.loc[
         large_annotations["elegans_id"] != "NA", "elegans_gene_short_name"

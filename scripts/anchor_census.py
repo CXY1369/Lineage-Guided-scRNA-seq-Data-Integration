@@ -8,6 +8,7 @@ import pandas as pd
 from lgi.anchors import build_units, check_unit, observations, stage_sort_key
 from lgi.paths import DERIVED_DIR
 from lgi.provenance import start_run
+from lgi.tables import write_tsv
 
 
 def _census(rows: list[dict[str, object]]) -> pd.DataFrame:
@@ -62,22 +63,16 @@ if __name__ == "__main__":
     output_paths = []
     for dataset, frame in obs.items():
         path = output_dir / f"observations_{dataset}.tsv"
-        frame.to_csv(
-            path, sep="\t", index=False, na_rep="", lineterminator="\n", float_format="%.10g"
-        )
+        write_tsv(frame, path)
         output_paths.append(path)
     for side_a, side_b in (("tintori", "cole"), ("cole", "large")):
         units = build_units(obs[side_a], obs[side_b])
         rows = [check_unit(unit, obs[side_a], obs[side_b], side_a, side_b) for unit in units]
         unit_path = output_dir / f"units_{side_a}_{side_b}.tsv"
         unit_frame = pd.DataFrame(rows).sort_values("unit_id", ignore_index=True)
-        unit_frame.to_csv(
-            unit_path, sep="\t", index=False, na_rep="", lineterminator="\n", float_format="%.10g"
-        )
+        write_tsv(unit_frame, unit_path)
         census_path = output_dir / f"census_prelim_{side_a}_{side_b}.tsv"
-        _census(rows).to_csv(
-            census_path, sep="\t", index=False, na_rep="", lineterminator="\n", float_format="%.10g"
-        )
+        write_tsv(_census(rows), census_path)
         output_paths.extend([unit_path, census_path])
     for dataset in adata:
         run.add_input(DERIVED_DIR / f"h5ad/{dataset}.h5ad")

@@ -7,6 +7,7 @@ import pandas as pd
 from lgi.ontology import Ontology, read_table_s6
 from lgi.paths import DERIVED_DIR, RAW_DIR
 from lgi.provenance import start_run
+from lgi.tables import write_tsv
 
 if __name__ == "__main__":
     run = start_run("build_ontology", {})
@@ -33,15 +34,7 @@ if __name__ == "__main__":
     frame = pd.DataFrame(rows)
     frame["generation_within_clade"] = frame["generation_within_clade"].astype("Int64")
     frame["n_children"] = frame["n_children"].astype("Int64")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    frame.to_csv(
-        output_path,
-        sep="\t",
-        index=False,
-        na_rep="",
-        lineterminator="\n",
-        float_format="%.10g",
-    )
+    write_tsv(frame, output_path)
     run.add_input(input_path)
     run.add_output(output_path)
     run.finish()

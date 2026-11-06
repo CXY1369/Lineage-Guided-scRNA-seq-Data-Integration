@@ -12,6 +12,7 @@ from lgi.io_tintori import load_tintori
 from lgi.ontology import Ontology, read_table_s6
 from lgi.paths import DERIVED_DIR, RAW_DIR
 from lgi.provenance import start_run
+from lgi.tables import write_tsv
 
 if __name__ == "__main__":
     run = start_run("build_h5ad", {})
@@ -48,14 +49,7 @@ if __name__ == "__main__":
         h5ad_path = output_dir / f"{dataset}.h5ad"
         exclusion_path = output_dir / f"{dataset}_excluded.tsv"
         adata.write_h5ad(h5ad_path, compression="gzip")
-        exclusions.to_csv(
-            exclusion_path,
-            sep="\t",
-            index=False,
-            na_rep="",
-            lineterminator="\n",
-            float_format="%.10g",
-        )
+        write_tsv(exclusions, exclusion_path)
         loaded = anndata.read_h5ad(h5ad_path)
         validate_adata(loaded, dataset)
         run.add_output(h5ad_path)

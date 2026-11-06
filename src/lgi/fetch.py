@@ -15,7 +15,6 @@ Task spec 0a T1.1–T1.4.
 
 from __future__ import annotations
 
-import csv
 import http.client
 import shutil
 import time
@@ -27,9 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import pandas as pd
+
 from lgi.errors import ChecksumError, DataContractError
 from lgi.io_tintori import parse_sample_name, read_table_s1
 from lgi.provenance import sha256_file
+from lgi.tables import write_tsv
 
 
 @dataclass(frozen=True)
@@ -357,13 +359,10 @@ def write_raw_manifest(results: Sequence[FetchResult], path: Path) -> None:
             }
         )
     rows.sort(key=lambda row: row["dest"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=["source_id", "dest", "origin", "n_bytes", "sha256", "action"],
-            delimiter="\t",
-            lineterminator="\n",
-        )
-        writer.writeheader()
-        writer.writerows(rows)
+    write_tsv(
+        pd.DataFrame(
+            rows,
+            columns=["source_id", "dest", "origin", "n_bytes", "sha256", "action"],
+        ),
+        path,
+    )
