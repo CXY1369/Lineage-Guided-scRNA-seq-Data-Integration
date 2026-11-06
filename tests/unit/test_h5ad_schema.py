@@ -16,6 +16,7 @@ from lgi.h5ad_schema import (
     to_categorical_text,
     validate_adata,
 )
+from lgi.provenance import h5ad_provenance
 
 
 def _valid_adata() -> anndata.AnnData:
@@ -56,6 +57,17 @@ def _valid_adata() -> anndata.AnnData:
 def test_valid_adata_schema_and_write_round_trip(tmp_path: Path) -> None:
     """Check schema validation and deterministic h5ad content equality (T5.6)."""
     first = _valid_adata()
+    raw_dir = tmp_path / "raw"
+    first_input = raw_dir / "first.txt"
+    second_input = raw_dir / "nested" / "second.txt"
+    raw_dir.mkdir()
+    second_input.parent.mkdir()
+    first_input.write_text("first\n", encoding="utf-8")
+    second_input.write_text("second\n", encoding="utf-8")
+    provenance = h5ad_provenance(raw_dir, [first_input, second_input])
+    expected_paths = [str(value) for value in provenance["input_paths"]]
+    expected_hashes = [str(value) for value in provenance["input_sha256"]]
+    first.uns["provenance"] = provenance
     validate_adata(first, "test")
     path_a = tmp_path / "a.h5ad"
     path_b = tmp_path / "b.h5ad"
@@ -64,6 +76,8 @@ def test_valid_adata_schema_and_write_round_trip(tmp_path: Path) -> None:
 
     loaded = anndata.read_h5ad(path_a)
     validate_adata(loaded, "test")
+    assert [str(value) for value in loaded.uns["provenance"]["input_paths"]] == expected_paths
+    assert [str(value) for value in loaded.uns["provenance"]["input_sha256"]] == expected_hashes
     assert adata_content_equal(path_a, path_b)
 
 
