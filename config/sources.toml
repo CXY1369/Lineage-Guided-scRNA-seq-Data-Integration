@@ -1,0 +1,90 @@
+[[source]]
+id = "large_cell_annotations"
+kind = "url"
+url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292756/suppl/GSE292756_cell_annotations.csv.gz"
+dest = "large2025/GSE292756_cell_annotations.csv.gz"
+sha256 = "b03f17bbba76a9dabff77741fea767cb428e8ffbf775907bf6342067e39f3bdd"
+
+[[source]]
+id = "large_gene_annotations"
+kind = "url"
+url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292756/suppl/GSE292756_gene_annotations.csv.gz"
+dest = "large2025/GSE292756_gene_annotations.csv.gz"
+sha256 = "b61a214aa1a283b7c737202636995eec821c1d7692dd6b17dda16cc84481da68"
+
+[[source]]
+id = "large_expression_matrix"
+kind = "url"
+url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE292nnn/GSE292756/suppl/GSE292756_expression_matrix.mtx.gz"
+dest = "large2025/GSE292756_expression_matrix.mtx.gz"
+sha256 = "41d2054fd2e3c8eac91bf119ecf928e65b2a0ad166c503942cfb9e861928263e"
+
+[[source]]
+id = "cole_raw_counts"
+kind = "url"
+url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE83nnn/GSE83523/suppl/GSE83523_CE_blastomeres_rawcounts.txt.gz"
+dest = "cole2024/GSE83523_CE_blastomeres_rawcounts.txt.gz"
+sha256 = "86c8c102c0e24ad84c2e8393218edd6caf6825ee8461238507dc61758cebc201"
+
+[[source]]
+id = "cole_soft"
+kind = "url"
+url = "https://ftp.ncbi.nlm.nih.gov/geo/series/GSE83nnn/GSE83523/soft/GSE83523_family.soft.gz"
+dest = "cole2024/GSE83523_family.soft.gz"
+sha256 = "799a33a0732700cb1a6ce2d4ac1d5307d13742ec070dd35746bdbb6c746da984"
+
+[[source]]
+id = "cole_table_s1"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Cole-Yanai_singleCell/Supplemental Information/Characteristics of the dataset.docx"
+dest = "cole2024/table_s1_characteristics.docx"
+sha256 = "8fe42173e3db2f3e9cc42ab07c3d2be38bd6440c60f544bd787bfe324bbbf41f"
+
+[[source]]
+id = "cole_table_s4"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Cole-Yanai_singleCell/Supplemental Information/Inferred cell states.docx"
+dest = "cole2024/table_s4_inferred_states.docx"
+sha256 = "488940547bcde695333cd0b41bf628620b9ad54852448c85d07f56880c3520df"
+
+[[source]]
+id = "cole_table_s5"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Cole-Yanai_singleCell/Supplemental Information/Cell state assignments.xlsx"
+dest = "cole2024/table_s5_state_assignments.xlsx"
+sha256 = "b2e8a7887cafcaa7b20fb7dc6d27f2deb5aab7d258a212ba521b65ed21614078"
+
+[[source]]
+id = "cole_literature_markers"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Cole-Yanai_singleCell/Supplemental Information/Gene markers from the literature.docx"
+dest = "cole2024/literature_markers.docx"
+sha256 = "9d4a5e7789cfd26fcda2a0229c46d52b2702613af842a85cd7fb635543b1012d"
+
+[[source]]
+id = "tintori_table_s1"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Tintori_singleCell/Supplemtal Infomation/Table S1 Summary of All 219 Samples Sequenced Related to Experimental Procedures.xls"
+dest = "tintori2016/table_s1_samples.xls"
+sha256 = "2a503ccfab008be29c855f7e6bfacebb33526263f82545f3aabd739d222c0f6c"
+
+[[source]]
+id = "packer_table_s6"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/Source Data and Reference Papers/Packer_Murray_singleCell/Supplemental Information/NIHMS1604359-supplement-Table_s1_to_s6_s9_s12_s13_s15_s16.xlsx"
+dest = "packer2019/tables_s1_s6_s9_s12_s13_s15_s16.xlsx"
+sha256 = "2fa8428f2aaadffdb78179743b76a8a3fd78e07d6b70c864de67b374273c3272"
+
+[[source]]
+id = "ws290_gene_ids"
+kind = "url"
+url = "https://ftp.ebi.ac.uk/pub/databases/wormbase/releases/WS290/species/c_elegans/PRJNA13758/annotation/c_elegans.PRJNA13758.WS290.geneIDs.txt.gz"
+dest = "wormbase/c_elegans.PRJNA13758.WS290.geneIDs.txt.gz"
+sha256 = "228be04f8bf51185d3c4f7f7cac6a679d5bef373206586416ed5a9a52acf5760"
+
+[[source]]
+id = "ws290_gene_product_info"
+kind = "url"
+url = "https://ftp.ebi.ac.uk/pub/databases/wormbase/releases/WS290/species/c_elegans/PRJNA13758/annotation/c_elegans.PRJNA13758.WS290.gene_product_info.gpi2.gz"
+dest = "wormbase/c_elegans.PRJNA13758.WS290.gene_product_info.gpi2.gz"
+sha256 = "d30315451c2ea3c91933174be0806690448927b1e165b7790280dd8de850856c"
