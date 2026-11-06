@@ -228,8 +228,10 @@ def read_mtx_columns(
 
     Notes
     -----
-    Design ref: task spec 0a T5.4. The coordinate stream is never loaded as a whole; explicit
-    zeros are accepted, counted, then eliminated after duplicate checking.
+    Design ref: task spec 0a T5.4. This helper accepts any positive MatrixMarket dimensions;
+    ``load_large`` enforces the fixed Large dimensions before calling it. The coordinate stream
+    is never loaded as a whole; explicit zeros are accepted, counted, then eliminated after
+    duplicate checking.
     """
     header = read_mtx_header(path)
     if any(value <= 0 for value in header):
@@ -364,7 +366,8 @@ def load_large(
     Notes
     -----
     Design ref: v0.5 §1 F2, §2.1 and task spec 0a T5.4–T5.7. The 1.1 GB matrix is read
-    only through :func:`read_mtx_columns`.
+    only through :func:`read_mtx_columns`; its fixed header dimensions are checked before the
+    generic streaming helper is called.
     """
     cell_path = raw_dir / "large2025/GSE292756_cell_annotations.csv.gz"
     gene_path = raw_dir / "large2025/GSE292756_gene_annotations.csv.gz"
