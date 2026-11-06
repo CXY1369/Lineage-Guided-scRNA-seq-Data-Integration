@@ -138,8 +138,7 @@ def read_rpkm_file(path: Path) -> pd.DataFrame:
             path,
             sep="\t",
             header=None,
-            names=["gene", "reads", "length", "rpkm"],
-            dtype={"gene": str, "reads": str, "length": str, "rpkm": str},
+            dtype=str,
             keep_default_na=False,
         )
     except (ValueError, pd.errors.ParserError) as error:
@@ -148,6 +147,7 @@ def read_rpkm_file(path: Path) -> pd.DataFrame:
         raise DataContractError(
             f"Tintori RPKM file has {frame.shape[1]} columns, expected 4: {path}"
         )
+    frame.columns = ["gene", "reads", "length", "rpkm"]
     if frame["gene"].duplicated().any():
         raise DataContractError(f"Tintori RPKM file has duplicate genes: {path}")
     try:
