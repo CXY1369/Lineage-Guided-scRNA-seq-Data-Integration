@@ -15,6 +15,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 .pytest_cache/
+.ruff_cache/
 
 # OS
 .DS_Store
