@@ -14,6 +14,7 @@ from lgi.genes import (
     map_dataset_genes,
     map_identifier,
     read_gene_mapping,
+    read_ws290_gene_ids,
     read_ws290_synonyms,
     summarize_mapping,
     write_gene_mapping,
@@ -77,6 +78,46 @@ def test_first_matching_index_wins_over_later_unique_index() -> None:
     result = map_identifier("hit", index)
 
     assert (result.rule, result.reason) == ("public", "ambiguous")
+
+
+def test_dead_name_collision_is_recorded_for_synonym_mapping() -> None:
+    """Check that a live synonym matching a dead name is marked for review (T4.4)."""
+    index = _index()
+    index = NameIndex(
+        **{**index.__dict__, "dead_names": {"syn": frozenset({"WBGene00000003"})}}
+    )
+
+    result = map_identifier("syn", index)
+
+    assert result.wbgene == "WBGene00000001"
+    assert result.dead_name_collision is True
+
+
+def test_duplicate_target_priority_prefers_sequence_over_synonym() -> None:
+    """Check duplicate-target priority when no identifier equals ws290_name (T4.4)."""
+    index = _index()
+    index = NameIndex(
+        **{
+            **index.__dict__,
+            "ws290_name": {**index.ws290_name, "WBGene00000001": "canonical"},
+        }
+    )
+
+    frame = map_dataset_genes(["syn", "SEQ1"], index)
+
+    assert bool(frame.loc[1, "keep"])
+    assert frame.loc[0, "reason"] == "duplicate_target"
+
+
+def test_read_ws290_gene_ids_falls_back_to_sequence_name(tmp_path: Path) -> None:
+    """Check ws290_name uses sequence_name when public_name is empty (T4.1)."""
+    path = tmp_path / "geneIDs.txt.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        handle.write("6239,WBGene00000001,,SEQ1,Live,protein\n")
+
+    result = read_ws290_gene_ids(path)
+
+    assert result.loc[0, "ws290_name"] == "SEQ1"
 
 
 def test_duplicate_target_priority_and_round_trip(tmp_path) -> None:
