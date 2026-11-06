@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import gzip
+from pathlib import Path
+
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
@@ -11,6 +14,7 @@ from lgi.genes import (
     map_dataset_genes,
     map_identifier,
     read_gene_mapping,
+    read_ws290_synonyms,
     summarize_mapping,
     write_gene_mapping,
 )
@@ -87,3 +91,20 @@ def test_duplicate_target_priority_and_round_trip(tmp_path) -> None:
     write_gene_mapping(frame, path)
     assert_frame_equal(read_gene_mapping(path), frame)
     assert summarize_mapping(frame, "test")["n_rows"] == 4
+
+
+def test_read_ws290_synonyms_skips_non_gene_object_ids(tmp_path: Path) -> None:
+    """Check that valid transcript rows are ignored before object-ID validation (T4.1)."""
+    path = tmp_path / "gene_product_info.gpi2.gz"
+    transcript = "\t".join(
+        ["WB:2L52.1a", "x", "x", "transcript_name", "transcript", "x", "x", "x", "x", "x", "x"]
+    )
+    gene = "\t".join(
+        ["WB:WBGene00000001", "x", "x", "synonym", "gene", "x", "x", "x", "x", "x", "x"]
+    )
+    with gzip.open(path, "wt", encoding="utf-8") as handle:
+        handle.write(f"{transcript}\n{gene}\n")
+
+    result = read_ws290_synonyms(path)
+
+    assert result.to_dict("records") == [{"wbgene": "WBGene00000001", "synonym": "synonym"}]

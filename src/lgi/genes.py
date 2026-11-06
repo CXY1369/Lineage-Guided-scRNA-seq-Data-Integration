@@ -114,12 +114,12 @@ def read_ws290_synonyms(path: Path) -> pd.DataFrame:
                 raise DataContractError(
                     f"GPI2 line {line_number} has {len(fields)} fields, expected 11: {path}"
                 )
+            if fields[4] != "gene":
+                continue
             if not fields[0].startswith("WB:WBGene"):
                 raise DataContractError(
                     f"GPI2 line {line_number} has invalid object ID {fields[0]!r}: {path}"
                 )
-            if fields[4] != "gene":
-                continue
             wbgene = fields[0][3:]
             for synonym in fields[3].split("|"):
                 synonym = synonym.strip()
