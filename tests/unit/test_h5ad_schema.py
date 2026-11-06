@@ -68,7 +68,8 @@ def test_valid_adata_schema_and_write_round_trip(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "failure", ["missing", "dtype", "dataset", "obs_names", "var_names", "x", "extra"]
+    "failure",
+    ["missing", "dtype", "dataset", "obs_names", "var_names", "x", "extra", "extra_text"],
 )
 def test_validate_adata_rejects_each_contract_failure(failure: str) -> None:
     """Check each major schema validation failure has a DataContractError (T5.6)."""
@@ -85,6 +86,10 @@ def test_validate_adata_rejects_each_contract_failure(failure: str) -> None:
         adata.var_names = ["bad", "WBGene00000002"]
     elif failure == "x":
         adata.X = sp.csr_matrix(np.array([[1, -1], [0, 2]], dtype=np.int64))
+    elif failure == "extra_text":
+        adata.obs["test_text"] = pd.Series(
+            ["x", "y"], index=adata.obs.index, dtype="string"
+        )
     else:
         adata.obs["unexpected"] = to_categorical_text(["x", "x"])
 

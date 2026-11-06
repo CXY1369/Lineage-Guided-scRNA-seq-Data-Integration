@@ -278,7 +278,11 @@ def load_tintori(
     extras = {
         column
         for column in obs.columns
-        if column.startswith("tintori_") and obs[column].dtype == object
+        if column.startswith("tintori_")
+        and (
+            pd.api.types.is_string_dtype(obs[column])
+            or pd.api.types.is_object_dtype(obs[column])
+        )
     }
     obs = _categorize(obs, common_text | extras)
     var = pd.DataFrame(

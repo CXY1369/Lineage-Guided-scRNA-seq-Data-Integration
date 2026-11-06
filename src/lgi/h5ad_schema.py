@@ -140,6 +140,17 @@ def validate_adata(adata: anndata.AnnData, dataset: str) -> None:
     for column in adata.var.columns:
         if column not in COMMON_VAR_COLUMNS and not column.startswith(prefix):
             raise DataContractError(f"var extra column {column!r} lacks prefix {prefix!r}")
+    for frame, common, location in (
+        (adata.obs, COMMON_OBS_COLUMNS, "obs"),
+        (adata.var, COMMON_VAR_COLUMNS, "var"),
+    ):
+        for column, series in frame.items():
+            if column in common:
+                continue
+            dtype = series.dtype
+            if pd.api.types.is_numeric_dtype(dtype) or pd.api.types.is_bool_dtype(dtype):
+                continue
+            _check_dtype(series, "category", f"{location}[{column!r}]")
 
 
 def _sparse_equal(left: sp.spmatrix, right: sp.spmatrix) -> bool:
