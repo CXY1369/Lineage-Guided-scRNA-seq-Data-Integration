@@ -83,9 +83,7 @@ def test_first_matching_index_wins_over_later_unique_index() -> None:
 def test_dead_name_collision_is_recorded_for_synonym_mapping() -> None:
     """Check that a live synonym matching a dead name is marked for review (T4.4)."""
     index = _index()
-    index = NameIndex(
-        **{**index.__dict__, "dead_names": {"syn": frozenset({"WBGene00000003"})}}
-    )
+    index = NameIndex(**{**index.__dict__, "dead_names": {"syn": frozenset({"WBGene00000003"})}})
 
     result = map_identifier("syn", index)
 

@@ -87,9 +87,7 @@ def test_validate_adata_rejects_each_contract_failure(failure: str) -> None:
     elif failure == "x":
         adata.X = sp.csr_matrix(np.array([[1, -1], [0, 2]], dtype=np.int64))
     elif failure == "extra_text":
-        adata.obs["test_text"] = pd.Series(
-            ["x", "y"], index=adata.obs.index, dtype="string"
-        )
+        adata.obs["test_text"] = pd.Series(["x", "y"], index=adata.obs.index, dtype="string")
     else:
         adata.obs["unexpected"] = to_categorical_text(["x", "x"])
 
