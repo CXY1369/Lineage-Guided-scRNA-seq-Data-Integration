@@ -13,8 +13,6 @@ from lgi.io_tintori import read_table_s1
 
 pytestmark = pytest.mark.data
 
-pytestmark = pytest.mark.data
-
 
 def test_generated_h5ad_files_validate(derived_file) -> None:
     """Check all three generated h5ad files and their schema (T5.6)."""
