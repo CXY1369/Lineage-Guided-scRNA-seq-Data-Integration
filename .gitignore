@@ -1,0 +1,20 @@
+# Design docs, reviews and verification scripts stay local (author's decision, 2026-11-05)
+docs/
+
+# Data: raw downloads and derived outputs are tracked by the data manifest, not by git
+data/
+
+# Secrets and local environment
+.env
+.env.*
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+
+# OS
+.DS_Store
