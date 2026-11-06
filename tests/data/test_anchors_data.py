@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import anndata
 import pandas as pd
+import pytest
 
 from lgi.anchors import build_units, check_unit, observations
 from lgi.paths import DERIVED_DIR
+
+pytestmark = pytest.mark.data
 
 
 def _computed_units(side_a: str, side_b: str) -> tuple[dict[str, pd.DataFrame], pd.DataFrame]:

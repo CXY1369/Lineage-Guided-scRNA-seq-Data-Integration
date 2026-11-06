@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from lgi.fetch import load_sources
 from lgi.paths import CONFIG_DIR, RAW_DIR
 from lgi.provenance import sha256_file
+
+pytestmark = pytest.mark.data
 
 
 def test_fixed_raw_sources_have_expected_checksums(raw_file) -> None:

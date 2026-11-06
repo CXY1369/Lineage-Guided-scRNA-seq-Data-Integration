@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
 from lgi.ontology import Ontology, read_table_s6
+
+pytestmark = pytest.mark.data
 
 
 def test_table_s6_pinned_counts(raw_file) -> None:

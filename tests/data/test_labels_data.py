@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
-from lgi.labels import TINTORI_LABELS, fallback_agreement, resolve_large_label, resolve_tintori_label
+from lgi.labels import (
+    TINTORI_LABELS,
+    fallback_agreement,
+    resolve_large_label,
+    resolve_tintori_label,
+)
 from lgi.ontology import Ontology, read_table_s6
+
+pytestmark = pytest.mark.data
 
 
 def test_large_fallback_agreement_and_backbone_labels(raw_file) -> None:
@@ -26,9 +34,7 @@ def test_large_fallback_agreement_and_backbone_labels(raw_file) -> None:
     assert len(labels) == 417
     for label in labels:
         resolve_large_label(label, ontology)
-    outside = sorted(
-        set(labels) - ontology.annotation_names - {"unassigned"}
-    )
+    outside = sorted(set(labels) - ontology.annotation_names - {"unassigned"})
     assert outside == [
         "28_cell_or_earlier",
         "ABalaapppp/ABalapaapp",

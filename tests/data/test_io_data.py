@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from lgi.io_cole import (
     MISALIGNED_CELL_COUNT,
     MISALIGNED_EMBRYOS,
@@ -14,6 +16,8 @@ from lgi.io_cole import (
 from lgi.io_large import read_cell_annotations, read_mtx_header, select_backbone
 from lgi.io_tintori import read_rpkm_file, read_table_s1
 from lgi.paths import RAW_DIR
+
+pytestmark = pytest.mark.data
 
 
 def test_tintori_raw_reader_counts(raw_file) -> None:
@@ -47,6 +51,8 @@ def test_large_annotation_and_matrix_header_counts(raw_file) -> None:
     assert len(annotations) == 425174
     assert len(backbone) == 106388
     assert int((annotations.iloc[backbone]["smoothed.embryo.time"] <= 0).sum()) == 144
-    assert read_mtx_header(
-        raw_file("large2025/GSE292756_expression_matrix.mtx.gz")
-    ) == (27138, 425174, 361532011)
+    assert read_mtx_header(raw_file("large2025/GSE292756_expression_matrix.mtx.gz")) == (
+        27138,
+        425174,
+        361532011,
+    )
