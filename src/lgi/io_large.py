@@ -28,7 +28,7 @@ from lgi.genes import summarize_mapping
 from lgi.h5ad_schema import COMMON_OBS_COLUMNS, COMMON_VAR_COLUMNS, to_categorical_text
 from lgi.labels import resolve_large_label, serialize_label_set
 from lgi.ontology import Ontology
-from lgi.provenance import git_state, sha256_file
+from lgi.provenance import h5ad_provenance
 
 BACKBONE_FILTER = {"species": "C.elegans", "genotype": "wt", "filter": "none"}
 V3_BATCHES = frozenset({"Ce_wt_600_minutes"})
@@ -321,15 +321,6 @@ def _categorize(frame: pd.DataFrame, text_columns: set[str]) -> pd.DataFrame:
     return frame
 
 
-def _provenance(raw_dir: Path, paths: list[Path]) -> dict[str, object]:
-    commit, _ = git_state()
-    return {
-        "spec": "phase0a",
-        "git_commit": commit or "",
-        "inputs": {path.relative_to(raw_dir).as_posix(): sha256_file(path) for path in paths},
-    }
-
-
 def _large_exclusions(annotations: pd.DataFrame, backbone: np.ndarray) -> pd.DataFrame:
     backbone_set = set(backbone.tolist())
     rows = []
@@ -472,7 +463,7 @@ def load_large(
     var.index.name = None
     var = _categorize(var, set(COMMON_VAR_COLUMNS) | {"large_elegans_gene_short_name"})
     adata = anndata.AnnData(X=kept_counts.tocsr().astype(np.int32), obs=obs, var=var)
-    adata.uns["provenance"] = _provenance(raw_dir, [cell_path, gene_path, matrix_path])
+    adata.uns["provenance"] = h5ad_provenance(raw_dir, [cell_path, gene_path, matrix_path])
     adata.uns["gene_mapping_summary"] = summarize_mapping(gene_map, "large")
     adata.uns["large_matrix_checks"] = {
         **stats,

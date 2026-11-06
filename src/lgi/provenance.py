@@ -20,6 +20,7 @@ import importlib.metadata
 import json
 import platform
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -57,6 +58,42 @@ def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
         for chunk in iter(lambda: handle.read(chunk_size), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def h5ad_provenance(raw_dir: Path, paths: Sequence[Path]) -> dict[str, object]:
+    """Build the ordered raw-input provenance stored inside an AnnData object.
+
+    Parameters
+    ----------
+    raw_dir : Path
+        Root directory used to make input paths relative.
+    paths : sequence of pathlib.Path
+        Raw files in the order read by the loader.
+
+    Returns
+    -------
+    dict[str, object]
+        Specification tag, Git commit, relative input paths, and matching SHA-256 lists.
+
+    Raises
+    ------
+    ValueError
+        If an input path is outside ``raw_dir``.
+    OSError
+        If an input cannot be read for hashing.
+
+    Notes
+    -----
+    Design ref: task spec 0a T1.2 and T5.1. Lists preserve loader order so run records can
+    be reconstructed without embedding paths containing HDF5 group separators as keys.
+    """
+    commit, _ = git_state()
+    return {
+        "spec": "phase0a",
+        "git_commit": commit or "",
+        "input_paths": [path.relative_to(raw_dir).as_posix() for path in paths],
+        "input_sha256": [sha256_file(path) for path in paths],
+    }
 
 
 def _utc_now() -> str:

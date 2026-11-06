@@ -36,7 +36,7 @@ from lgi.genes import summarize_mapping
 from lgi.h5ad_schema import COMMON_OBS_COLUMNS, COMMON_VAR_COLUMNS, to_categorical_text
 from lgi.labels import LabelRecord, serialize_label_set
 from lgi.ontology import Ontology
-from lgi.provenance import git_state, sha256_file
+from lgi.provenance import h5ad_provenance
 
 MISALIGNED_EMBRYOS = ("4c3", "4c5", "7c1", "8c1", "8c2")
 MISALIGNED_CELL_COUNT = 25
@@ -687,15 +687,6 @@ def _categorize(frame: pd.DataFrame, text_columns: set[str]) -> pd.DataFrame:
     return frame
 
 
-def _provenance(raw_dir: Path, paths: list[Path]) -> dict[str, object]:
-    commit, _ = git_state()
-    return {
-        "spec": "phase0a",
-        "git_commit": commit or "",
-        "inputs": {path.relative_to(raw_dir).as_posix(): sha256_file(path) for path in paths},
-    }
-
-
 def load_cole(
     raw_dir: Path, ontology: Ontology, gene_map: pd.DataFrame
 ) -> tuple[anndata.AnnData, pd.DataFrame]:
@@ -814,7 +805,7 @@ def load_cole(
     var.index.name = None
     var = _categorize(var, set(COMMON_VAR_COLUMNS))
     adata = anndata.AnnData(X=sp.csr_matrix(kept_counts), obs=obs, var=var)
-    adata.uns["provenance"] = _provenance(
+    adata.uns["provenance"] = h5ad_provenance(
         raw_dir, [s1_path, s4_path, s5_path, soft_path, counts_path]
     )
     adata.uns["gene_mapping_summary"] = summarize_mapping(gene_map, "cole")

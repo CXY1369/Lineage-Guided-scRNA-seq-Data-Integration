@@ -28,7 +28,7 @@ from lgi.genes import summarize_mapping
 from lgi.h5ad_schema import COMMON_OBS_COLUMNS, COMMON_VAR_COLUMNS, to_categorical_text
 from lgi.labels import resolve_tintori_label, serialize_label_set
 from lgi.ontology import Ontology
-from lgi.provenance import git_state, sha256_file
+from lgi.provenance import h5ad_provenance
 
 SAMPLE_PATTERN = re.compile(r"^(st\d+)_([A-Za-z0-9]+)_(\d+)-cell_r(\d+)$")
 
@@ -183,15 +183,6 @@ def _categorize(frame: pd.DataFrame, text_columns: set[str]) -> pd.DataFrame:
     return frame
 
 
-def _provenance(raw_dir: Path, paths: list[Path]) -> dict[str, object]:
-    commit, _ = git_state()
-    return {
-        "spec": "phase0a",
-        "git_commit": commit or "",
-        "inputs": {path.relative_to(raw_dir).as_posix(): sha256_file(path) for path in paths},
-    }
-
-
 def load_tintori(
     raw_dir: Path, ontology: Ontology, gene_map: pd.DataFrame
 ) -> tuple[anndata.AnnData, pd.DataFrame]:
@@ -307,7 +298,7 @@ def load_tintori(
         var=var,
         layers={"rpkm": sp.csr_matrix(np.vstack(rpkm_matrices), dtype=np.float32)},
     )
-    adata.uns["provenance"] = _provenance(raw_dir, used_paths)
+    adata.uns["provenance"] = h5ad_provenance(raw_dir, used_paths)
     adata.uns["gene_mapping_summary"] = summarize_mapping(gene_map, "tintori")
     exclusions = pd.DataFrame(
         [
