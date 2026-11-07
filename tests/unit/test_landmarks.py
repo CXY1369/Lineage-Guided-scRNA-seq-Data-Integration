@@ -1,0 +1,697 @@
+"""Test virtual junction geometry, bootstrap estimators, and clock posteriors."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import lgi.landmarks as landmarks
+from lgi.errors import ESTIMATION_REASONS, EstimationError
+from lgi.landmarks import (
+    TAU_CENTERS,
+    TAU_WIDTH,
+    Cluster,
+    Junction,
+    bootstrap_junction,
+    cluster_direction,
+    division_plane,
+    estimate_junction,
+    intersect_lines_2d,
+    posterior_quantiles,
+    posterior_summary,
+    project_s,
+    resample_units,
+    s_interval,
+    segment_s,
+    tau_posterior,
+    tau_prior,
+)
+
+_REAL_ESTIMATE_JUNCTION = landmarks.estimate_junction
+_REAL_RESAMPLE_UNITS = landmarks.resample_units
+
+
+def _cluster(cells: np.ndarray, units: list[str] | None = None) -> Cluster:
+    """Build a validated cluster for the landmark fixtures."""
+    labels = units if units is not None else [f"e{i}" for i in range(cells.shape[0])]
+    return Cluster(np.asarray(cells, dtype=np.float64), np.asarray(labels))
+
+
+def _f6_f7(
+    spoiled: bool = False,
+) -> tuple[Cluster, Cluster, Cluster, tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]]]:
+    """Build the fixed F6 and F7 geometry from the task specification."""
+    B = np.array([1.0, -1.0, 0.5, 2.0])
+    vm = np.array([2.0, 0.0, 0.0, 0.0])
+    w = np.array([0.0, 2.0, 0.0, 0.0])
+    v1 = vm + w
+    v2 = vm - w
+    mother = _cluster(np.array([B + t * vm for t in (-0.5, -0.4, -0.3)]))
+    d1_cells = np.array([B + u * v1 for u in (0.2, 0.3, 0.4)])
+    if spoiled:
+        d1_cells[:, 1] += np.array([0.0, 0.3, -0.3])
+    d1 = _cluster(d1_cells)
+    d2 = _cluster(np.array([B + u * v2 for u in (0.25, 0.3, 0.35)]))
+    w1 = np.array([0.0, 0.0, 2.0, 0.0])
+    w2 = np.array([0.0, 0.0, 0.0, 2.0])
+    g1a = _cluster(np.array([(B + v1) + 0.3 * (v1 + w1)]), ["e1"])
+    g1b = _cluster(np.array([(B + v1) + 0.3 * (v1 - w1)]), ["e1"])
+    g2a = _cluster(np.array([(B + v2) + 0.3 * (v2 + w2)]), ["e1"])
+    g2b = _cluster(np.array([(B + v2) + 0.3 * (v2 - w2)]), ["e1"])
+    return mother, d1, d2, ((g1a, g1b), (g2a, g2b))
+
+
+def _g2_segment_fixture() -> tuple[
+    Cluster,
+    Cluster,
+    Cluster,
+    Cluster,
+    Cluster,
+    tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]],
+    tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]],
+    list[Cluster],
+]:
+    """Build the fixed G2 segment-bootstrap fixture from U2.12b."""
+    mother, query, sister, _ = _f6_f7()
+    B = np.array([1.0, -1.0, 0.5, 2.0])
+    vm = np.array([2.0, 0.0, 0.0, 0.0])
+    w = np.array([0.0, 2.0, 0.0, 0.0])
+    v1 = vm + w
+    v2 = vm - w
+    w1 = np.array([0.0, 0.0, 2.0, 0.0])
+    w2 = np.array([0.0, 0.0, 0.0, 2.0])
+    units = ["e1", "e2", "e3"]
+
+    def repeated(point: np.ndarray) -> Cluster:
+        return _cluster(np.repeat(point[None, :], 3, axis=0), units)
+
+    c0 = B + v1 + 0.3 * (v1 + w1)
+    c1 = B + v1 + 0.3 * (v1 - w1)
+    sister_c0 = B + v2 + 0.3 * (v2 + w2)
+    sister_c1 = B + v2 + 0.3 * (v2 - w2)
+    child0 = repeated(c0)
+    child1 = repeated(c1)
+    sister_child0 = repeated(sister_c0)
+    sister_child1 = repeated(sister_c1)
+    child0_child0 = repeated(c0 + 0.3 * (v1 + w1 + w2))
+    child0_child1 = repeated(c0 + 0.3 * (v1 + w1 - w2))
+    child1_child0 = repeated(c1 + 0.3 * (v1 - w1 + w2))
+    child1_child1 = repeated(c1 + 0.3 * (v1 - w1 - w2))
+    grandchildren_start = ((child0, child1), (sister_child0, sister_child1))
+    grandchildren_end = ((child0_child0, child0_child1), (child1_child0, child1_child1))
+    distinct = [
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        sister_child0,
+        sister_child1,
+        child0_child0,
+        child0_child1,
+        child1_child0,
+        child1_child1,
+    ]
+    return (
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        grandchildren_start,
+        grandchildren_end,
+        distinct,
+    )
+
+
+def _run_segment_with_spies(
+    monkeypatch: pytest.MonkeyPatch,
+    mother: Cluster,
+    query: Cluster,
+    sister: Cluster,
+    child0: Cluster,
+    child1: Cluster,
+    *,
+    variant: str,
+    n_boot: int,
+    seed: int,
+    grandchildren_start: tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]] | None = None,
+    grandchildren_end: tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]] | None = None,
+) -> tuple[landmarks.SegmentBootstrap, list[dict[str, object]]]:
+    """Run a segment bootstrap while grouping estimator calls by resample replicate."""
+    original_estimate = _REAL_ESTIMATE_JUNCTION
+    original_resample = _REAL_RESAMPLE_UNITS
+    groups: list[dict[str, object]] = []
+
+    def wrapped_resample(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+    ) -> list[np.ndarray]:
+        indices = original_resample(unit_arrays, rng=rng)
+        groups.append(
+            {
+                "unit_arrays": [array.copy() for array in unit_arrays],
+                "indices": [index.copy() for index in indices],
+                "calls": [],
+            }
+        )
+        return indices
+
+    def wrapped_estimate(
+        current_mother: Cluster,
+        current_d1: Cluster,
+        current_d2: Cluster,
+        **kwargs: object,
+    ) -> landmarks.Junction:
+        record: dict[str, object] = {
+            "mother": current_mother,
+            "d1": current_d1,
+            "d2": current_d2,
+            "kwargs": kwargs,
+        }
+        calls = groups[-1]["calls"]
+        assert isinstance(calls, list)
+        calls.append(record)
+        try:
+            result = original_estimate(current_mother, current_d1, current_d2, **kwargs)
+        except EstimationError as error:
+            record["outcome"] = error.reason
+            raise
+        else:
+            record["outcome"] = result
+            return result
+
+    monkeypatch.setattr(landmarks, "resample_units", wrapped_resample)
+    monkeypatch.setattr(landmarks, "estimate_junction", wrapped_estimate)
+    result = landmarks.bootstrap_segment_s(
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        variant=variant,  # type: ignore[arg-type]
+        grandchildren_start=grandchildren_start,
+        grandchildren_end=grandchildren_end,
+        n_boot=n_boot,
+        rng=np.random.default_rng(seed),
+    )
+    return result, groups
+
+
+def test_intersect_lines_and_parallel_error() -> None:
+    """Check F2 line intersection and parallel-line failure (U2.1, F2)."""
+    points = np.array([[0.0, 2.0], [1.0, 0.0], [0.0, 1.0]])
+    dirs = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]) / np.array([[1.0], [1.0], [np.sqrt(2.0)]])
+
+    np.testing.assert_allclose(intersect_lines_2d(points, dirs), [1.0, 2.0], atol=1e-12)
+    with pytest.raises(EstimationError, match="parallel") as error:
+        intersect_lines_2d(np.array([[0.0, 0.0], [1.0, 1.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]))
+    assert error.value.reason == "parallel_lines"
+
+
+def test_division_plane_and_cluster_direction_validation() -> None:
+    """Check orthogonal division planes, PCA directions, and degeneracy errors (U2.2, U2.3)."""
+    origin = np.zeros(4)
+    c1 = np.array([1.0, 0.0, 0.0, 0.0])
+    c2 = np.array([0.0, 1.0, 0.0, 0.0])
+    _, Q = division_plane(origin, c1, c2)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(2), atol=1e-12)
+    with pytest.raises(EstimationError, match="collinear") as error:
+        division_plane(origin, c1, 2.0 * c1)
+    assert error.value.reason == "collinear_centroids"
+
+    cells = np.array([t * np.array([0.6, 0.8, 0.0, 0.0]) for t in (-1.0, 0.0, 1.0)])
+    direction = cluster_direction(cells, origin, np.eye(4, 2))
+    np.testing.assert_allclose(direction, [0.6, 0.8], atol=1e-12)
+    with pytest.raises(EstimationError, match="cells") as error:
+        cluster_direction(cells[:1], origin, np.eye(4, 2))
+    assert error.value.reason == "too_few_cells"
+    with pytest.raises(EstimationError, match="degenerate") as error:
+        cluster_direction(np.zeros((3, 4)), origin, np.eye(4, 2))
+    assert error.value.reason == "degenerate_direction"
+
+
+def test_f6_within_junction() -> None:
+    """Check the noise-free within-cluster junction fixture (U2.4, F6)."""
+    mother, d1, d2, _ = _f6_f7()
+
+    junction = estimate_junction(mother, d1, d2, variant="within")
+
+    assert junction.variant == "within"
+    assert junction.tau == pytest.approx(4 / 7, abs=1e-12)
+    np.testing.assert_allclose(junction.point, junction.on_line, atol=1e-12)
+
+
+def test_f7_distinguishes_junction_variants() -> None:
+    """Check the spoiled daughter fixture for both geometry variants (U2.5, F7)."""
+    mother, d1, d2, grandchildren = _f6_f7(spoiled=True)
+
+    within = estimate_junction(mother, d1, d2, variant="within")
+    next_generation = estimate_junction(
+        mother, d1, d2, variant="next_generation", grandchildren=grandchildren
+    )
+
+    assert within.tau == pytest.approx(0.7775102123986707, abs=1e-9)
+    assert next_generation.tau == pytest.approx(4 / 7, abs=1e-12)
+    np.testing.assert_allclose(next_generation.point, next_generation.on_line, atol=1e-12)
+
+
+def test_junction_argument_errors_and_single_cell_g2_daughters() -> None:
+    """Check variant argument contracts and one-cell next-generation daughters (U2.6)."""
+    mother, d1, d2, grandchildren = _f6_f7()
+    one_d1 = Cluster(d1.cells[:1], d1.units[:1])
+    one_d2 = Cluster(d2.cells[:1], d2.units[:1])
+
+    estimate_junction(
+        mother, one_d1, one_d2, variant="next_generation", grandchildren=grandchildren
+    )
+    with pytest.raises(ValueError, match="unknown variant"):
+        estimate_junction(mother, d1, d2, variant="bad")
+    with pytest.raises(ValueError, match="grandchildren"):
+        estimate_junction(mother, d1, d2, variant="next_generation")
+    with pytest.raises(ValueError, match="grandchildren"):
+        estimate_junction(mother, d1, d2, variant="within", grandchildren=grandchildren)
+
+
+def test_resample_units_is_joint_and_seeded() -> None:
+    """Check joint unit resampling and same-seed reproducibility (U2.7)."""
+    arrays = [
+        np.array(["a", "a", "b", "c"]),
+        np.array(["a", "b", "b", "c"]),
+        np.array(["a", "b", "c", "c"]),
+    ]
+    first = resample_units(arrays, rng=np.random.default_rng(0))
+    second = resample_units(arrays, rng=np.random.default_rng(0))
+    expected_draws = np.random.default_rng(0).choice(3, size=3, replace=True)
+    unit_order = np.array(["a", "b", "c"])
+
+    for got, same_seed, original in zip(first, second, arrays, strict=True):
+        np.testing.assert_array_equal(got, same_seed)
+        for index, unit in enumerate(unit_order):
+            assert np.count_nonzero(original[got] == unit) == np.count_nonzero(
+                expected_draws == index
+            ) * np.count_nonzero(original == unit)
+
+
+def test_bootstrap_junction_checks_joint_replicates_and_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check joint resampling, per-replicate geometry, and failures (U2.8)."""
+    mother, d1, d2, _ = _f6_f7()
+    true_B = np.array([1.0, -1.0, 0.5, 2.0])
+    original_estimate = landmarks.estimate_junction
+    original_resample = landmarks.resample_units
+
+    def run(
+        seed: int,
+    ) -> tuple[landmarks.BootstrapResult, list[dict[str, object]], list[dict[str, object]]]:
+        resamples: list[dict[str, object]] = []
+        estimates: list[dict[str, object]] = []
+
+        def wrapped_resample(
+            unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+        ) -> list[np.ndarray]:
+            indices = original_resample(unit_arrays, rng=rng)
+            resamples.append(
+                {
+                    "units": [array.copy() for array in unit_arrays],
+                    "indices": [index.copy() for index in indices],
+                }
+            )
+            return indices
+
+        def wrapped_estimate(
+            current_mother: Cluster,
+            current_d1: Cluster,
+            current_d2: Cluster,
+            **kwargs: object,
+        ) -> landmarks.Junction:
+            record: dict[str, object] = {
+                "mother": current_mother,
+                "d1": current_d1,
+                "d2": current_d2,
+            }
+            estimates.append(record)
+            try:
+                result = original_estimate(current_mother, current_d1, current_d2, **kwargs)
+            except EstimationError as error:
+                record["outcome"] = error.reason
+                raise
+            else:
+                record["outcome"] = result
+                return result
+
+        monkeypatch.setattr(landmarks, "resample_units", wrapped_resample)
+        monkeypatch.setattr(landmarks, "estimate_junction", wrapped_estimate)
+        result = bootstrap_junction(
+            mother,
+            d1,
+            d2,
+            variant="within",
+            n_boot=200,
+            rng=np.random.default_rng(seed),
+        )
+        return result, resamples, estimates
+
+    first, first_resamples, first_estimates = run(1)
+    second, _, _ = run(1)
+    assert first.n_failed + first.taus.size == 200
+    assert sum(first.failures.values()) == first.n_failed
+    assert set(first.failures) <= set(ESTIMATION_REASONS)
+    np.testing.assert_array_equal(first.taus, second.taus)
+    assert np.all(np.isfinite(first.taus))
+    assert np.ptp(first.taus) > 1e-3
+    assert first.failures.get("degenerate_direction", 0) > 0
+    assert len(first_resamples) == 200
+    assert len(first_estimates) == 200
+
+    returned_taus: list[float] = []
+    failure_reasons: dict[str, int] = {}
+    for resample, estimate in zip(first_resamples, first_estimates, strict=True):
+        units = resample["units"]
+        indices = resample["indices"]
+        assert isinstance(units, list)
+        assert isinstance(indices, list)
+        assert len(units) == 3
+        assert len(indices) == 3
+        for original, recorded_units, index in zip((mother, d1, d2), units, indices, strict=True):
+            np.testing.assert_array_equal(recorded_units, original.units)
+            np.testing.assert_array_equal(
+                estimate["mother"].cells
+                if original is mother
+                else estimate["d1"].cells
+                if original is d1
+                else estimate["d2"].cells,
+                original.cells[index],
+            )
+            np.testing.assert_array_equal(
+                estimate["mother"].units
+                if original is mother
+                else estimate["d1"].units
+                if original is d1
+                else estimate["d2"].units,
+                original.units[index],
+            )
+        outcome = estimate["outcome"]
+        if isinstance(outcome, str):
+            failure_reasons[outcome] = failure_reasons.get(outcome, 0) + 1
+            continue
+        assert isinstance(outcome, landmarks.Junction)
+        returned_taus.append(outcome.tau)
+        np.testing.assert_allclose(outcome.point, true_B, atol=1e-9)
+        cm = estimate["mother"].cells.mean(axis=0)
+        midpoint = (estimate["d1"].cells.mean(axis=0) + estimate["d2"].cells.mean(axis=0)) / 2
+        direction = midpoint - cm
+        expected_tau = (true_B - cm) @ direction / (direction @ direction)
+        assert outcome.tau == pytest.approx(expected_tau, abs=1e-9)
+    np.testing.assert_array_equal(first.taus, returned_taus)
+    assert failure_reasons == first.failures
+
+    all_one_unit = _cluster(mother.cells, ["e1", "e1", "e1"])
+    failed = bootstrap_junction(
+        all_one_unit,
+        d1,
+        d2,
+        variant="within",
+        n_boot=200,
+        rng=np.random.default_rng(1),
+    )
+    assert failed.failures["too_few_cells"] > 0
+
+
+def test_tau_prior_variants_and_validation() -> None:
+    """Check fixed prior summaries, speed ratio, and interval validation (U2.9, F4a, F4b, F4c)."""
+    prior_a = tau_prior((0.6, 0.6), (0.3, 0.3))
+    index_a = int(np.flatnonzero(prior_a > 0)[0])
+    assert TAU_CENTERS[index_a] == pytest.approx(0.5715)
+    assert prior_a[index_a] == pytest.approx(1000.0, rel=1e-12)
+
+    prior_b = tau_prior((0.5, 0.7), (0.2, 0.4))
+    mean_b = float(np.sum(TAU_CENTERS * prior_b * TAU_WIDTH))
+    assert mean_b == pytest.approx(0.5724334, abs=5e-7)
+
+    prior_c = tau_prior((0.6, 0.6), (0.3, 0.3), speed_ratio=2.0)
+    index_c = int(np.flatnonzero(prior_c > 0)[0])
+    assert TAU_CENTERS[index_c] == pytest.approx(0.7275)
+    assert prior_c[index_c] == pytest.approx(1000.0, rel=1e-12)
+    with pytest.raises(ValueError, match="phi"):
+        tau_prior((0.7, 0.5), (0.3, 0.3))
+    with pytest.raises(ValueError, match="denominator"):
+        tau_prior((1.0, 1.0), (0.0, 0.0))
+
+
+def test_posterior_summary_and_no_overlap() -> None:
+    """Check F5 posterior summaries and the no-overlap estimation error (U2.10, F5)."""
+    prior = np.exp(-0.5 * ((TAU_CENTERS - 0.5) / 0.1) ** 2)
+    prior /= np.sum(prior) * TAU_WIDTH
+    post = tau_posterior(prior, 0.7, 0.1)
+
+    assert post.mean == pytest.approx(0.6, abs=1e-9)
+    assert post.q025 == pytest.approx(0.4615, abs=1e-9)
+    assert post.q975 == pytest.approx(0.7385, abs=1e-9)
+    assert post.info_gain == pytest.approx(0.596573590, abs=1e-6)
+    assert post.shift == pytest.approx(0.1, abs=1e-9)
+    prior_summary = posterior_summary(prior, prior)
+    assert prior_summary.info_gain == pytest.approx(0.0, abs=1e-12)
+    assert prior_summary.shift == pytest.approx(0.0, abs=1e-12)
+    with pytest.raises(EstimationError, match="overlap") as error:
+        tau_posterior(np.zeros_like(prior), 0.5, 0.1)
+    assert error.value.reason == "no_overlap"
+
+
+def test_s_interval_and_quantiles() -> None:
+    """Check point-mass and non-degenerate s intervals (U2.11, U2.11b)."""
+    mother, d1, d2, _ = _f6_f7()
+    start = estimate_junction(mother, d1, d2, variant="within")
+    point_pdf = tau_prior((0.6, 0.6), (0.3, 0.3))
+    point_post = posterior_summary(point_pdf, point_pdf)
+    query = d1.cells.mean(axis=0)
+    end_point = Junction(
+        tau=0.0,
+        point=query,
+        on_line=query,
+        mother_centroid=query,
+        daughter_midpoint=query + np.array([2.0, 2.0, 0.0, 0.0]),
+        variant="within",
+    )
+    lo, hi = s_interval(query, start, point_post, end_point, point_post)
+    probability = 0.5715
+    start_point = start.mother_centroid + probability * (
+        start.daughter_midpoint - start.mother_centroid
+    )
+    end_point_value = end_point.mother_centroid + probability * (
+        end_point.daughter_midpoint - end_point.mother_centroid
+    )
+    expected = project_s(query, start_point, end_point_value)
+    assert lo == expected
+    assert hi == expected
+
+    end = Junction(
+        tau=0.0,
+        point=query,
+        on_line=query,
+        mother_centroid=query,
+        daughter_midpoint=query + 2.0 * np.array([2.0, 2.0, 0.0, 0.0]),
+        variant="within",
+    )
+    prior = np.exp(-0.5 * ((TAU_CENTERS - 0.5) / 0.1) ** 2)
+    prior /= np.sum(prior) * TAU_WIDTH
+    post = tau_posterior(prior, 0.7, 0.1)
+    lo, hi = s_interval(query, start, post, end, post)
+    midpoint = project_s(
+        query,
+        start.mother_centroid
+        + posterior_quantiles(post, np.array([0.5]))[0]
+        * (start.daughter_midpoint - start.mother_centroid),
+        end.mother_centroid
+        + posterior_quantiles(post, np.array([0.5]))[0]
+        * (end.daughter_midpoint - end.mother_centroid),
+    )
+    assert lo == pytest.approx(0.155756, abs=1e-6)
+    assert hi == pytest.approx(0.246795, abs=1e-6)
+    assert lo < midpoint < hi
+
+
+def _assert_segment_run(
+    result: landmarks.SegmentBootstrap,
+    groups: list[dict[str, object]],
+    originals: list[Cluster],
+    *,
+    n_boot: int,
+    expected_arrays: int,
+    start_grandchildren: tuple[int, int, int, int] | None = None,
+    end_grandchildren: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Check one complete segment-bootstrap spy run against its returned result."""
+    assert len(groups) == n_boot
+    successful_s: list[float] = []
+    successful_start: list[float] = []
+    successful_end: list[float] = []
+    failure_reasons: dict[str, int] = {}
+    for group in groups:
+        unit_arrays = group["unit_arrays"]
+        indices = group["indices"]
+        calls = group["calls"]
+        assert isinstance(unit_arrays, list)
+        assert isinstance(indices, list)
+        assert isinstance(calls, list)
+        assert len(unit_arrays) == expected_arrays
+        assert len(indices) == expected_arrays
+        for original, recorded_units in zip(originals, unit_arrays, strict=True):
+            np.testing.assert_array_equal(recorded_units, original.units)
+        assert len(calls) in (1, 2)
+        if len(calls) == 1:
+            outcome = calls[0]["outcome"]
+            assert isinstance(outcome, str)
+            failure_reasons[outcome] = failure_reasons.get(outcome, 0) + 1
+            continue
+
+        start_call, end_call = calls
+        assert isinstance(start_call["outcome"], landmarks.Junction)
+        assert start_call["d1"] is end_call["mother"]
+        for call, positions in (
+            (start_call, (0, 1, 2)),
+            (end_call, (1, 3, 4)),
+        ):
+            for name, position in zip(("mother", "d1", "d2"), positions, strict=True):
+                current = call[name]
+                original = originals[position]
+                np.testing.assert_array_equal(current.cells, original.cells[indices[position]])
+                np.testing.assert_array_equal(current.units, original.units[indices[position]])
+        if start_grandchildren is not None and end_grandchildren is not None:
+            start_kwargs = start_call["kwargs"]
+            end_kwargs = end_call["kwargs"]
+            assert isinstance(start_kwargs, dict)
+            assert isinstance(end_kwargs, dict)
+            for kwargs, positions in (
+                (start_kwargs, start_grandchildren),
+                (end_kwargs, end_grandchildren),
+            ):
+                grandchildren = kwargs["grandchildren"]
+                for pair, pair_positions in zip(
+                    grandchildren, (positions[:2], positions[2:]), strict=True
+                ):
+                    for current, position in zip(pair, pair_positions, strict=True):
+                        original = originals[position]
+                        np.testing.assert_array_equal(
+                            current.cells, original.cells[indices[position]]
+                        )
+                        np.testing.assert_array_equal(
+                            current.units, original.units[indices[position]]
+                        )
+            start_grandchildren_value = start_kwargs["grandchildren"]
+            assert start_grandchildren_value[0][0] is end_call["d1"]
+            assert start_grandchildren_value[0][1] is end_call["d2"]
+
+        end_outcome = end_call["outcome"]
+        if not isinstance(end_outcome, landmarks.Junction):
+            assert isinstance(end_outcome, str)
+            failure_reasons[end_outcome] = failure_reasons.get(end_outcome, 0) + 1
+            continue
+        start_outcome = start_call["outcome"]
+        assert isinstance(start_outcome, landmarks.Junction)
+        try:
+            value = segment_s(start_call["d1"].cells.mean(0), start_outcome, end_outcome)
+        except EstimationError as error:
+            failure_reasons[error.reason] = failure_reasons.get(error.reason, 0) + 1
+        else:
+            successful_s.append(value)
+            successful_start.append(start_outcome.tau)
+            successful_end.append(end_outcome.tau)
+
+    assert len(result.s) == len(result.tau_start) == len(result.tau_end) == len(successful_s)
+    assert len(successful_s) + result.n_failed == n_boot
+    np.testing.assert_array_equal(result.s, successful_s)
+    np.testing.assert_array_equal(result.tau_start, successful_start)
+    np.testing.assert_array_equal(result.tau_end, successful_end)
+    assert failure_reasons == result.failures
+
+
+def test_segment_bootstrap_groups_replicates_and_shares_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check shared query identity and full within-segment bootstrap results (U2.12)."""
+    mother, query, sister, _ = _f6_f7()
+    child0 = _cluster(query.cells + np.array([1.0, 1.0, 0.0, 0.0]), query.units.copy())
+    child1 = _cluster(sister.cells + np.array([1.0, -1.0, 0.0, 0.0]), sister.units.copy())
+    originals = [mother, query, sister, child0, child1]
+    first, first_groups = _run_segment_with_spies(
+        monkeypatch,
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        variant="within",
+        n_boot=5,
+        seed=4,
+    )
+    second, second_groups = _run_segment_with_spies(
+        monkeypatch,
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        variant="within",
+        n_boot=5,
+        seed=4,
+    )
+
+    _assert_segment_run(first, first_groups, originals, n_boot=5, expected_arrays=5)
+    _assert_segment_run(second, second_groups, originals, n_boot=5, expected_arrays=5)
+    np.testing.assert_array_equal(first.s, second.s)
+    np.testing.assert_array_equal(first.tau_start, second.tau_start)
+    np.testing.assert_array_equal(first.tau_end, second.tau_end)
+
+
+def test_segment_bootstrap_g2_deduplicates_shared_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check G2 distinct-object resampling and grandchild identity (U2.12b)."""
+    (
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        grandchildren_start,
+        grandchildren_end,
+        distinct,
+    ) = _g2_segment_fixture()
+    result, groups = _run_segment_with_spies(
+        monkeypatch,
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        variant="next_generation",
+        n_boot=50,
+        seed=4,
+        grandchildren_start=grandchildren_start,
+        grandchildren_end=grandchildren_end,
+    )
+
+    _assert_segment_run(
+        result,
+        groups,
+        distinct,
+        n_boot=50,
+        expected_arrays=11,
+        start_grandchildren=(3, 4, 5, 6),
+        end_grandchildren=(7, 8, 9, 10),
+    )
+    assert result.s.size >= 1
+
+
+def test_cluster_stores_validated_arrays_without_conversion() -> None:
+    """Check the Cluster validation exception to array conversion (T2.1)."""
+    cells = np.zeros((2, 3), dtype=np.float64)
+    units = np.array(["a", "b"])
+    cluster = Cluster(cells, units)
+    assert cluster.cells is cells
+    assert cluster.units is units
+    with pytest.raises(ValueError, match="float64"):
+        Cluster(np.zeros((2, 3), dtype=np.float32), units)
+    with pytest.raises(ValueError, match="string"):
+        Cluster(cells, np.array([1, 2]))
