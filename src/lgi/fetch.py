@@ -334,6 +334,8 @@ def write_raw_manifest(results: Sequence[FetchResult], path: Path) -> None:
 
     Raises
     ------
+    DataContractError
+        If a fetch result is outside the manifest's parent directory.
     OSError
         If the manifest cannot be written.
 
@@ -345,9 +347,11 @@ def write_raw_manifest(results: Sequence[FetchResult], path: Path) -> None:
     rows = []
     for result in results:
         try:
-            dest = result.dest.resolve().relative_to(path.parent.resolve()).as_posix()
-        except ValueError:
-            dest = result.dest.as_posix()
+            dest = result.dest.relative_to(path.parent).as_posix()
+        except ValueError as error:
+            raise DataContractError(
+                f"manifest dest {result.dest} is outside {path.parent}"
+            ) from error
         rows.append(
             {
                 "source_id": result.source_id,

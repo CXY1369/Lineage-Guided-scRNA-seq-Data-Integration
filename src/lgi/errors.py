@@ -30,3 +30,25 @@ class UnresolvableLabelError(LgiError, ValueError):
 
 class ChecksumError(LgiError):
     """A file's SHA-256 differs from the expected value."""
+
+
+ESTIMATION_REASONS = (
+    "too_few_cells",
+    "too_few_df",
+    "nonpositive_variance",
+    "collinear_centroids",
+    "degenerate_direction",
+    "parallel_lines",
+    "no_overlap",
+    "no_convergence",
+)
+
+
+class EstimationError(LgiError, ValueError):
+    """An estimate is undefined for the given data."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        if reason not in ESTIMATION_REASONS:
+            raise ValueError(f"unknown estimation reason: {reason!r}")
+        super().__init__(message)
+        self.reason = reason

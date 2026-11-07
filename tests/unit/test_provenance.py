@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import lgi.provenance as provenance_module
 from lgi.provenance import RunRecord, h5ad_provenance, sha256_file
 
 
@@ -58,3 +59,35 @@ def test_h5ad_provenance_preserves_input_order_and_hashes(tmp_path: Path) -> Non
     assert provenance["input_paths"] == ["first.txt", "nested/second.txt"]
     assert provenance["input_sha256"] == [sha256_file(first), sha256_file(second)]
     assert len(provenance["input_paths"]) == len(provenance["input_sha256"])
+
+
+def test_run_record_keeps_symlink_input_path_lexical(tmp_path: Path, monkeypatch) -> None:
+    """Check that a symlink input is recorded relative to the project root (T0.1)."""
+    outside = tmp_path / "outside"
+    data = tmp_path / "data" / "raw"
+    outside.mkdir()
+    data.mkdir(parents=True)
+    target = outside / "target.txt"
+    target.write_text("target", encoding="utf-8")
+    path = data / "f.txt"
+    path.symlink_to(Path("../../outside/target.txt"))
+    monkeypatch.setattr(provenance_module, "PROJECT_ROOT", tmp_path)
+    record = RunRecord("unit", {}, "2026-11-05T21:03:04Z")
+
+    record.add_input(path)
+
+    assert record.inputs[0]["path"] == "data/raw/f.txt"
+
+
+def test_run_record_uses_absolute_fallback_outside_project(tmp_path: Path, monkeypatch) -> None:
+    """Check that paths outside the project use the exact string fallback (T0.1)."""
+    project = tmp_path / "proj"
+    path = tmp_path / "elsewhere" / "h.txt"
+    path.parent.mkdir()
+    path.write_text("h", encoding="utf-8")
+    monkeypatch.setattr(provenance_module, "PROJECT_ROOT", project)
+    record = RunRecord("unit", {}, "2026-11-05T21:03:04Z")
+
+    record.add_input(path)
+
+    assert record.inputs[0]["path"] == str(path)

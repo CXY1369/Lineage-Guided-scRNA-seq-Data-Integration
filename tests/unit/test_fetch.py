@@ -6,10 +6,12 @@ import hashlib
 import stat
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from lgi.errors import ChecksumError, DataContractError
-from lgi.fetch import Source, fetch_source, load_sources
+from lgi.fetch import FetchResult, Source, fetch_source, load_sources, write_raw_manifest
+from lgi.provenance import sha256_file
 
 
 def _write_sources(path: Path, text: str) -> None:
@@ -120,3 +122,39 @@ def test_fetch_source_removes_bad_checksum_copy(tmp_path: Path) -> None:
         fetch_source(source, tmp_path / "raw")
 
     assert not (tmp_path / "raw/file").exists()
+
+
+def test_write_raw_manifest_keeps_symlink_destination_lexical(tmp_path: Path) -> None:
+    """Check that a symlink destination is recorded relative to raw (T0.1)."""
+    outside = tmp_path / "outside"
+    raw = tmp_path / "raw"
+    outside.mkdir()
+    raw.mkdir()
+    target = outside / "target.txt"
+    target.write_text("target", encoding="utf-8")
+    destination = raw / "f.txt"
+    destination.symlink_to(Path("../outside/target.txt"))
+    result = FetchResult(
+        "source",
+        destination,
+        "origin",
+        target.stat().st_size,
+        sha256_file(target),
+        "copied",
+    )
+
+    write_raw_manifest([result], raw / "MANIFEST.tsv")
+
+    manifest = pd.read_csv(raw / "MANIFEST.tsv", sep="\t", dtype=str)
+    assert manifest.loc[0, "dest"] == "f.txt"
+
+
+def test_write_raw_manifest_rejects_destination_outside_manifest_parent(tmp_path: Path) -> None:
+    """Check that a manifest destination outside its parent raises DataContractError (T0.1)."""
+    destination = tmp_path / "elsewhere" / "g.txt"
+    destination.parent.mkdir()
+    destination.write_text("g", encoding="utf-8")
+    result = FetchResult("source", destination, "origin", 1, "0" * 64, "copied")
+
+    with pytest.raises(DataContractError, match="manifest dest"):
+        write_raw_manifest([result], tmp_path / "raw" / "MANIFEST.tsv")

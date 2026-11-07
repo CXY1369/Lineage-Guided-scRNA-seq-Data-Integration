@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import anndata
@@ -10,6 +11,8 @@ import pytest
 
 from lgi.h5ad_schema import validate_adata
 from lgi.io_tintori import read_table_s1
+from lgi.paths import PROJECT_ROOT, RUNS_DIR
+from lgi.provenance import sha256_file
 
 pytestmark = pytest.mark.data
 
@@ -153,3 +156,28 @@ def test_exclusion_tables_have_pinned_counts_and_order(derived_file) -> None:
         )
         actual = table.groupby(["entity", "reason"], sort=False).size().to_dict()
         assert actual == counts
+
+
+def test_build_h5ad_run_record_inputs(raw_file) -> None:
+    """Check the latest build_h5ad run-record inputs and hashes (T0.2, L2a)."""
+    run_paths = sorted(RUNS_DIR.glob("*_build_h5ad.json"))
+    if not run_paths:
+        pytest.skip("missing *_build_h5ad.json run record")
+    record = json.loads(run_paths[-1].read_text(encoding="utf-8"))
+    inputs = record["inputs"]
+
+    assert len(inputs) == 177
+    paths = [item["path"] for item in inputs]
+    assert sum(path.startswith("data/raw/tintori2016/rpkm/") for path in paths) == 164
+    assert sum(path.startswith("data/raw/") for path in paths) == 174
+    assert sum(path.startswith("data/derived/genes/") for path in paths) == 3
+    assert all(not Path(path).is_absolute() for path in paths)
+
+    manifest = pd.read_csv(raw_file("MANIFEST.tsv"), sep="\t", dtype=str, keep_default_na=False)
+    manifest_sha = dict(zip(manifest["dest"], manifest["sha256"], strict=True))
+    for item in inputs:
+        path = item["path"]
+        if path.startswith("data/raw/"):
+            assert item["sha256"] == manifest_sha[path.removeprefix("data/raw/")]
+        elif path.startswith("data/derived/genes/"):
+            assert item["sha256"] == sha256_file(PROJECT_ROOT / path)

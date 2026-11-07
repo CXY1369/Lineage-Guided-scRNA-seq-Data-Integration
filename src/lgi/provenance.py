@@ -102,7 +102,7 @@ def _utc_now() -> str:
 
 def _record_path(path: Path) -> str:
     try:
-        return path.resolve().relative_to(PROJECT_ROOT.resolve()).as_posix()
+        return path.relative_to(PROJECT_ROOT).as_posix()
     except ValueError:
         return str(path)
 
