@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -19,13 +21,13 @@ from lgi.landmarks import (
     intersect_lines_2d,
     posterior_quantiles,
     posterior_summary,
-    project_s,
     resample_units,
     s_interval,
     segment_s,
     tau_posterior,
     tau_prior,
 )
+from lgi.progress import project_s
 
 _REAL_ESTIMATE_JUNCTION = landmarks.estimate_junction
 _REAL_RESAMPLE_UNITS = landmarks.resample_units
@@ -33,7 +35,7 @@ _REAL_RESAMPLE_UNITS = landmarks.resample_units
 
 def _cluster(cells: np.ndarray, units: list[str] | None = None) -> Cluster:
     """Build a validated cluster for the landmark fixtures."""
-    labels = units if units is not None else [f"e{i}" for i in range(cells.shape[0])]
+    labels = units if units is not None else [f"e{i + 1}" for i in range(cells.shape[0])]
     return Cluster(np.asarray(cells, dtype=np.float64), np.asarray(labels))
 
 
@@ -233,17 +235,22 @@ def test_division_plane_and_cluster_direction_validation() -> None:
 def test_f6_within_junction() -> None:
     """Check the noise-free within-cluster junction fixture (U2.4, F6)."""
     mother, d1, d2, _ = _f6_f7()
+    B = np.array([1.0, -1.0, 0.5, 2.0])
 
     junction = estimate_junction(mother, d1, d2, variant="within")
 
     assert junction.variant == "within"
     assert junction.tau == pytest.approx(4 / 7, abs=1e-12)
-    np.testing.assert_allclose(junction.point, junction.on_line, atol=1e-12)
+    np.testing.assert_allclose(junction.point, B, atol=1e-12)
+    np.testing.assert_allclose(junction.on_line, B, atol=1e-12)
+    for cluster in (mother, d1, d2):
+        np.testing.assert_array_equal(cluster.units, np.array(["e1", "e2", "e3"]))
 
 
 def test_f7_distinguishes_junction_variants() -> None:
     """Check the spoiled daughter fixture for both geometry variants (U2.5, F7)."""
     mother, d1, d2, grandchildren = _f6_f7(spoiled=True)
+    B = np.array([1.0, -1.0, 0.5, 2.0])
 
     within = estimate_junction(mother, d1, d2, variant="within")
     next_generation = estimate_junction(
@@ -252,7 +259,16 @@ def test_f7_distinguishes_junction_variants() -> None:
 
     assert within.tau == pytest.approx(0.7775102123986707, abs=1e-9)
     assert next_generation.tau == pytest.approx(4 / 7, abs=1e-12)
-    np.testing.assert_allclose(next_generation.point, next_generation.on_line, atol=1e-12)
+    np.testing.assert_allclose(next_generation.point, B, atol=1e-12)
+    np.testing.assert_allclose(next_generation.on_line, B, atol=1e-12)
+    np.testing.assert_allclose(
+        next_generation.mother_centroid, mother.cells.mean(axis=0), atol=1e-12
+    )
+    np.testing.assert_allclose(
+        next_generation.daughter_midpoint,
+        (d1.cells.mean(axis=0) + d2.cells.mean(axis=0)) / 2,
+        atol=1e-12,
+    )
 
 
 def test_junction_argument_errors_and_single_cell_g2_daughters() -> None:
@@ -418,10 +434,100 @@ def test_bootstrap_junction_checks_joint_replicates_and_failures(
     assert failed.failures["too_few_cells"] > 0
 
 
+def test_bootstrap_junction_g2_resamples_grandchildren_jointly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check G2 joint resampling includes all seven cluster arrays (U2.8b)."""
+    mother, d1, d2, grandchildren = _f6_f7(spoiled=True)
+    original_resample = landmarks.resample_units
+    original_estimate = landmarks.estimate_junction
+    originals = [mother, d1, d2, *grandchildren[0], *grandchildren[1]]
+    resamples: list[dict[str, object]] = []
+    estimates: list[dict[str, object]] = []
+
+    def wrapped_resample(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+    ) -> list[np.ndarray]:
+        indices = original_resample(unit_arrays, rng=rng)
+        resamples.append(
+            {
+                "units": [array.copy() for array in unit_arrays],
+                "indices": [index.copy() for index in indices],
+            }
+        )
+        return indices
+
+    def wrapped_estimate(
+        current_mother: Cluster,
+        current_d1: Cluster,
+        current_d2: Cluster,
+        **kwargs: object,
+    ) -> landmarks.Junction:
+        record: dict[str, object] = {
+            "mother": current_mother,
+            "d1": current_d1,
+            "d2": current_d2,
+            "kwargs": kwargs,
+        }
+        estimates.append(record)
+        try:
+            result = original_estimate(current_mother, current_d1, current_d2, **kwargs)
+        except EstimationError as error:
+            record["outcome"] = error.reason
+            raise
+        else:
+            record["outcome"] = result
+            return result
+
+    monkeypatch.setattr(landmarks, "resample_units", wrapped_resample)
+    monkeypatch.setattr(landmarks, "estimate_junction", wrapped_estimate)
+    result = bootstrap_junction(
+        mother,
+        d1,
+        d2,
+        variant="next_generation",
+        grandchildren=grandchildren,
+        n_boot=30,
+        rng=np.random.default_rng(1),
+    )
+
+    assert len(resamples) == len(estimates) == 30
+    assert result.n_failed + result.taus.size == 30
+    assert sum(result.failures.values()) == result.n_failed
+    for resample, estimate in zip(resamples, estimates, strict=True):
+        units = resample["units"]
+        indices = resample["indices"]
+        assert isinstance(units, list)
+        assert isinstance(indices, list)
+        assert len(units) == len(indices) == 7
+        for original, recorded_units, index in zip(originals, units, indices, strict=True):
+            np.testing.assert_array_equal(recorded_units, original.units)
+            assert isinstance(estimate, dict)
+            current = (
+                estimate["mother"]
+                if original is mother
+                else estimate["d1"]
+                if original is d1
+                else estimate["d2"]
+                if original is d2
+                else estimate["kwargs"]["grandchildren"][0][0]
+                if original is grandchildren[0][0]
+                else estimate["kwargs"]["grandchildren"][0][1]
+                if original is grandchildren[0][1]
+                else estimate["kwargs"]["grandchildren"][1][0]
+                if original is grandchildren[1][0]
+                else estimate["kwargs"]["grandchildren"][1][1]
+            )
+            assert isinstance(current, Cluster)
+            np.testing.assert_array_equal(current.cells, original.cells[index])
+            np.testing.assert_array_equal(current.units, original.units[index])
+
+
 def test_tau_prior_variants_and_validation() -> None:
     """Check fixed prior summaries, speed ratio, and interval validation (U2.9, F4a, F4b, F4c)."""
     prior_a = tau_prior((0.6, 0.6), (0.3, 0.3))
     index_a = int(np.flatnonzero(prior_a > 0)[0])
+    assert np.count_nonzero(prior_a) == 1
     assert TAU_CENTERS[index_a] == pytest.approx(0.5715)
     assert prior_a[index_a] == pytest.approx(1000.0, rel=1e-12)
 
@@ -431,6 +537,7 @@ def test_tau_prior_variants_and_validation() -> None:
 
     prior_c = tau_prior((0.6, 0.6), (0.3, 0.3), speed_ratio=2.0)
     index_c = int(np.flatnonzero(prior_c > 0)[0])
+    assert np.count_nonzero(prior_c) == 1
     assert TAU_CENTERS[index_c] == pytest.approx(0.7275)
     assert prior_c[index_c] == pytest.approx(1000.0, rel=1e-12)
     with pytest.raises(ValueError, match="phi"):
@@ -462,37 +569,33 @@ def test_s_interval_and_quantiles() -> None:
     """Check point-mass and non-degenerate s intervals (U2.11, U2.11b)."""
     mother, d1, d2, _ = _f6_f7()
     start = estimate_junction(mother, d1, d2, variant="within")
-    point_pdf = tau_prior((0.6, 0.6), (0.3, 0.3))
-    point_post = posterior_summary(point_pdf, point_pdf)
+    prior_a = tau_prior((0.6, 0.6), (0.3, 0.3))
+    post_a = posterior_summary(prior_a, prior_a)
+    prior_c = tau_prior((0.6, 0.6), (0.3, 0.3), speed_ratio=2.0)
+    post_c = posterior_summary(prior_c, prior_c)
     query = d1.cells.mean(axis=0)
-    end_point = Junction(
-        tau=0.0,
-        point=query,
-        on_line=query,
-        mother_centroid=query,
-        daughter_midpoint=query + np.array([2.0, 2.0, 0.0, 0.0]),
-        variant="within",
-    )
-    lo, hi = s_interval(query, start, point_post, end_point, point_post)
-    probability = 0.5715
-    start_point = start.mother_centroid + probability * (
-        start.daughter_midpoint - start.mother_centroid
-    )
-    end_point_value = end_point.mother_centroid + probability * (
-        end_point.daughter_midpoint - end_point.mother_centroid
-    )
-    expected = project_s(query, start_point, end_point_value)
-    assert lo == expected
-    assert hi == expected
-
+    v1 = np.array([2.0, 2.0, 0.0, 0.0])
     end = Junction(
         tau=0.0,
         point=query,
         on_line=query,
         mother_centroid=query,
-        daughter_midpoint=query + 2.0 * np.array([2.0, 2.0, 0.0, 0.0]),
+        daughter_midpoint=query + 2.0 * v1,
         variant="within",
     )
+    lo, hi = s_interval(query, start, post_a, end, post_c)
+    start_probability = 0.5715
+    end_probability = 0.7275
+    start_point = start.mother_centroid + start_probability * (
+        start.daughter_midpoint - start.mother_centroid
+    )
+    end_point_value = end.mother_centroid + end_probability * (
+        end.daughter_midpoint - end.mother_centroid
+    )
+    expected = project_s(query, start_point, end_point_value)
+    assert lo == expected
+    assert hi == expected
+
     prior = np.exp(-0.5 * ((TAU_CENTERS - 0.5) / 0.1) ** 2)
     prior /= np.sum(prior) * TAU_WIDTH
     post = tau_posterior(prior, 0.7, 0.1)
@@ -609,7 +712,33 @@ def _assert_segment_run(
 def test_segment_bootstrap_groups_replicates_and_shares_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check shared query identity and full within-segment bootstrap results (U2.12)."""
+    """Check direct segment geometry and full within-segment bootstrap results (U2.12)."""
+    query_mean = np.array([1.0, 0.0])
+    start_direct = Junction(
+        0.0,
+        np.array([0.0, 1.0]),
+        np.array([0.0, 0.0]),
+        np.array([0.0, 5.0]),
+        np.array([0.0, -2.0]),
+        "within",
+    )
+    end_direct = Junction(
+        0.0,
+        np.array([2.0, 3.0]),
+        np.array([2.0, 0.0]),
+        np.array([4.0, 5.0]),
+        np.array([1.0, -2.0]),
+        "within",
+    )
+    assert segment_s(query_mean, start_direct, end_direct) == 0.5
+    assert isinstance(segment_s(query_mean, start_direct, end_direct), float)
+    assert project_s(query_mean, start_direct.on_line, end_direct.on_line) == 0.5
+    assert project_s(query_mean, start_direct.point, end_direct.point) == 0.0
+    assert project_s(query_mean, start_direct.mother_centroid, end_direct.mother_centroid) == 0.25
+    assert (
+        project_s(query_mean, start_direct.daughter_midpoint, end_direct.daughter_midpoint) == 1.0
+    )
+
     mother, query, sister, _ = _f6_f7()
     child0 = _cluster(query.cells + np.array([1.0, 1.0, 0.0, 0.0]), query.units.copy())
     child1 = _cluster(sister.cells + np.array([1.0, -1.0, 0.0, 0.0]), sister.units.copy())
@@ -695,3 +824,95 @@ def test_cluster_stores_validated_arrays_without_conversion() -> None:
         Cluster(np.zeros((2, 3), dtype=np.float32), units)
     with pytest.raises(ValueError, match="string"):
         Cluster(cells, np.array([1, 2]))
+
+
+def test_count_validation_and_rng_contracts() -> None:
+    """Check integer counts, no-draw failures, and vector-shape validation (r2e)."""
+    mother, query, sister, _ = _f6_f7()
+    child0 = _cluster(query.cells + np.array([1.0, 1.0, 0.0, 0.0]), query.units.copy())
+    child1 = _cluster(sister.cells + np.array([1.0, -1.0, 0.0, 0.0]), sister.units.copy())
+
+    for bad_count in (2.0, True, -1):
+        junction_rng = np.random.default_rng(11)
+        junction_state = copy.deepcopy(junction_rng.bit_generator.state)
+        with pytest.raises(ValueError):
+            bootstrap_junction(
+                mother,
+                query,
+                sister,
+                variant="within",
+                n_boot=bad_count,
+                rng=junction_rng,
+            )
+        assert junction_rng.bit_generator.state == junction_state
+
+        segment_rng = np.random.default_rng(11)
+        segment_state = copy.deepcopy(segment_rng.bit_generator.state)
+        with pytest.raises(ValueError):
+            landmarks.bootstrap_segment_s(
+                mother,
+                query,
+                sister,
+                child0,
+                child1,
+                variant="within",
+                n_boot=bad_count,
+                rng=segment_rng,
+            )
+        assert segment_rng.bit_generator.state == segment_state
+
+    junction_result = bootstrap_junction(
+        mother,
+        query,
+        sister,
+        variant="within",
+        n_boot=np.int64(2),
+        rng=np.random.default_rng(11),
+    )
+    assert type(junction_result.n_failed) is int
+    segment_result = landmarks.bootstrap_segment_s(
+        mother,
+        query,
+        sister,
+        child0,
+        child1,
+        variant="within",
+        n_boot=np.int64(2),
+        rng=np.random.default_rng(11),
+    )
+    assert type(segment_result.n_failed) is int
+
+    with pytest.raises(ValueError):
+        tau_prior((0.6, 0.6), (0.3, 0.3), n_grid=True)
+
+    direct_start = Junction(
+        0.0,
+        np.zeros(4),
+        np.zeros(4),
+        np.zeros(4),
+        np.ones(4),
+        "within",
+    )
+    direct_end = Junction(
+        0.0,
+        np.ones(4),
+        np.ones(4),
+        np.ones(4),
+        2.0 * np.ones(4),
+        "within",
+    )
+    with pytest.raises(ValueError):
+        segment_s(np.zeros((1, 4)), direct_start, direct_end)
+
+    bad_variant_rng = np.random.default_rng(17)
+    bad_variant_state = copy.deepcopy(bad_variant_rng.bit_generator.state)
+    with pytest.raises(ValueError, match="unknown variant"):
+        bootstrap_junction(
+            mother,
+            query,
+            sister,
+            variant="bad",
+            n_boot=2,
+            rng=bad_variant_rng,
+        )
+    assert bad_variant_rng.bit_generator.state == bad_variant_state

@@ -104,6 +104,16 @@ def _matrix(value: np.ndarray, name: str) -> np.ndarray:
     return array
 
 
+def _count(value: object, name: str, *, minimum: int = 1) -> int:
+    """Validate an integer count before converting it to a Python int."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    count = int(value)
+    if count < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value!r}")
+    return count
+
+
 def _cluster_centroid(cluster: Cluster, name: str) -> np.ndarray:
     if cluster.cells.shape[0] == 0:
         raise EstimationError("too_few_cells", f"{name} cluster has 0 cells, need >= 1")
@@ -454,8 +464,9 @@ def bootstrap_junction(
     Design ref: task spec 0b1 T2.3. The already-whitened clusters are not re-estimated
     inside the bootstrap.
     """
-    if n_boot < 1:
-        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    boot_count = _count(n_boot, "n_boot")
+    if variant not in {"within", "next_generation"}:
+        raise ValueError(f"unknown variant: {variant!r}")
     clusters = [mother, d1, d2]
     if variant == "next_generation":
         if grandchildren is None:
@@ -467,7 +478,7 @@ def bootstrap_junction(
         raise ValueError("grandchildren are forbidden for within")
     taus: list[float] = []
     failures: dict[str, int] = {}
-    for _ in range(n_boot):
+    for _ in range(boot_count):
         indices = resample_units([cluster.units for cluster in clusters], rng=rng)
         resampled = [
             Cluster(cluster.cells[index], cluster.units[index])
@@ -490,7 +501,9 @@ def bootstrap_junction(
             failures[error.reason] = failures.get(error.reason, 0) + 1
         else:
             taus.append(result.tau)
-    return BootstrapResult(np.asarray(taus, dtype=np.float64), n_boot - len(taus), failures)
+    return BootstrapResult(
+        np.asarray(taus, dtype=np.float64), int(boot_count - len(taus)), failures
+    )
 
 
 def segment_s(query_mean: np.ndarray, start: Junction, end: Junction) -> float:
@@ -519,7 +532,8 @@ def segment_s(query_mean: np.ndarray, start: Junction, end: Junction) -> float:
     -----
     Design ref: v0.5 §3A.3 and task spec 0b1 T2.3. This is the value used by the V gates.
     """
-    return float(project_s(query_mean, start.on_line, end.on_line))
+    query = _vector(query_mean, "query_mean")
+    return float(project_s(query, start.on_line, end.on_line))
 
 
 def bootstrap_segment_s(
@@ -565,8 +579,7 @@ def bootstrap_segment_s(
     Design ref: task spec 0b1 T2.3. Distinct input objects are resampled once per
     replicate. The endpoint posteriors are treated as shared through the query object.
     """
-    if n_boot < 1:
-        raise ValueError(f"n_boot must be >= 1, got {n_boot}")
+    boot_count = _count(n_boot, "n_boot")
     if variant == "within":
         if grandchildren_start is not None or grandchildren_end is not None:
             raise ValueError("grandchildren are forbidden for within")
@@ -600,7 +613,7 @@ def bootstrap_segment_s(
     successful_start: list[float] = []
     successful_end: list[float] = []
     failures: dict[str, int] = {}
-    for _ in range(n_boot):
+    for _ in range(boot_count):
         indices = resample_units([cluster.units for cluster in distinct], rng=rng)
         resampled_by_id = {
             id(cluster): Cluster(cluster.cells[index], cluster.units[index])
@@ -650,7 +663,7 @@ def bootstrap_segment_s(
         np.asarray(successful_s, dtype=np.float64),
         np.asarray(successful_start, dtype=np.float64),
         np.asarray(successful_end, dtype=np.float64),
-        n_boot - len(successful_s),
+        int(boot_count - len(successful_s)),
         failures,
     )
 
@@ -738,10 +751,9 @@ def tau_prior(
     ratio = float(np.asarray(speed_ratio, dtype=np.float64))
     if not np.isfinite(ratio) or ratio <= 0:
         raise ValueError(f"speed_ratio must be finite and > 0: {speed_ratio}")
-    if not isinstance(n_grid, (int, np.integer)) or n_grid < 1:
-        raise ValueError(f"n_grid must be an integer >= 1: {n_grid}")
-    phi_grid = phi_lo + (np.arange(n_grid) + 0.5) / n_grid * (phi_hi - phi_lo)
-    psi_grid = psi_lo + (np.arange(n_grid) + 0.5) / n_grid * (psi_hi - psi_lo)
+    grid_size = _count(n_grid, "n_grid")
+    phi_grid = phi_lo + (np.arange(grid_size) + 0.5) / grid_size * (phi_hi - phi_lo)
+    psi_grid = psi_lo + (np.arange(grid_size) + 0.5) / grid_size * (psi_hi - psi_lo)
     denominator = ratio * (1 - phi_grid[:, None]) + psi_grid[None, :]
     if np.any(denominator <= 0):
         raise ValueError(f"tau prior has a nonpositive denominator: min={denominator.min()}")
