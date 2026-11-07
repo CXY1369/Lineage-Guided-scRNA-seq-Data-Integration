@@ -55,6 +55,13 @@ def _as_vector(value: np.ndarray, name: str) -> np.ndarray:
     return array
 
 
+def _as_vector_shape(value: np.ndarray, name: str) -> np.ndarray:
+    array = np.asarray(value, dtype=np.float64)
+    if array.ndim != 1:
+        raise ValueError(f"{name} has shape {array.shape}, expected a 1-D array")
+    return array
+
+
 def _as_points(value: np.ndarray, name: str) -> np.ndarray:
     array = np.asarray(value, dtype=np.float64)
     if array.ndim not in (1, 2):
@@ -195,7 +202,7 @@ def squeeze_variance(s2: np.ndarray, df: float) -> tuple[np.ndarray, float, floa
     Design ref: task spec 0b1 T1.1. This is the equal-df legacy limma ``fitFDist`` path;
     the infinite-prior branch uses the arithmetic mean of ``s2``.
     """
-    variances = _as_vector(s2, "s2")
+    variances = _as_vector_shape(s2, "s2")
     if variances.size < 3:
         raise ValueError(f"s2 has shape {variances.shape}, need at least 3 values")
     df_array = np.asarray(df, dtype=np.float64)
@@ -300,7 +307,7 @@ def whiten(X: np.ndarray, var: np.ndarray) -> np.ndarray:
     vectors before projection.
     """
     values = _as_points(X, "X")
-    variances = _as_vector(var, "var")
+    variances = _as_vector_shape(var, "var")
     if values.shape[-1] != variances.shape[0]:
         raise ValueError(f"X shape {values.shape} and var shape {variances.shape} do not match")
     _require_positive_variance(variances, "var")

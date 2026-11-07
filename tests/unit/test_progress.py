@@ -35,6 +35,8 @@ def test_project_s_whitens_rows_and_rejects_degenerate_direction() -> None:
 
 def test_pooled_variance_uses_residual_degrees_of_freedom() -> None:
     """Check pooled within-group variance and singleton handling (U1.2)."""
+    # Group a gives SS=(2, 2), group b gives SS=(2, 2), so pooled=(4, 4)/2=(2, 2);
+    # singleton group c contributes no sum of squares or residual degrees of freedom.
     X = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 8.0], [7.0, 10.0], [20.0, 30.0]])
     groups = np.array(["a", "a", "b", "b", "c"])
 
@@ -93,6 +95,10 @@ def test_squeeze_variance_matches_fixed_values_and_rejects_bad_inputs() -> None:
     with pytest.raises(EstimationError, match="nonpositive") as error:
         squeeze_variance(np.array([1.0, 1.0, 0.0]), 4.0)
     assert error.value.reason == "nonpositive_variance"
+    for invalid in (np.array([1.0, np.nan, 2.0]), np.array([1.0, np.inf, 2.0])):
+        with pytest.raises(EstimationError) as error:
+            squeeze_variance(invalid, 4.0)
+        assert error.value.reason == "nonpositive_variance"
     with pytest.raises(ValueError, match="at least 3"):
         squeeze_variance(np.array([1.0, 1.0]), 4.0)
 
@@ -108,6 +114,13 @@ def test_metric_variance_selects_metrics_and_composes_shrinkage() -> None:
     assert euclid.pooled is None
     zscore = metric_variance(X, None, "zscore")
     np.testing.assert_allclose(zscore.var, X.var(axis=0, ddof=1))
+    assert euclid.df is None
+    assert euclid.d0 is None
+    assert euclid.s0_sq is None
+    assert zscore.pooled is None
+    assert zscore.df is None
+    assert zscore.d0 is None
+    assert zscore.s0_sq is None
     noise = metric_variance(X, groups, "noise", shrink=False)
     np.testing.assert_allclose(noise.var, pooled)
     assert noise.df == df
@@ -121,6 +134,21 @@ def test_metric_variance_selects_metrics_and_composes_shrinkage() -> None:
     assert shrunk.d0 == expected_d0
     assert shrunk.s0_sq == expected_s0
     assert not np.array_equal(shrunk.var, shrunk.pooled)
+
+    composition_X = np.array([[0.0], [1.0], [0.0], [3.0], [10.0]]) * np.array(
+        [0.1, 0.3, 1.0, 3.0, 10.0, 30.0]
+    )
+    composition_groups = np.array(["a", "a", "b", "b", "b"])
+    composition = metric_variance(composition_X, composition_groups, "noise", shrink=True)
+    composition_var, composition_d0, composition_s0 = squeeze_variance(
+        composition.pooled, composition.df
+    )
+    assert composition.df == 3.0
+    assert np.isfinite(composition.d0)
+    np.testing.assert_array_equal(composition.var, composition_var)
+    assert composition.d0 == composition_d0
+    assert composition.s0_sq == composition_s0
+    assert not np.array_equal(composition.var, composition.pooled)
 
     constant = np.column_stack([X[:, 0], np.ones(4)])
     with pytest.raises(EstimationError, match="nonpositive") as error:
@@ -136,3 +164,7 @@ def test_whiten_divides_by_standard_deviation() -> None:
     with pytest.raises(EstimationError, match="nonpositive") as error:
         whiten(X, np.array([1.0, 0.0]))
     assert error.value.reason == "nonpositive_variance"
+    for invalid in (np.array([1.0, np.nan]), np.array([1.0, np.inf])):
+        with pytest.raises(EstimationError) as error:
+            whiten(X, invalid)
+        assert error.value.reason == "nonpositive_variance"
