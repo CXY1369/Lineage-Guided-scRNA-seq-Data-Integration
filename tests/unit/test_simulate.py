@@ -93,6 +93,18 @@ class RecordingGenerator(np.random.Generator):
         return self._invoke("permutation", super().permutation, *args, **kwargs)
 
 
+def _recorded_argument(
+    call: tuple[str, tuple[Any, ...], dict[str, Any], Any],
+    position: int,
+    name: str,
+    default: Any = None,
+) -> Any:
+    """Read a recorded argument from its position or numpy keyword name."""
+    if position < len(call[1]):
+        return call[1][position]
+    return call[2].get(name, default)
+
+
 def test_binary_lineage_builds_ordered_full_tree() -> None:
     """Check node names, timing, sisters, generations, and validation (U3.1)."""
     lineage = binary_lineage([10.0, 12.0, 15.0])
@@ -388,7 +400,7 @@ def test_random_draw_sequences_are_pinned() -> None:
     )
     assert len(trajectory_recording.calls) == 11
     assert [call[0] for call in trajectory_recording.calls] == ["standard_normal"] * 11
-    assert all(call[1] == (8,) and call[2] == {} for call in trajectory_recording.calls)
+    assert all(_recorded_argument(call, 0, "size") == 8 for call in trajectory_recording.calls)
 
     snapshot_recording = RecordingGenerator(1)
     sample_snapshot(
@@ -409,10 +421,13 @@ def test_random_draw_sequences_are_pinned() -> None:
         "random",
         "random",
     ]
-    assert snapshot_recording.calls[0][1] == (2.0, 4.0)
-    assert snapshot_recording.calls[2][1] == (12.0, 14.0)
-    assert snapshot_recording.calls[5][1] == (12.0, 14.0)
-    assert all(call[2] == {} for call in snapshot_recording.calls)
+    for index, (low, high) in ((0, (2.0, 4.0)), (2, (12.0, 14.0)), (5, (12.0, 14.0))):
+        call = snapshot_recording.calls[index]
+        assert _recorded_argument(call, 0, "low") == low
+        assert _recorded_argument(call, 1, "high") == high
+        assert _recorded_argument(call, 2, "size") is None
+    for index in (1, 3, 4, 6, 7):
+        assert _recorded_argument(snapshot_recording.calls[index], 0, "size") is None
 
     dense_recording = RecordingGenerator(2)
     _, dense_obs = sample_dense(
@@ -430,9 +445,18 @@ def test_random_draw_sequences_are_pinned() -> None:
         "integers",
     ] * 3
     for index in range(0, 9, 3):
-        assert dense_recording.calls[index][1] == (12.0, 14.0)
-        assert dense_recording.calls[index + 1][1] == (2,)
-        assert dense_recording.calls[index + 2][1] == (5,)
+        uniform = dense_recording.calls[index]
+        assert _recorded_argument(uniform, 0, "low") == 12.0
+        assert _recorded_argument(uniform, 1, "high") == 14.0
+        assert _recorded_argument(uniform, 2, "size") is None
+        first_integer = dense_recording.calls[index + 1]
+        assert _recorded_argument(first_integer, 0, "low") == 2
+        assert _recorded_argument(first_integer, 1, "high") is None
+        assert _recorded_argument(first_integer, 2, "size") is None
+        second_integer = dense_recording.calls[index + 2]
+        assert _recorded_argument(second_integer, 0, "low") == 5
+        assert _recorded_argument(second_integer, 1, "high") is None
+        assert _recorded_argument(second_integer, 2, "size") is None
 
     bias_recording = RecordingGenerator(3)
     state_bias(
@@ -444,10 +468,13 @@ def test_random_draw_sequences_are_pinned() -> None:
         rng=bias_recording,
     )
     assert [call[0] for call in bias_recording.calls] == ["choice", "choice"]
-    assert bias_recording.calls[0][1] == (10,)
-    assert bias_recording.calls[0][2] == {"size": 3, "replace": False}
-    np.testing.assert_array_equal(bias_recording.calls[1][1][0], [-1.0, 1.0])
-    assert bias_recording.calls[1][2] == {"size": 3}
+    first_choice = bias_recording.calls[0]
+    assert _recorded_argument(first_choice, 0, "a") == 10
+    assert _recorded_argument(first_choice, 1, "size") == 3
+    assert _recorded_argument(first_choice, 2, "replace", True) is False
+    second_choice = bias_recording.calls[1]
+    np.testing.assert_array_equal(_recorded_argument(second_choice, 0, "a"), [-1.0, 1.0])
+    assert _recorded_argument(second_choice, 1, "size") == 3
 
     count_recording = RecordingGenerator(4)
     platform_counts(
@@ -467,12 +494,47 @@ def test_random_draw_sequences_are_pinned() -> None:
         "poisson",
         "random",
     ]
-    assert count_recording.calls[0][1] == ((6, 5),)
-    assert count_recording.calls[1][1] == (6,)
-    assert count_recording.calls[2][1][0] == 2.0
-    assert np.asarray(count_recording.calls[2][1][1]).shape == (6, 5)
-    assert np.asarray(count_recording.calls[3][1][0]).shape == (6, 5)
-    assert count_recording.calls[4][1] == ((6, 5),)
+    assert _recorded_argument(count_recording.calls[0], 0, "size") == (6, 5)
+    assert _recorded_argument(count_recording.calls[1], 0, "size") == 6
+    assert _recorded_argument(count_recording.calls[2], 0, "shape") == 2.0
+    assert np.asarray(_recorded_argument(count_recording.calls[2], 1, "scale")).shape == (6, 5)
+    assert np.asarray(_recorded_argument(count_recording.calls[3], 0, "lam")).shape == (6, 5)
+    assert _recorded_argument(count_recording.calls[4], 0, "size") == (6, 5)
+
+    label_lineage, label_trajectory = _trajectory()
+    _, label_obs = sample_snapshot(
+        label_lineage,
+        label_trajectory,
+        [(2.0, 4.0), (12.0, 14.0), (22.0, 24.0)],
+        2,
+        rng=np.random.default_rng(10),
+    )
+    swap_recording = RecordingGenerator(13)
+    swap_sister_labels(
+        label_obs,
+        label_lineage,
+        prob=0.5,
+        rng=swap_recording,
+    )
+    assert [call[0] for call in swap_recording.calls] == ["random"]
+    assert _recorded_argument(swap_recording.calls[0], 0, "size") == len(label_obs)
+
+    contaminate_fixture = pd.DataFrame(
+        {
+            "node": ["a", "b", "c", "d"],
+            "label": ["source", "target", "other", "source"],
+        }
+    )
+    contaminate_recording = RecordingGenerator(14)
+    contaminate_labels(
+        contaminate_fixture,
+        source_label="source",
+        target_label="target",
+        prob=0.5,
+        rng=contaminate_recording,
+    )
+    assert [call[0] for call in contaminate_recording.calls] == ["random"]
+    assert _recorded_argument(contaminate_recording.calls[0], 0, "size") == 4
 
 
 def test_sample_snapshot_matches_alive_nodes_and_empty_drop() -> None:
@@ -757,13 +819,12 @@ def test_shuffle_labels_applies_each_generation_permutation() -> None:
     )
     recording = RecordingGenerator(12)
     shuffled = shuffle_labels_within_generation(obs, rng=recording)
-    permutation_calls = [call for call in recording.calls if call[0] == "permutation"]
-    assert len(permutation_calls) == 3
-    for generation, call in enumerate(permutation_calls):
+    assert len(recording.calls) == 3
+    assert [call[0] for call in recording.calls] == ["permutation"] * 3
+    for generation, call in enumerate(recording.calls):
         positions = np.flatnonzero(obs["generation"].to_numpy() == generation)
         permutation = np.asarray(call[3])
-        assert call[1] == (len(positions),)
-        assert call[2] == {}
+        assert _recorded_argument(call, 0, "x") == len(positions)
         original = obs.iloc[positions]["label"].to_numpy()
         actual = shuffled.iloc[positions]["label"].to_numpy()
         np.testing.assert_array_equal(actual, original[permutation])
