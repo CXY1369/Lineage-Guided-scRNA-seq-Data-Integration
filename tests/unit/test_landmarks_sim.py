@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from lgi.landmarks import (
     TAU_WIDTH,
@@ -117,8 +118,8 @@ def test_affine_platform_invariance_across_landmarks() -> None:
     second_no_shrink = _estimate_all(X2, obs, shrink=False)
     first_shrink = _estimate_all(X1, obs, shrink=True)
     third_shrink = _estimate_all(X3, obs, shrink=True)
-    np.testing.assert_allclose(first_no_shrink, second_no_shrink, atol=1e-10)
-    np.testing.assert_allclose(first_shrink, third_shrink, atol=1e-10)
+    np.testing.assert_allclose(first_no_shrink, second_no_shrink, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(first_shrink, third_shrink, atol=1e-10, rtol=0)
 
 
 def test_low_noise_landmark_recovery() -> None:
@@ -198,5 +199,5 @@ def test_misspecified_clock_prior_has_finite_posterior() -> None:
     prior = tau_prior((0.0, 0.1), (0.9, 1.0))
     posterior = tau_posterior(prior, junction.tau, 0.05)
     assert np.all(np.isfinite(posterior.pdf))
-    assert np.sum(posterior.pdf) * TAU_WIDTH == 1.0
+    assert np.sum(posterior.pdf) * TAU_WIDTH == pytest.approx(1.0, abs=1e-12)
     assert posterior.q025 <= posterior.mean <= posterior.q975

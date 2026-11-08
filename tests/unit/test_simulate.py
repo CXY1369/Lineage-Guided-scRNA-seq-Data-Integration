@@ -71,12 +71,13 @@ def test_simulate_trajectory_has_branching_geometry() -> None:
         assert np.dot(displacement, trajectory.bend[name]) == pytest.approx(0.0, abs=1e-10)
         assert np.linalg.norm(trajectory.bend[name]) == pytest.approx(8.0, abs=1e-10)
         np.testing.assert_allclose(
-            position(trajectory, name, 0.0), trajectory.start[name], atol=1e-10
+            position(trajectory, name, 0.0), trajectory.start[name], atol=1e-10, rtol=0
         )
         np.testing.assert_allclose(
             position(trajectory, name, 1.0),
             trajectory.start[name] + displacement,
             atol=1e-10,
+            rtol=0,
         )
     for name, node in lineage.items():
         if not node.children:
@@ -89,7 +90,12 @@ def test_simulate_trajectory_has_branching_geometry() -> None:
             assert np.dot(child / np.linalg.norm(child), parent_direction) == pytest.approx(
                 theta, abs=1e-10
             )
-        np.testing.assert_allclose(children[0] + children[1], 2 * 40.0 * theta * parent_direction)
+        np.testing.assert_allclose(
+            children[0] + children[1],
+            2 * 40.0 * theta * parent_direction,
+            atol=1e-10,
+            rtol=0,
+        )
         for child in node.children:
             np.testing.assert_array_equal(trajectory.start[child], division_point(trajectory, name))
 
@@ -282,8 +288,8 @@ def test_platform_gaussian_affine_properties() -> None:
         proportional_noise=False,
         rng=np.random.default_rng(8),
     )
-    np.testing.assert_allclose(proportional, a * base + b, atol=1e-10)
-    np.testing.assert_allclose(additive - base, (a - 1) * sigma * latent + b, atol=1e-10)
+    np.testing.assert_allclose(proportional, a * base + b, atol=1e-10, rtol=0)
+    np.testing.assert_allclose(additive - base, (a - 1) * sigma * latent + b, atol=1e-10, rtol=0)
 
 
 def test_state_bias_changes_only_selected_states_and_genes() -> None:

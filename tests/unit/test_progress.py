@@ -64,12 +64,12 @@ def test_trigamma_inverse_matches_special_function_and_edges() -> None:
 def test_squeeze_variance_matches_fixed_values_and_rejects_bad_inputs() -> None:
     """Check F3, F3b, F3c, F3d, and variance validation (U1.4)."""
     var, d0, s0_sq = squeeze_variance(np.ones(5), 4.0)
-    np.testing.assert_allclose(var, 1.0, atol=1e-12)
+    np.testing.assert_allclose(var, 1.0, atol=1e-12, rtol=0)
     assert np.isinf(d0)
     assert s0_sq == pytest.approx(1.0, abs=1e-12)
 
     var_d, d0_d, s0_d = squeeze_variance(np.array([0.5, 1.0, 2.0, 1.5, 0.75]), 4.0)
-    np.testing.assert_allclose(var_d, 1.15, atol=1e-12)
+    np.testing.assert_allclose(var_d, 1.15, atol=1e-12, rtol=0)
     assert np.isinf(d0_d)
     assert s0_d == pytest.approx(1.15, abs=1e-12)
 
@@ -87,11 +87,11 @@ def test_squeeze_variance_matches_fixed_values_and_rejects_bad_inputs() -> None:
         ],
         rtol=1e-9,
     )
-    assert d0_b == pytest.approx(6.76848836617, rel=1e-9)
-    assert s0_b == pytest.approx(1.20079272248, rel=1e-9)
+    assert d0_b == pytest.approx(6.76848836617, rel=1e-9, abs=0)
+    assert s0_b == pytest.approx(1.20079272248, rel=1e-9, abs=0)
 
     scaled, _, _ = squeeze_variance(3.0 * s2, 4.0)
-    np.testing.assert_allclose(scaled, 3.0 * var_b, atol=1e-12)
+    np.testing.assert_allclose(scaled, 3.0 * var_b, atol=1e-12, rtol=0)
     with pytest.raises(EstimationError, match="nonpositive") as error:
         squeeze_variance(np.array([1.0, 1.0, 0.0]), 4.0)
     assert error.value.reason == "nonpositive_variance"

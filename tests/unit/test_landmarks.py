@@ -204,7 +204,7 @@ def test_intersect_lines_and_parallel_error() -> None:
     points = np.array([[0.0, 2.0], [1.0, 0.0], [0.0, 1.0]])
     dirs = np.array([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]) / np.array([[1.0], [1.0], [np.sqrt(2.0)]])
 
-    np.testing.assert_allclose(intersect_lines_2d(points, dirs), [1.0, 2.0], atol=1e-12)
+    np.testing.assert_allclose(intersect_lines_2d(points, dirs), [1.0, 2.0], atol=1e-12, rtol=0)
     with pytest.raises(EstimationError, match="parallel") as error:
         intersect_lines_2d(np.array([[0.0, 0.0], [1.0, 1.0]]), np.array([[1.0, 0.0], [1.0, 0.0]]))
     assert error.value.reason == "parallel_lines"
@@ -216,14 +216,14 @@ def test_division_plane_and_cluster_direction_validation() -> None:
     c1 = np.array([1.0, 0.0, 0.0, 0.0])
     c2 = np.array([0.0, 1.0, 0.0, 0.0])
     _, Q = division_plane(origin, c1, c2)
-    np.testing.assert_allclose(Q.T @ Q, np.eye(2), atol=1e-12)
+    np.testing.assert_allclose(Q.T @ Q, np.eye(2), atol=1e-12, rtol=0)
     with pytest.raises(EstimationError, match="collinear") as error:
         division_plane(origin, c1, 2.0 * c1)
     assert error.value.reason == "collinear_centroids"
 
     cells = np.array([t * np.array([0.6, 0.8, 0.0, 0.0]) for t in (-1.0, 0.0, 1.0)])
     direction = cluster_direction(cells, origin, np.eye(4, 2))
-    np.testing.assert_allclose(direction, [0.6, 0.8], atol=1e-12)
+    np.testing.assert_allclose(direction, [0.6, 0.8], atol=1e-12, rtol=0)
     with pytest.raises(EstimationError, match="cells") as error:
         cluster_direction(cells[:1], origin, np.eye(4, 2))
     assert error.value.reason == "too_few_cells"
@@ -241,8 +241,8 @@ def test_f6_within_junction() -> None:
 
     assert junction.variant == "within"
     assert junction.tau == pytest.approx(4 / 7, abs=1e-12)
-    np.testing.assert_allclose(junction.point, B, atol=1e-12)
-    np.testing.assert_allclose(junction.on_line, B, atol=1e-12)
+    np.testing.assert_allclose(junction.point, B, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(junction.on_line, B, atol=1e-12, rtol=0)
     for cluster in (mother, d1, d2):
         np.testing.assert_array_equal(cluster.units, np.array(["e1", "e2", "e3"]))
 
@@ -259,15 +259,19 @@ def test_f7_distinguishes_junction_variants() -> None:
 
     assert within.tau == pytest.approx(0.7775102123986707, abs=1e-9)
     assert next_generation.tau == pytest.approx(4 / 7, abs=1e-12)
-    np.testing.assert_allclose(next_generation.point, B, atol=1e-12)
-    np.testing.assert_allclose(next_generation.on_line, B, atol=1e-12)
+    np.testing.assert_allclose(next_generation.point, B, atol=1e-12, rtol=0)
+    np.testing.assert_allclose(next_generation.on_line, B, atol=1e-12, rtol=0)
     np.testing.assert_allclose(
-        next_generation.mother_centroid, mother.cells.mean(axis=0), atol=1e-12
+        next_generation.mother_centroid,
+        mother.cells.mean(axis=0),
+        atol=1e-12,
+        rtol=0,
     )
     np.testing.assert_allclose(
         next_generation.daughter_midpoint,
         (d1.cells.mean(axis=0) + d2.cells.mean(axis=0)) / 2,
         atol=1e-12,
+        rtol=0,
     )
 
 
@@ -413,7 +417,7 @@ def test_bootstrap_junction_checks_joint_replicates_and_failures(
             continue
         assert isinstance(outcome, landmarks.Junction)
         returned_taus.append(outcome.tau)
-        np.testing.assert_allclose(outcome.point, true_B, atol=1e-9)
+        np.testing.assert_allclose(outcome.point, true_B, atol=1e-9, rtol=0)
         cm = estimate["mother"].cells.mean(axis=0)
         midpoint = (estimate["d1"].cells.mean(axis=0) + estimate["d2"].cells.mean(axis=0)) / 2
         direction = midpoint - cm
@@ -529,7 +533,7 @@ def test_tau_prior_variants_and_validation() -> None:
     index_a = int(np.flatnonzero(prior_a > 0)[0])
     assert np.count_nonzero(prior_a) == 1
     assert TAU_CENTERS[index_a] == pytest.approx(0.5715)
-    assert prior_a[index_a] == pytest.approx(1000.0, rel=1e-12)
+    assert prior_a[index_a] == pytest.approx(1000.0, rel=1e-12, abs=0)
 
     prior_b = tau_prior((0.5, 0.7), (0.2, 0.4))
     mean_b = float(np.sum(TAU_CENTERS * prior_b * TAU_WIDTH))
@@ -539,7 +543,7 @@ def test_tau_prior_variants_and_validation() -> None:
     index_c = int(np.flatnonzero(prior_c > 0)[0])
     assert np.count_nonzero(prior_c) == 1
     assert TAU_CENTERS[index_c] == pytest.approx(0.7275)
-    assert prior_c[index_c] == pytest.approx(1000.0, rel=1e-12)
+    assert prior_c[index_c] == pytest.approx(1000.0, rel=1e-12, abs=0)
     with pytest.raises(ValueError, match="phi"):
         tau_prior((0.7, 0.5), (0.3, 0.3))
     with pytest.raises(ValueError, match="denominator"):
