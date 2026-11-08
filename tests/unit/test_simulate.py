@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -39,6 +42,57 @@ def _trajectory(n_genes: int = 8) -> tuple[dict[str, SimNode], Trajectory]:
     return lineage, trajectory
 
 
+class RecordingGenerator(np.random.Generator):
+    """Record only outermost random-generator calls for draw-order tests."""
+
+    def __init__(self, seed: int) -> None:
+        super().__init__(np.random.PCG64(seed))
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any], Any]] = []
+        self._depth = 0
+
+    def _invoke(self, name: str, method: Any, *args: Any, **kwargs: Any) -> Any:
+        self._depth += 1
+        try:
+            result = method(*args, **kwargs)
+        finally:
+            self._depth -= 1
+        if self._depth == 0:
+            self.calls.append((name, args, kwargs, result))
+        return result
+
+    def standard_normal(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost standard-normal draw."""
+        return self._invoke("standard_normal", super().standard_normal, *args, **kwargs)
+
+    def uniform(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost uniform draw."""
+        return self._invoke("uniform", super().uniform, *args, **kwargs)
+
+    def random(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost uniform-on-the-unit-interval draw."""
+        return self._invoke("random", super().random, *args, **kwargs)
+
+    def integers(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost integer draw."""
+        return self._invoke("integers", super().integers, *args, **kwargs)
+
+    def choice(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost choice draw."""
+        return self._invoke("choice", super().choice, *args, **kwargs)
+
+    def gamma(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost gamma draw."""
+        return self._invoke("gamma", super().gamma, *args, **kwargs)
+
+    def poisson(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost Poisson draw."""
+        return self._invoke("poisson", super().poisson, *args, **kwargs)
+
+    def permutation(self, *args: Any, **kwargs: Any) -> Any:
+        """Record an outermost permutation draw."""
+        return self._invoke("permutation", super().permutation, *args, **kwargs)
+
+
 def test_binary_lineage_builds_ordered_full_tree() -> None:
     """Check node names, timing, sisters, generations, and validation (U3.1)."""
     lineage = binary_lineage([10.0, 12.0, 15.0])
@@ -55,8 +109,8 @@ def test_binary_lineage_builds_ordered_full_tree() -> None:
     assert lineage["r01"].division == 37.0
     assert lineage["r01"].sister == "r00"
     assert lineage["r01"].generation == 2
-    assert lineage["r00"].children == ()
-    assert lineage["r11"].children == ()
+    for leaf in ("r00", "r01", "r10", "r11"):
+        assert lineage[leaf].children == ()
     with pytest.raises(ValueError, match="positive"):
         binary_lineage([10.0, 0.0])
 
@@ -100,9 +154,105 @@ def test_simulate_trajectory_has_branching_geometry() -> None:
             np.testing.assert_array_equal(trajectory.start[child], division_point(trajectory, name))
 
 
+def test_position_checks_interior_scalar_and_vector_phases() -> None:
+    """Check the scalar and vector bend formula at interior phases (U3.2b)."""
+    lineage, trajectory = _trajectory(50)
+    for name in lineage:
+        start = trajectory.start[name]
+        displacement = trajectory.displacement[name]
+        bend = trajectory.bend[name]
+        expected_half = start + 0.5 * displacement + bend
+        np.testing.assert_allclose(
+            position(trajectory, name, 0.5), expected_half, atol=1e-10, rtol=0
+        )
+        phases = np.array([0.0, 0.25, 1.0])
+        vector_result = position(trajectory, name, phases)
+        assert vector_result.shape == (3, 50)
+        for index, phase in enumerate(phases):
+            np.testing.assert_allclose(
+                vector_result[index],
+                position(trajectory, name, phase),
+                atol=1e-10,
+                rtol=0,
+            )
+        np.testing.assert_allclose(
+            vector_result[1],
+            start + 0.25 * displacement + 0.75 * bend,
+            atol=1e-10,
+            rtol=0,
+        )
+
+
+def test_simulate_trajectory_reconstructs_recorded_draws() -> None:
+    """Check the three-pass trajectory construction and sister sign (U3.2c)."""
+    lineage = binary_lineage([10.0, 10.0, 10.0])
+    recording = RecordingGenerator(7)
+    trajectory = simulate_trajectory(
+        lineage,
+        8,
+        segment_length=40.0,
+        divergence_deg=30.0,
+        curvature=0.2,
+        rng=recording,
+    )
+    assert len(recording.calls) == 11
+    assert [call[0] for call in recording.calls] == ["standard_normal"] * 11
+    draws = [np.asarray(call[3]) for call in recording.calls]
+
+    def unit(value: np.ndarray) -> np.ndarray:
+        return value / np.linalg.norm(value)
+
+    cosine = np.cos(np.deg2rad(30.0))
+    sine = np.sin(np.deg2rad(30.0))
+    expected_displacement = {"r": 40.0 * unit(draws[0])}
+    internal_nodes = [name for name, value in lineage.items() if value.children]
+    for index, node in enumerate(internal_nodes, 1):
+        parent_direction = unit(expected_displacement[node])
+        sister_direction = unit(
+            draws[index] - np.dot(draws[index], parent_direction) * parent_direction
+        )
+        child0, child1 = lineage[node].children
+        expected_displacement[child0] = 40.0 * (cosine * parent_direction + sine * sister_direction)
+        expected_displacement[child1] = 40.0 * (cosine * parent_direction - sine * sister_direction)
+    for name, expected in expected_displacement.items():
+        np.testing.assert_allclose(trajectory.displacement[name], expected, atol=1e-10, rtol=0)
+    for index, name in enumerate(lineage, 4):
+        direction = unit(expected_displacement[name])
+        expected_bend = (
+            0.2 * 40.0 * unit(draws[index] - np.dot(draws[index], direction) * direction)
+        )
+        np.testing.assert_allclose(trajectory.bend[name], expected_bend, atol=1e-10, rtol=0)
+
+
 def test_random_functions_are_deterministic_for_same_seed() -> None:
     """Check same-seed equality and different-seed latent trajectories (U3.3)."""
     lineage, trajectory = _trajectory()
+    same_seed_trajectory = simulate_trajectory(
+        lineage,
+        8,
+        segment_length=40.0,
+        divergence_deg=30.0,
+        curvature=0.2,
+        rng=np.random.default_rng(5),
+    )
+    same_seed_trajectory_2 = simulate_trajectory(
+        lineage,
+        8,
+        segment_length=40.0,
+        divergence_deg=30.0,
+        curvature=0.2,
+        rng=np.random.default_rng(5),
+    )
+    for node in lineage:
+        np.testing.assert_array_equal(
+            same_seed_trajectory.start[node], same_seed_trajectory_2.start[node]
+        )
+        np.testing.assert_array_equal(
+            same_seed_trajectory.displacement[node], same_seed_trajectory_2.displacement[node]
+        )
+        np.testing.assert_array_equal(
+            same_seed_trajectory.bend[node], same_seed_trajectory_2.bend[node]
+        )
     latent_snapshot, obs_snapshot = sample_snapshot(
         lineage,
         trajectory,
@@ -191,24 +341,148 @@ def test_random_functions_are_deterministic_for_same_seed() -> None:
     )
     assert contaminated.equals(contaminated_2)
 
-    different = simulate_trajectory(
+    seeded_latents = []
+    for seed in (5, 6):
+        seeded_rng = np.random.default_rng(seed)
+        seeded_trajectory = simulate_trajectory(
+            lineage,
+            8,
+            segment_length=40.0,
+            divergence_deg=30.0,
+            curvature=0.2,
+            rng=seeded_rng,
+        )
+        seeded_latent, _ = sample_snapshot(
+            lineage,
+            seeded_trajectory,
+            [(2.0, 4.0), (12.0, 14.0)],
+            [2, 2],
+            drop_prob=0.0,
+            rng=seeded_rng,
+        )
+        seeded_latents.append(seeded_latent)
+    assert seeded_latents[0].shape == seeded_latents[1].shape
+    assert not np.array_equal(seeded_latents[0], seeded_latents[1])
+
+
+def test_random_draw_sequences_are_pinned() -> None:
+    """Check the documented outermost RNG call sequences (U3.3b)."""
+    lineage = binary_lineage([10.0, 10.0, 10.0])
+    trajectory = simulate_trajectory(
         lineage,
         8,
         segment_length=40.0,
         divergence_deg=30.0,
         curvature=0.2,
-        rng=np.random.default_rng(6),
+        rng=np.random.default_rng(0),
     )
-    assert not np.array_equal(trajectory.displacement["r"], different.displacement["r"])
+
+    trajectory_recording = RecordingGenerator(0)
+    simulate_trajectory(
+        lineage,
+        8,
+        segment_length=40.0,
+        divergence_deg=30.0,
+        curvature=0.0,
+        rng=trajectory_recording,
+    )
+    assert len(trajectory_recording.calls) == 11
+    assert [call[0] for call in trajectory_recording.calls] == ["standard_normal"] * 11
+    assert all(call[1] == (8,) and call[2] == {} for call in trajectory_recording.calls)
+
+    snapshot_recording = RecordingGenerator(1)
+    sample_snapshot(
+        lineage,
+        trajectory,
+        [(2.0, 4.0), (12.0, 14.0)],
+        [1, 2],
+        drop_prob=0.0,
+        rng=snapshot_recording,
+    )
+    assert [call[0] for call in snapshot_recording.calls] == [
+        "uniform",
+        "random",
+        "uniform",
+        "random",
+        "random",
+        "uniform",
+        "random",
+        "random",
+    ]
+    assert snapshot_recording.calls[0][1] == (2.0, 4.0)
+    assert snapshot_recording.calls[2][1] == (12.0, 14.0)
+    assert snapshot_recording.calls[5][1] == (12.0, 14.0)
+    assert all(call[2] == {} for call in snapshot_recording.calls)
+
+    dense_recording = RecordingGenerator(2)
+    _, dense_obs = sample_dense(
+        lineage,
+        trajectory,
+        3,
+        (12.0, 14.0),
+        5,
+        rng=dense_recording,
+    )
+    assert len(dense_recording.calls) == 9
+    assert [call[0] for call in dense_recording.calls] == [
+        "uniform",
+        "integers",
+        "integers",
+    ] * 3
+    for index in range(0, 9, 3):
+        assert dense_recording.calls[index][1] == (12.0, 14.0)
+        assert dense_recording.calls[index + 1][1] == (2,)
+        assert dense_recording.calls[index + 2][1] == (5,)
+
+    bias_recording = RecordingGenerator(3)
+    state_bias(
+        dense_obs,
+        10,
+        nodes=["r0"],
+        magnitude=1.0,
+        gene_fraction=0.3,
+        rng=bias_recording,
+    )
+    assert [call[0] for call in bias_recording.calls] == ["choice", "choice"]
+    assert bias_recording.calls[0][1] == (10,)
+    assert bias_recording.calls[0][2] == {"size": 3, "replace": False}
+    np.testing.assert_array_equal(bias_recording.calls[1][1][0], [-1.0, 1.0])
+    assert bias_recording.calls[1][2] == {"size": 3}
+
+    count_recording = RecordingGenerator(4)
+    platform_counts(
+        np.zeros((6, 5)),
+        np.ones(5),
+        base_log_expr=np.zeros(5),
+        depth_median=100.0,
+        depth_log_sd=0.5,
+        dispersion=0.5,
+        zero_inflation=0.2,
+        rng=count_recording,
+    )
+    assert [call[0] for call in count_recording.calls] == [
+        "standard_normal",
+        "standard_normal",
+        "gamma",
+        "poisson",
+        "random",
+    ]
+    assert count_recording.calls[0][1] == ((6, 5),)
+    assert count_recording.calls[1][1] == (6,)
+    assert count_recording.calls[2][1][0] == 2.0
+    assert np.asarray(count_recording.calls[2][1][1]).shape == (6, 5)
+    assert np.asarray(count_recording.calls[3][1][0]).shape == (6, 5)
+    assert count_recording.calls[4][1] == ((6, 5),)
 
 
 def test_sample_snapshot_matches_alive_nodes_and_empty_drop() -> None:
     """Check snapshot ordering, phases, dtypes, and drop behavior (U3.4)."""
     lineage, trajectory = _trajectory()
+    windows = [(2.0, 4.0), (12.0, 14.0)]
     latent, obs = sample_snapshot(
         lineage,
         trajectory,
-        [(2.0, 4.0), (12.0, 14.0)],
+        windows,
         [2, 2],
         drop_prob=0.0,
         rng=np.random.default_rng(2),
@@ -218,6 +492,17 @@ def test_sample_snapshot_matches_alive_nodes_and_empty_drop() -> None:
     assert obs["stage"].dtype == np.dtype("int64")
     assert obs["time"].dtype == np.dtype("float64")
     assert obs["phase"].dtype == np.dtype("float64")
+    expected_units = ["s0u0", "s0u1", "s1u0", "s1u1"]
+    assert obs["unit"].drop_duplicates().tolist() == expected_units
+    for unit, group in obs.groupby("unit", sort=False):
+        assert group["time"].nunique() == 1
+        time = float(group["time"].iloc[0])
+        stage = int(group["stage"].iloc[0])
+        lo, hi = windows[stage]
+        assert lo <= time <= hi
+        alive = [name for name, node in lineage.items() if node.birth <= time < node.division]
+        assert group["node"].tolist() == alive
+        assert group["unit"].eq(unit).all()
     for row, value in zip(obs.itertuples(), latent, strict=True):
         node = lineage[row.node]
         assert node.birth <= row.time < node.division
@@ -389,6 +674,40 @@ def test_platform_counts_zero_inflation_draws_last() -> None:
         )
 
 
+def test_platform_counts_depth_and_dispersion_moments() -> None:
+    """Check log-depth variation and negative-binomial dispersion moments (U3.7c)."""
+    G = 20
+    n = 4000
+    latent = np.zeros((n, G))
+    sigma = np.full(G, 1e-8)
+    base_log_expr = np.zeros(G)
+    depth_counts = platform_counts(
+        latent,
+        sigma,
+        base_log_expr=base_log_expr,
+        depth_median=10_000.0,
+        depth_log_sd=1.0,
+        dispersion=0.0,
+        rng=np.random.default_rng(5),
+    )
+    log_depth = np.log(depth_counts.sum(axis=1))
+    assert 0.95 < np.std(log_depth, ddof=0) < 1.05
+
+    dispersion_counts = platform_counts(
+        latent,
+        sigma,
+        base_log_expr=base_log_expr,
+        depth_median=1000.0,
+        depth_log_sd=0.0,
+        dispersion=0.5,
+        rng=np.random.default_rng(6),
+    )
+    means = dispersion_counts.mean(axis=0)
+    variances = dispersion_counts.var(axis=0, ddof=1)
+    moment_ratio = (variances / means - 1.0) / means
+    assert np.all((moment_ratio > 0.4) & (moment_ratio < 0.6))
+
+
 def test_log_normalize_matches_fixed_values_and_rejects_zero_rows() -> None:
     """Check S9 log normalization and zero-row errors (U3.8, S9)."""
     counts = np.array([[1.0, 3.0], [0.0, 4.0]])
@@ -401,13 +720,15 @@ def test_log_normalize_matches_fixed_values_and_rejects_zero_rows() -> None:
 def test_label_corruption_preserves_truth_and_multisets() -> None:
     """Check sister swaps, generation shuffles, and their label-only effects (U3.9)."""
     lineage, trajectory = _trajectory()
+    windows = [(2.0, 4.0), (12.0, 14.0), (22.0, 24.0)]
     _, obs = sample_snapshot(
         lineage,
         trajectory,
-        [(2.0, 4.0)],
+        windows,
         2,
         rng=np.random.default_rng(10),
     )
+    assert set(obs["generation"]) == {0, 1, 2}
     unchanged = swap_sister_labels(obs, lineage, prob=0.0, rng=np.random.default_rng(10))
     assert unchanged.equals(obs)
     swapped = swap_sister_labels(obs, lineage, prob=1.0, rng=np.random.default_rng(10))
@@ -424,9 +745,38 @@ def test_label_corruption_preserves_truth_and_multisets() -> None:
     assert np.array_equal(shuffled["node"], obs["node"])
 
 
+def test_shuffle_labels_applies_each_generation_permutation() -> None:
+    """Check one ascending permutation per generation and its application (U3.9b)."""
+    lineage, trajectory = _trajectory()
+    _, obs = sample_snapshot(
+        lineage,
+        trajectory,
+        [(2.0, 4.0), (12.0, 14.0), (22.0, 24.0)],
+        2,
+        rng=np.random.default_rng(10),
+    )
+    recording = RecordingGenerator(12)
+    shuffled = shuffle_labels_within_generation(obs, rng=recording)
+    permutation_calls = [call for call in recording.calls if call[0] == "permutation"]
+    assert len(permutation_calls) == 3
+    for generation, call in enumerate(permutation_calls):
+        positions = np.flatnonzero(obs["generation"].to_numpy() == generation)
+        permutation = np.asarray(call[3])
+        assert call[1] == (len(positions),)
+        assert call[2] == {}
+        original = obs.iloc[positions]["label"].to_numpy()
+        actual = shuffled.iloc[positions]["label"].to_numpy()
+        np.testing.assert_array_equal(actual, original[permutation])
+
+
 def test_contaminate_labels_is_asymmetric_and_validates_before_draw() -> None:
     """Check one-directional contamination and argument validation (U3.10)."""
-    obs = pd.DataFrame({"node": ["a", "b", "c"], "label": ["source", "target", "source"]})
+    obs = pd.DataFrame(
+        {
+            "node": ["a", "b", "c", "d"],
+            "label": ["source", "target", "other", "source"],
+        }
+    )
     all_source = contaminate_labels(
         obs,
         source_label="source",
@@ -434,7 +784,7 @@ def test_contaminate_labels_is_asymmetric_and_validates_before_draw() -> None:
         prob=1.0,
         rng=np.random.default_rng(11),
     )
-    assert list(all_source["label"]) == ["target", "target", "target"]
+    assert list(all_source["label"]) == ["target", "target", "other", "target"]
     none = contaminate_labels(
         obs,
         source_label="source",
@@ -460,6 +810,33 @@ def test_contaminate_labels_is_asymmetric_and_validates_before_draw() -> None:
             prob=0.5,
             rng=np.random.default_rng(11),
         )
+
+
+def test_contaminate_labels_validates_before_any_draw() -> None:
+    """Check invalid contamination arguments leave a fresh RNG unchanged (U3.10b)."""
+    fixture = pd.DataFrame(
+        {
+            "node": ["a", "b", "c", "d"],
+            "label": ["source", "target", "other", "source"],
+        }
+    )
+    cases = (
+        ("source", "source", 0.5),
+        ("absent", "target", 0.5),
+        ("source", "target", 1.5),
+    )
+    for source_label, target_label, probability in cases:
+        rng = np.random.default_rng(11)
+        state = copy.deepcopy(rng.bit_generator.state)
+        with pytest.raises(ValueError):
+            contaminate_labels(
+                fixture,
+                source_label=source_label,
+                target_label=target_label,
+                prob=probability,
+                rng=rng,
+            )
+        assert rng.bit_generator.state == state
 
 
 def test_count_arguments_require_integer_values() -> None:
