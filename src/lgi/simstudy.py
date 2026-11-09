@@ -1,4 +1,4 @@
-"""Run one-replicate simulation studies with eight landmark configurations.
+"""Run one-replicate simulation studies with full and centroid-subspace configurations.
 
 Inputs
 ------
@@ -10,7 +10,7 @@ Simulated truth, long-format analysis rows, calibration statistics, and summarie
 
 Design references
 -----------------
-v0.5 §3A.6 and task spec 0b2a T2.
+v0.5 §3A.6, erratum E1 §E1.2, and task spec 0b2a2 T3.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from lgi import calibrate, landmarks, progress, simulate
+from lgi import calibrate, landmarks, progress, simulate, subspace
 from lgi.errors import ESTIMATION_REASONS, EstimationError
 
 CYCLE_MINUTES = 20.0
@@ -31,7 +31,23 @@ PLATFORMS = ("gaussian", "gaussian_nonprop", "counts")
 CORRUPTIONS = ("none", "swap", "shuffle", "contaminate")
 VARIANTS = ("within", "next_generation")
 METRICS = ("noise_shrink", "noise_raw", "euclid", "zscore")
-CONFIGS = tuple((variant, metric) for variant in VARIANTS for metric in METRICS)
+SPACES = ("full", "fixed4", "snr3", "snr5", "snr10")
+SPACE_RULES = {
+    "fixed4": ("fixed", 4),
+    "snr3": ("snr", 3.0),
+    "snr5": ("snr", 5.0),
+    "snr10": ("snr", 10.0),
+}
+CONFIGS = tuple((variant, metric, "full") for variant in VARIANTS for metric in METRICS) + (
+    ("within", "noise_shrink", "fixed4"),
+    ("within", "noise_shrink", "snr3"),
+    ("next_generation", "noise_shrink", "fixed4"),
+    ("next_generation", "noise_shrink", "snr3"),
+    ("within", "noise_shrink", "snr5"),
+    ("within", "noise_shrink", "snr10"),
+    ("next_generation", "noise_shrink", "snr5"),
+    ("next_generation", "noise_shrink", "snr10"),
+)
 TARGETS = ("tau_start", "tau_end", "s")
 INTERVAL_KINDS = ("boot", "post", "prior")
 MIN_BOOT_OK = 2
@@ -91,6 +107,8 @@ class Scenario:
     prior_shift: float
     prior_width_scale: float
     prior_speed_ratio: float
+    window_centre_spread: float
+    counts_base: str
 
     def __post_init__(self) -> None:
         """Validate every field and reject settings that would be silently ignored."""
@@ -136,6 +154,18 @@ class Scenario:
             raise ValueError(f"prior_width_scale must be > 0, got {self.prior_width_scale!r}")
         if _finite(self.prior_speed_ratio, "prior_speed_ratio") <= 0:
             raise ValueError(f"prior_speed_ratio must be > 0, got {self.prior_speed_ratio!r}")
+        spread = _finite(self.window_centre_spread, "window_centre_spread")
+        if spread < 0 or spread + _finite(self.window_width, "window_width") / 2 > 0.5:
+            raise ValueError(
+                "window_centre_spread + window_width / 2 must be <= 0.5, "
+                f"got {self.window_centre_spread!r} and {self.window_width!r}"
+            )
+        if self.counts_base not in {"normal", "cole"}:
+            raise ValueError(f"counts_base must be 'normal' or 'cole', got {self.counts_base!r}")
+        if self.counts_base == "cole" and self.platform != "counts":
+            raise ValueError(
+                f"counts_base='cole' requires platform='counts', got {self.platform!r}"
+            )
         if self.corruption in {"none", "shuffle"} and self.corruption_prob != 0:
             raise ValueError(
                 f"corruption_prob must be 0 for corruption {self.corruption!r}, "
@@ -148,13 +178,17 @@ class Scenario:
             )
 
 
-def windows(window_width: float) -> list[tuple[float, float]]:
+def windows(
+    window_width: float, centres: Sequence[float] | None = None
+) -> list[tuple[float, float]]:
     """Return the four generation sampling windows.
 
     Parameters
     ----------
     window_width : float
         Phase width in [0, 1].
+    centres : sequence[float], optional
+        Four generation-specific phase centres. If omitted, all centres are 0.5.
 
     Returns
     -------
@@ -164,16 +198,27 @@ def windows(window_width: float) -> list[tuple[float, float]]:
     Raises
     ------
     ValueError
-        If ``window_width`` is not in [0, 1].
+        If ``window_width`` is not in [0, 1] or ``centres`` does not have four finite
+        values.
 
     Notes
     -----
-    Design ref: task spec 0b2a T2.2. Every generation uses the same centered phase
-    interval ``[0.5 - w/2, 0.5 + w/2]``.
+    Design ref: task spec 0b2a2 T3.2. Each generation uses its specified phase centre.
     """
     width = _probability(window_width, "window_width")
+    if centres is None:
+        centre_values = np.full(N_GENERATIONS, 0.5, dtype=np.float64)
+    else:
+        centre_values = np.asarray(centres, dtype=np.float64)
+        if centre_values.ndim != 1 or centre_values.size != N_GENERATIONS:
+            raise ValueError(f"centres must have length {N_GENERATIONS}, got {centres!r}")
+        if not np.all(np.isfinite(centre_values)):
+            raise ValueError(f"centres must be finite, got {centres!r}")
     return [
-        (20.0 * generation + 20.0 * (0.5 - width / 2), 20.0 * generation + 20.0 * (0.5 + width / 2))
+        (
+            20.0 * generation + 20.0 * (centre_values[generation] - width / 2),
+            20.0 * generation + 20.0 * (centre_values[generation] + width / 2),
+        )
         for generation in range(N_GENERATIONS)
     ]
 
@@ -214,6 +259,36 @@ def prior_interval(window_width: float, shift: float, scale: float) -> tuple[flo
     center = 0.5 + center_shift
     half_width = width / 2 * width_scale
     return max(0.0, center - half_width), min(1.0, center + half_width)
+
+
+def analysis_prior_interval(scenario: Scenario) -> tuple[float, float]:
+    """Return the clock prior interval widened for varying window centres.
+
+    Parameters
+    ----------
+    scenario : Scenario
+        Scenario containing the sampling-window and prior parameters.
+
+    Returns
+    -------
+    tuple[float, float]
+        Clipped prior bounds for analysis.
+
+    Raises
+    ------
+    ValueError
+        If the scenario prior parameters are invalid.
+
+    Notes
+    -----
+    Design ref: task spec 0b2a2 T3.2. The prior spans the full range of phase windows
+    allowed by ``window_centre_spread``.
+    """
+    return prior_interval(
+        scenario.window_width + 2 * scenario.window_centre_spread,
+        scenario.prior_shift,
+        scenario.prior_width_scale,
+    )
 
 
 @dataclass(frozen=True)
@@ -273,9 +348,9 @@ def _truth(
     }
 
 
-def _empty_calibration(n_cells: int) -> dict[str, float | int]:
+def _empty_calibration(n_cells: int, centres: np.ndarray) -> dict[str, float | int]:
     """Return the specified calibration shape for a failed gene filter."""
-    return {
+    calibration: dict[str, float | int] = {
         "n_cells": n_cells,
         "n_genes_kept": np.nan,
         "n_genes_calib": np.nan,
@@ -283,6 +358,8 @@ def _empty_calibration(n_cells: int) -> dict[str, float | int]:
         "sister_median": np.nan,
         "zero_fraction": np.nan,
     }
+    calibration.update({f"centre_g{index}": float(value) for index, value in enumerate(centres)})
+    return calibration
 
 
 def _simulation_calibration(
@@ -353,7 +430,12 @@ def _simulation_calibration(
     }
 
 
-def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimReplicate:
+def simulate_replicate(
+    scenario: Scenario,
+    *,
+    rng: np.random.Generator,
+    base_log_expr: np.ndarray | None = None,
+) -> SimReplicate:
     """Simulate one lineage snapshot, apply the analysis gene filter, and record truth.
 
     Parameters
@@ -362,6 +444,8 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
         Fully validated simulation parameters.
     rng : numpy.random.Generator
         Generator owning every draw in the specified T2.3 order.
+    base_log_expr : numpy.ndarray, optional
+        Cole gene log-expression profile for the counts platform.
 
     Returns
     -------
@@ -378,10 +462,28 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
 
     Notes
     -----
-    Design ref: task spec 0b2a T2.3 and 0b1 T3. The platform is applied before label
+    Design ref: task spec 0b2a2 T3.3 and 0b1 T3. The platform is applied before label
     corruption, and all random draws come from the caller's generator in fixed order.
     """
+    if scenario.counts_base == "cole":
+        if base_log_expr is None:
+            raise ValueError("base_log_expr is required when counts_base is 'cole'")
+        base_values = np.asarray(base_log_expr)
+        if base_values.ndim != 1 or base_values.size != scenario.n_genes:
+            raise ValueError(
+                f"base_log_expr must have length {scenario.n_genes}: shape {base_values.shape}"
+            )
+    elif base_log_expr is not None:
+        raise ValueError("base_log_expr must be None when counts_base is 'normal'")
     lineage = simulate.binary_lineage([CYCLE_MINUTES] * N_GENERATIONS)
+    if scenario.window_centre_spread > 0:
+        centres = 0.5 + rng.uniform(
+            -scenario.window_centre_spread,
+            scenario.window_centre_spread,
+            size=N_GENERATIONS,
+        )
+    else:
+        centres = np.full(N_GENERATIONS, 0.5, dtype=np.float64)
     trajectory = simulate.simulate_trajectory(
         lineage,
         scenario.n_genes,
@@ -393,7 +495,7 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
     latent, obs = simulate.sample_snapshot(
         lineage,
         trajectory,
-        windows(scenario.window_width),
+        windows(scenario.window_width, centres),
         scenario.n_units,
         drop_prob=scenario.drop_prob,
         rng=rng,
@@ -423,7 +525,8 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
             rng=rng,
         )
     else:
-        base_log_expr = rng.standard_normal(scenario.n_genes)
+        if scenario.counts_base == "normal":
+            base_log_expr = rng.standard_normal(scenario.n_genes)
         counts = simulate.platform_counts(
             observed,
             np.full(scenario.n_genes, scenario.counts_sigma),
@@ -452,7 +555,7 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
             obs,
             truth,
             error.reason,
-            _empty_calibration(len(obs)),
+            _empty_calibration(len(obs), centres),
             lineage,
         )
     keep = np.greater(pooled, 0)
@@ -465,22 +568,33 @@ def simulate_replicate(scenario: Scenario, *, rng: np.random.Generator) -> SimRe
         int(np.count_nonzero(keep)),
         counts,
     )
+    calibration.update({f"centre_g{index}": float(value) for index, value in enumerate(centres)})
     return SimReplicate(analysis, obs, truth, "", calibration, lineage)
 
 
-def _failure_rows(rep: SimReplicate, variant: str, metric: str) -> pd.DataFrame:
-    """Build the three rows used when simulation or metric estimation failed."""
+def _failure_rows(
+    rep: SimReplicate,
+    variant: str,
+    metric: str,
+    space: str,
+    *,
+    reason: str | None = None,
+) -> pd.DataFrame:
+    """Build the three rows used when simulation, basis, or metric estimation failed."""
     rows = []
+    failure_reason = rep.reason if reason is None else reason
     for target in TARGETS:
         rows.append(
             {
                 "variant": variant,
                 "metric": metric,
+                "space": space,
+                "k": np.nan,
                 "target": target,
                 "truth": rep.truth[target],
                 "oracle": rep.truth["s_oracle"] if target == "s" else np.nan,
                 "estimate": np.nan,
-                "reason": rep.reason,
+                "reason": failure_reason,
                 "boot_ok": 0,
                 "boot_failures": "",
                 "boot_sd": np.nan,
@@ -521,75 +635,22 @@ def _bootstrap_values(
     return boot_ok, boot_failures, boot_sd, float(boot_lo), float(boot_hi)
 
 
-def analyze_replicate(
-    rep: SimReplicate,
-    scenario: Scenario,
-    *,
-    variant: str,
-    metric: str,
-    n_boot: int,
-    rng: np.random.Generator,
-) -> pd.DataFrame:
-    """Analyze one simulated replicate under one junction variant and metric.
+@dataclass(frozen=True)
+class _PointEstimates:
+    """Store point junction and segment estimates for one cluster map."""
 
-    Parameters
-    ----------
-    rep : SimReplicate
-        Simulated data and truth.
-    scenario : Scenario
-        Scenario controlling the clock prior and analysis configuration.
-    variant : str
-        One member of ``VARIANTS``.
-    metric : str
-        One member of ``METRICS``.
-    n_boot : int
-        Number of bootstrap replicates for each of the three bootstrap calls.
-    rng : numpy.random.Generator
-        Generator used only by the three bootstraps.
+    start: landmarks.Junction | None
+    end: landmarks.Junction | None
+    s_value: float
+    start_reason: str
+    end_reason: str
+    s_reason: str
+    grandchildren_start: tuple[tuple[landmarks.Cluster, landmarks.Cluster], ...] | None
+    grandchildren_end: tuple[tuple[landmarks.Cluster, landmarks.Cluster], ...] | None
 
-    Returns
-    -------
-    pandas.DataFrame
-        Three target rows with columns from ``variant`` through ``prior_hi``.
 
-    Raises
-    ------
-    ValueError
-        If the variant, metric, or bootstrap count is invalid.
-    EstimationError
-        Never for specified point-estimate or posterior failures; those are recorded.
-
-    Notes
-    -----
-    Design ref: task spec 0b2a T2.4. Calls go through the imported ``landmarks`` and
-    ``progress`` modules so tests and callers can monkeypatch the library functions.
-    """
-    if variant not in VARIANTS:
-        raise ValueError(f"unknown variant: {variant!r}")
-    if metric not in METRICS:
-        raise ValueError(f"unknown metric: {metric!r}")
-    _count(n_boot, "n_boot", 1)
-    if rep.reason:
-        return _failure_rows(rep, variant, metric)
-    if rep.X is None:
-        raise ValueError("rep.X is None for a successful replicate")
-    metric_kind = {
-        "noise_shrink": ("noise", True),
-        "noise_raw": ("noise", False),
-        "euclid": ("euclid", True),
-        "zscore": ("zscore", True),
-    }[metric]
-    labels = rep.obs["label"].to_numpy()
-    units = rep.obs["unit"].to_numpy()
-    try:
-        estimate = progress.metric_variance(rep.X, labels, metric_kind[0], shrink=metric_kind[1])
-    except EstimationError as error:
-        failed = SimReplicate(None, rep.obs, rep.truth, error.reason, rep.calibration, rep.lineage)
-        return _failure_rows(failed, variant, metric)
-    Z = progress.whiten(rep.X, estimate.var)
-    clusters = {
-        node: landmarks.Cluster(Z[labels == node], units[labels == node]) for node in rep.lineage
-    }
+def _estimate_points(clusters: dict[str, landmarks.Cluster], variant: str) -> _PointEstimates:
+    """Estimate both junctions and s from one cluster map for T3.4."""
     grandchildren_start = None
     grandchildren_end = None
     if variant == "next_generation":
@@ -632,45 +693,237 @@ def analyze_replicate(
             s_value = landmarks.segment_s(clusters["r0"].cells.mean(axis=0), start, end)
         except EstimationError as error:
             s_reason = error.reason
-    point_reasons = (start_reason, end_reason, s_reason)
-    s_reason = next((reason for reason in point_reasons if reason), "")
+    return _PointEstimates(
+        start,
+        end,
+        s_value,
+        start_reason,
+        end_reason,
+        next((reason for reason in (start_reason, end_reason, s_reason) if reason), ""),
+        grandchildren_start,
+        grandchildren_end,
+    )
 
-    start_boot = landmarks.bootstrap_junction(
-        clusters["r"],
-        clusters["r0"],
-        clusters["r1"],
-        variant=variant,
-        grandchildren=grandchildren_start,
-        n_boot=n_boot,
-        rng=rng,
-    )
-    end_boot = landmarks.bootstrap_junction(
-        clusters["r0"],
-        clusters["r00"],
-        clusters["r01"],
-        variant=variant,
-        grandchildren=grandchildren_end,
-        n_boot=n_boot,
-        rng=rng,
-    )
-    segment_boot = landmarks.bootstrap_segment_s(
-        clusters["r"],
-        clusters["r0"],
-        clusters["r1"],
-        clusters["r00"],
-        clusters["r01"],
-        variant=variant,
-        grandchildren_start=grandchildren_start,
-        grandchildren_end=grandchildren_end,
-        n_boot=n_boot,
-        rng=rng,
-    )
-    boot_summaries = {
-        "tau_start": _bootstrap_values(start_boot.taus, start_boot.failures),
-        "tau_end": _bootstrap_values(end_boot.taus, end_boot.failures),
-        "s": _bootstrap_values(segment_boot.s, segment_boot.failures),
+
+def _subspace_bootstrap_summaries(
+    Z: np.ndarray,
+    labels: np.ndarray,
+    units: np.ndarray,
+    nodes: list[str],
+    *,
+    variant: str,
+    rule: str,
+    value: float,
+    n_boot: int,
+    rng: np.random.Generator,
+) -> dict[str, tuple[int, str, float, float, float]]:
+    """Bootstrap subspace estimates with one jointly resampled basis per replicate."""
+    node_rows = [np.flatnonzero(labels == node) for node in nodes]
+    successful: dict[str, list[float]] = {target: [] for target in TARGETS}
+    failures: dict[str, dict[str, int]] = {target: {} for target in TARGETS}
+
+    def add_failure(target: str, reason: str) -> None:
+        """Record one failure for one target in one bootstrap replicate."""
+        failures[target][reason] = failures[target].get(reason, 0) + 1
+
+    for _ in range(n_boot):
+        indices = landmarks.resample_units([units[rows] for rows in node_rows], rng=rng)
+        rows_b = np.concatenate(
+            [rows[index] for rows, index in zip(node_rows, indices, strict=True)]
+        )
+        Zb = Z[rows_b]
+        labels_b = labels[rows_b]
+        units_b = units[rows_b]
+        try:
+            basis_b = subspace.centroid_basis(Zb, labels_b, nodes, rule=rule, value=value)
+        except EstimationError as error:
+            for target in TARGETS:
+                add_failure(target, error.reason)
+            continue
+        Pb = Zb @ basis_b.V
+        clusters_b = {
+            node: landmarks.Cluster(Pb[labels_b == node], units_b[labels_b == node])
+            for node in nodes
+        }
+        point_b = _estimate_points(clusters_b, variant)
+        if point_b.start_reason:
+            add_failure("tau_start", point_b.start_reason)
+            add_failure("s", point_b.start_reason)
+        else:
+            assert point_b.start is not None
+            successful["tau_start"].append(point_b.start.tau)
+        if point_b.end_reason:
+            add_failure("tau_end", point_b.end_reason)
+            if not point_b.start_reason:
+                add_failure("s", point_b.end_reason)
+        else:
+            assert point_b.end is not None
+            successful["tau_end"].append(point_b.end.tau)
+        if not point_b.start_reason and not point_b.end_reason:
+            if point_b.s_reason:
+                add_failure("s", point_b.s_reason)
+            else:
+                successful["s"].append(point_b.s_value)
+    return {
+        target: _bootstrap_values(np.asarray(successful[target]), failures[target])
+        for target in TARGETS
     }
-    phi = prior_interval(scenario.window_width, scenario.prior_shift, scenario.prior_width_scale)
+
+
+def analyze_replicate(
+    rep: SimReplicate,
+    scenario: Scenario,
+    *,
+    variant: str,
+    metric: str,
+    space: str,
+    n_boot: int,
+    rng: np.random.Generator,
+) -> pd.DataFrame:
+    """Analyze one simulated replicate under one junction variant and metric.
+
+    Parameters
+    ----------
+    rep : SimReplicate
+        Simulated data and truth.
+    scenario : Scenario
+        Scenario controlling the clock prior and analysis configuration.
+    variant : str
+        One member of ``VARIANTS``.
+    metric : str
+        One member of ``METRICS``.
+    space : str
+        One member of ``SPACES``; non-full spaces use the centroid basis.
+    n_boot : int
+        Number of bootstrap replicates for each of the three bootstrap calls.
+    rng : numpy.random.Generator
+        Generator used only by the three bootstraps.
+
+    Returns
+    -------
+    pandas.DataFrame
+        Three target rows with columns from ``variant`` through ``prior_hi``.
+
+    Raises
+    ------
+    ValueError
+        If the variant, metric, or bootstrap count is invalid.
+    EstimationError
+        Never for specified point-estimate or posterior failures; those are recorded.
+
+    Notes
+    -----
+    Design ref: task spec 0b2a2 T3.4. Calls go through the imported ``landmarks``,
+    ``progress`` and ``subspace`` modules so tests can monkeypatch the library functions.
+    """
+    if variant not in VARIANTS:
+        raise ValueError(f"unknown variant: {variant!r}")
+    if metric not in METRICS:
+        raise ValueError(f"unknown metric: {metric!r}")
+    if space not in SPACES:
+        raise ValueError(f"unknown space: {space!r}")
+    if space != "full" and metric != "noise_shrink":
+        raise ValueError(f"space {space!r} is only allowed with metric 'noise_shrink'")
+    _count(n_boot, "n_boot", 1)
+    if rep.reason:
+        return _failure_rows(rep, variant, metric, space)
+    if rep.X is None:
+        raise ValueError("rep.X is None for a successful replicate")
+    metric_kind = {
+        "noise_shrink": ("noise", True),
+        "noise_raw": ("noise", False),
+        "euclid": ("euclid", True),
+        "zscore": ("zscore", True),
+    }[metric]
+    labels = rep.obs["label"].to_numpy()
+    units = rep.obs["unit"].to_numpy()
+    try:
+        estimate = progress.metric_variance(rep.X, labels, metric_kind[0], shrink=metric_kind[1])
+    except EstimationError as error:
+        failed = SimReplicate(None, rep.obs, rep.truth, error.reason, rep.calibration, rep.lineage)
+        return _failure_rows(failed, variant, metric, space)
+    Z = progress.whiten(rep.X, estimate.var)
+    k = np.nan
+    if space == "full":
+        analysis_matrix = Z
+    else:
+        rule, value = SPACE_RULES[space]
+        try:
+            basis = subspace.centroid_basis(
+                Z,
+                labels,
+                list(rep.lineage),
+                rule=rule,
+                value=value,
+            )
+        except EstimationError as error:
+            return _failure_rows(rep, variant, metric, space, reason=error.reason)
+        analysis_matrix = Z @ basis.V
+        k = float(basis.k)
+    clusters = {
+        node: landmarks.Cluster(analysis_matrix[labels == node], units[labels == node])
+        for node in rep.lineage
+    }
+    points = _estimate_points(clusters, variant)
+    start = points.start
+    end = points.end
+    s_value = points.s_value
+    start_reason = points.start_reason
+    end_reason = points.end_reason
+    s_reason = points.s_reason
+    grandchildren_start = points.grandchildren_start
+    grandchildren_end = points.grandchildren_end
+
+    if space == "full":
+        start_boot = landmarks.bootstrap_junction(
+            clusters["r"],
+            clusters["r0"],
+            clusters["r1"],
+            variant=variant,
+            grandchildren=grandchildren_start,
+            n_boot=n_boot,
+            rng=rng,
+        )
+        end_boot = landmarks.bootstrap_junction(
+            clusters["r0"],
+            clusters["r00"],
+            clusters["r01"],
+            variant=variant,
+            grandchildren=grandchildren_end,
+            n_boot=n_boot,
+            rng=rng,
+        )
+        segment_boot = landmarks.bootstrap_segment_s(
+            clusters["r"],
+            clusters["r0"],
+            clusters["r1"],
+            clusters["r00"],
+            clusters["r01"],
+            variant=variant,
+            grandchildren_start=grandchildren_start,
+            grandchildren_end=grandchildren_end,
+            n_boot=n_boot,
+            rng=rng,
+        )
+        boot_summaries = {
+            "tau_start": _bootstrap_values(start_boot.taus, start_boot.failures),
+            "tau_end": _bootstrap_values(end_boot.taus, end_boot.failures),
+            "s": _bootstrap_values(segment_boot.s, segment_boot.failures),
+        }
+    else:
+        rule, value = SPACE_RULES[space]
+        boot_summaries = _subspace_bootstrap_summaries(
+            Z,
+            labels,
+            units,
+            list(rep.lineage),
+            variant=variant,
+            rule=rule,
+            value=value,
+            n_boot=n_boot,
+            rng=rng,
+        )
+    phi = analysis_prior_interval(scenario)
     prior = landmarks.tau_prior(phi, phi, speed_ratio=scenario.prior_speed_ratio)
     prior_post = landmarks.posterior_summary(prior, prior)
     tau_posteriors: dict[str, landmarks.Posterior | None] = {
@@ -706,6 +959,8 @@ def analyze_replicate(
             {
                 "variant": variant,
                 "metric": metric,
+                "space": space,
+                "k": k,
                 "target": target,
                 "truth": rep.truth[target],
                 "oracle": np.nan,
@@ -757,6 +1012,8 @@ def analyze_replicate(
         {
             "variant": variant,
             "metric": metric,
+            "space": space,
+            "k": k,
             "target": "s",
             "truth": rep.truth["s"],
             "oracle": rep.truth["s_oracle"],
@@ -785,6 +1042,8 @@ REPLICATE_COLUMNS = (
     "replicate",
     "variant",
     "metric",
+    "space",
+    "k",
     "target",
     "truth",
     "oracle",
@@ -813,8 +1072,9 @@ def run_replicate(
     data_rng: np.random.Generator,
     config_rngs: Sequence[np.random.Generator],
     n_boot: int,
+    base_log_expr: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
-    """Simulate once and analyze the same data under all eight configurations.
+    """Simulate once and analyze the same data under all sixteen configurations.
 
     Parameters
     ----------
@@ -828,6 +1088,8 @@ def run_replicate(
         Eight independent bootstrap generators in configuration order.
     n_boot : int
         Number of bootstrap replicates per configuration and target.
+    base_log_expr : numpy.ndarray, optional
+        Cole gene log-expression profile forwarded unchanged to the simulator.
 
     Returns
     -------
@@ -837,20 +1099,26 @@ def run_replicate(
     Raises
     ------
     ValueError
-        If the generator count is not eight.
+        If the generator count is not sixteen.
 
     Notes
     -----
-    Design ref: task spec 0b2a T2.6. Separate generators preserve configuration
+    Design ref: task spec 0b2a2 T3.3. Separate generators preserve configuration
     independence while keeping common simulated data for paired comparisons.
     """
     if len(config_rngs) != len(CONFIGS):
         raise ValueError(f"config_rngs has length {len(config_rngs)}, expected {len(CONFIGS)}")
-    rep = simulate_replicate(scenario, rng=data_rng)
+    rep = simulate_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
     frames = []
-    for (variant, metric), config_rng in zip(CONFIGS, config_rngs, strict=True):
+    for (variant, metric, space), config_rng in zip(CONFIGS, config_rngs, strict=True):
         frame = analyze_replicate(
-            rep, scenario, variant=variant, metric=metric, n_boot=n_boot, rng=config_rng
+            rep,
+            scenario,
+            variant=variant,
+            metric=metric,
+            space=space,
+            n_boot=n_boot,
+            rng=config_rng,
         ).copy()
         frame.insert(0, "replicate", int(replicate))
         frame.insert(0, "scenario", scenario.name)
@@ -901,13 +1169,13 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
 
     Notes
     -----
-    Design ref: task spec 0b2a T2.7. Failure strings follow ``ESTIMATION_REASONS`` and
-    all MCSEs use the stated ddof and Bernoulli formulas.
+    Design ref: task spec 0b2a2 T3.5. Failure strings follow ``ESTIMATION_REASONS``;
+    information statistics use average ranks and ddof-one covariance.
     """
-    group_columns = ["scenario", "variant", "metric", "target"]
+    group_columns = ["scenario", "variant", "metric", "space", "target"]
     output: list[dict[str, object]] = []
     for keys, group in rows.groupby(group_columns, sort=False, dropna=False):
-        scenario, variant, metric, target = keys
+        scenario, variant, metric, space, target = keys
         finite = np.isfinite(group["estimate"].to_numpy(dtype=np.float64)) & np.isfinite(
             group["truth"].to_numpy(dtype=np.float64)
         )
@@ -925,6 +1193,7 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             "scenario": scenario,
             "variant": variant,
             "metric": metric,
+            "space": space,
             "target": target,
             "n_rep": int(len(group)),
             "n_ok": n_ok,
@@ -933,7 +1202,34 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             "bias_mcse": float(np.std(errors, ddof=1) / np.sqrt(n_ok)) if n_ok >= 2 else np.nan,
             "rmse": float(np.sqrt(np.mean(errors**2))) if n_ok else np.nan,
             "mae": float(np.mean(np.abs(errors))) if n_ok else np.nan,
+            "mae_median": float(np.median(np.abs(errors))) if n_ok else np.nan,
         }
+        if n_ok >= 3:
+            truth_values = group.loc[finite, "truth"].to_numpy(dtype=np.float64)
+            estimate_values = group.loc[finite, "estimate"].to_numpy(dtype=np.float64)
+            truth_centered = truth_values - truth_values.mean()
+            estimate_centered = estimate_values - estimate_values.mean()
+            truth_var = float(truth_centered @ truth_centered / (n_ok - 1))
+            estimate_var = float(estimate_centered @ estimate_centered / (n_ok - 1))
+            if truth_var == 0 or estimate_var == 0:
+                info_spearman = info_slope = np.nan
+            else:
+                truth_rank = pd.Series(truth_values).rank(method="average").to_numpy()
+                estimate_rank = pd.Series(estimate_values).rank(method="average").to_numpy()
+                truth_rank -= truth_rank.mean()
+                estimate_rank -= estimate_rank.mean()
+                info_spearman = float(
+                    (truth_rank @ estimate_rank)
+                    / np.sqrt((truth_rank @ truth_rank) * (estimate_rank @ estimate_rank))
+                )
+                info_slope = float((truth_centered @ estimate_centered) / (n_ok - 1) / truth_var)
+        else:
+            info_spearman = info_slope = np.nan
+        k_values = group["k"].to_numpy(dtype=np.float64)
+        finite_k = k_values[np.isfinite(k_values)]
+        summary["info_spearman"] = info_spearman
+        summary["info_slope"] = info_slope
+        summary["k_median"] = float(np.median(finite_k)) if finite_k.size else np.nan
         for kind in INTERVAL_KINDS:
             lower = group[f"{kind}_lo"].to_numpy(dtype=np.float64)
             upper = group[f"{kind}_hi"].to_numpy(dtype=np.float64)
@@ -958,6 +1254,7 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         "scenario",
         "variant",
         "metric",
+        "space",
         "target",
         "n_rep",
         "n_ok",
@@ -966,6 +1263,10 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         "bias_mcse",
         "rmse",
         "mae",
+        "mae_median",
+        "info_spearman",
+        "info_slope",
+        "k_median",
         *[
             item
             for kind in INTERVAL_KINDS
