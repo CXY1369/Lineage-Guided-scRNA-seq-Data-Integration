@@ -698,6 +698,13 @@ def test_summary_information_is_nan_for_constant_truth() -> None:
     assert np.isnan(result["info_slope"])
 
 
+def test_summary_information_is_exact_for_small_nonconstant_values() -> None:
+    """Check exact zero-variance detection for small nonconstant values (S15c, r2b)."""
+    result = summarize(_summary_rows([0.0, 1e-5, 2e-5], [0.0, 1e-5, 2e-5])).iloc[0]
+    assert result["info_spearman"] == pytest.approx(1.0, abs=1e-12)
+    assert result["info_slope"] == pytest.approx(1.0, abs=1e-12)
+
+
 def test_varying_windows_and_analysis_prior_match_golden_values() -> None:
     """Check centre-specific windows and the widened analysis prior (S16/S17)."""
     np.testing.assert_allclose(

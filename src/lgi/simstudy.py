@@ -1094,7 +1094,7 @@ def run_replicate(
     Returns
     -------
     tuple[pandas.DataFrame, dict[str, object]]
-        The 24 ordered target rows and the simulated calibration row.
+        The 48 ordered target rows and the simulated calibration row.
 
     Raises
     ------
@@ -1211,8 +1211,7 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             truth_centered = truth_values - truth_values.mean()
             estimate_centered = estimate_values - estimate_values.mean()
             truth_var = float(truth_centered @ truth_centered / (n_ok - 1))
-            estimate_var = float(estimate_centered @ estimate_centered / (n_ok - 1))
-            if np.isclose(truth_var, 0.0) or np.isclose(estimate_var, 0.0):
+            if np.ptp(truth_values) == 0 or np.ptp(estimate_values) == 0:
                 info_spearman = info_slope = np.nan
             else:
                 truth_rank = pd.Series(truth_values).rank(method="average").to_numpy().copy()
