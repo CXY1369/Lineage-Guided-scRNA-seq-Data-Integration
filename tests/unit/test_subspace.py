@@ -123,3 +123,13 @@ def test_dimension_rule_validation() -> None:
     for rule, value in cases:
         with pytest.raises(ValueError):
             centroid_basis(Z, labels, nodes, rule=rule, value=value)
+
+
+def test_non_float_Z_is_rejected() -> None:
+    """Check that non-float Z arrays are rejected while float32 is accepted (B8, r2b)."""
+    Z, labels, nodes = _fixture()
+    with pytest.raises(ValueError, match="float"):
+        centroid_basis(Z.astype(np.int64), labels, nodes, rule="fixed", value=3)
+    with pytest.raises(ValueError, match="float"):
+        centroid_basis(Z.astype(bool), labels, nodes, rule="fixed", value=3)
+    centroid_basis(Z.astype(np.float32), labels, nodes, rule="fixed", value=3)

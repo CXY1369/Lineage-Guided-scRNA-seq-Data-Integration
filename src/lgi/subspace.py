@@ -91,6 +91,9 @@ def centroid_basis(
     the square root of their cell counts before the SVD; signs are made deterministic
     by the first largest-magnitude entry of each component.
     """
+    input_dtype = np.asarray(Z).dtype
+    if not np.issubdtype(input_dtype, np.floating):
+        raise ValueError(f"Z must have a floating dtype, got {input_dtype}")
     matrix = np.asarray(Z, dtype=np.float64)
     if matrix.ndim != 2 or not np.all(np.isfinite(matrix)):
         raise ValueError(f"Z must be a finite two-dimensional array: shape {matrix.shape}")
