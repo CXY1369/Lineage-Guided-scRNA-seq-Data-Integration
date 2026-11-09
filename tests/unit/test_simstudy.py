@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lgi import landmarks
+from lgi import landmarks, simstudy, simulate
 from lgi.errors import EstimationError
 from lgi.landmarks import BootstrapResult
 from lgi.simstudy import (
@@ -355,7 +355,7 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
     expected = expected_prefix + snapshot_calls + ["standard_normal"] * 4
     for case in cases:
         recording = RecordingGenerator(0)
-        simulate_replicate(case, rng=recording)
+        rep = simulate_replicate(case, rng=recording)
         names = [call[0] for call in recording.calls]
         if case.platform == "counts":
             expected_case = (
@@ -392,6 +392,12 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
                 == 200
                 for i in range(3)
             )
+        if case is base:
+            assert rep.reason == ""
+            assert rep.calibration["n_cells"] == len(rep.obs)
+            assert rep.calibration["n_genes_kept"] == 200
+            for field in ("n_genes_calib", "child_median", "sister_median", "zero_fraction"):
+                assert np.isnan(rep.calibration[field])
 
 
 def test_scenario_validation_covers_every_rule() -> None:
@@ -510,3 +516,54 @@ def test_failed_prior_s_interval_is_recorded_and_post_interval_runs(
     assert np.isfinite(s_row["post_lo"])
     assert np.isfinite(s_row["post_hi"])
     assert s_row["post_reason"] == "degenerate_direction"
+
+
+def test_failed_tau_point_estimate_uses_estimate_failed_post_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check failed tau estimates preserve their reason and use estimate_failed (S13)."""
+    scenario = _base()
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    baseline = analyze_replicate(
+        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+    )
+    original = landmarks.estimate_junction
+    calls = 0
+
+    def fail_end(*args: Any, **kwargs: Any) -> Any:
+        """Raise the requested error on the second junction estimate."""
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise EstimationError("too_few_cells", "forced end-junction failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(landmarks, "estimate_junction", fail_end)
+    rows = analyze_replicate(
+        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+    )
+    tau_end = rows.iloc[1]
+    assert tau_end["reason"] == "too_few_cells"
+    assert tau_end["post_reason"] == "estimate_failed"
+    assert tau_end[["estimate", "post_mean", "post_lo", "post_hi"]].isna().all()
+    s_row = rows.iloc[2]
+    assert s_row["reason"] == "too_few_cells"
+    assert s_row["post_reason"] == "estimate_failed"
+    pd.testing.assert_series_equal(rows.iloc[0], baseline.iloc[0])
+
+
+def test_one_child_cluster_contributes_one_child_pair() -> None:
+    """Check calibration counts each clustered child independently (S14)."""
+    scenario = _base(n_genes=3)
+    lineage = simulate.binary_lineage([20.0] * 4)
+    nodes = ["r"] * 3 + ["r0"] * 3 + ["r00"] * 3 + ["r01"] * 2
+    obs = pd.DataFrame({"label": nodes})
+    center = np.asarray([0.0] * 3 + [10.0] * 3 + [25.0] * 3 + [30.0] * 2)
+    error = np.asarray([-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -0.5, 0.5])
+    X_all = np.column_stack((center + error, center + 2 * error, center - error))
+    calibration = simstudy._simulation_calibration(scenario, lineage, obs, X_all, 3, None)
+
+    assert calibration["n_genes_calib"] == 3
+    assert calibration["child_median"] == pytest.approx(18.69434804797685, abs=1e-12)
+    assert np.isnan(calibration["sister_median"])
+    assert np.isnan(calibration["zero_fraction"])

@@ -315,33 +315,29 @@ def _simulation_calibration(
     child_distances: list[float] = []
     sister_distances: list[float] = []
     for node, metadata in lineage.items():
-        if metadata.generation > 2 or node not in {key[1] for key in clusters}:
-            continue
-        children = metadata.children
-        if len(children) != 2:
-            continue
-        child_keys = [(str(lineage[child].generation), child) for child in children]
-        if not all(key in clusters for key in child_keys):
+        if metadata.generation > 2:
             continue
         mother_key = (str(metadata.generation), node)
         if mother_key not in clusters:
             continue
-        child_a, child_b = child_keys
-        child_distances.append(
-            calibrate.corrected_distance(
-                calibration_space[clusters[mother_key]], calibration_space[clusters[child_a]]
+        child_keys = [
+            (str(lineage[child].generation), child)
+            for child in metadata.children
+            if (str(lineage[child].generation), child) in clusters
+        ]
+        for child_key in child_keys:
+            child_distances.append(
+                calibrate.corrected_distance(
+                    calibration_space[clusters[mother_key]], calibration_space[clusters[child_key]]
+                )
             )
-        )
-        child_distances.append(
-            calibrate.corrected_distance(
-                calibration_space[clusters[mother_key]], calibration_space[clusters[child_b]]
+        if len(child_keys) == 2:
+            sister_distances.append(
+                calibrate.corrected_distance(
+                    calibration_space[clusters[child_keys[0]]],
+                    calibration_space[clusters[child_keys[1]]],
+                )
             )
-        )
-        sister_distances.append(
-            calibrate.corrected_distance(
-                calibration_space[clusters[child_a]], calibration_space[clusters[child_b]]
-            )
-        )
     cluster_rows = np.concatenate(list(clusters.values()))
     return {
         "n_cells": len(obs),
@@ -689,7 +685,7 @@ def analyze_replicate(
     point_reasons_by_target = {"tau_start": start_reason, "tau_end": end_reason}
     for target in ("tau_start", "tau_end"):
         boot_ok, boot_failures, boot_sd, boot_lo, boot_hi = boot_summaries[target]
-        post_reason = point_reasons_by_target[target]
+        post_reason = "estimate_failed" if point_reasons_by_target[target] else ""
         post_mean = post_lo = post_hi = info_gain = shift = np.nan
         if not post_reason:
             if boot_ok < MIN_BOOT_OK or boot_sd == 0:
