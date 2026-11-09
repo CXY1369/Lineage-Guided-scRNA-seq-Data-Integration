@@ -9,13 +9,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lgi import landmarks, simstudy, simulate
+from lgi import landmarks, simstudy, simulate, subspace
 from lgi.errors import EstimationError
 from lgi.landmarks import BootstrapResult
 from lgi.simstudy import (
     CONFIGS,
     REPLICATE_COLUMNS,
     Scenario,
+    analysis_prior_interval,
     analyze_replicate,
     prior_interval,
     run_replicate,
@@ -23,6 +24,7 @@ from lgi.simstudy import (
     summarize,
     windows,
 )
+from lgi.subspace import Basis
 
 
 def _base(**changes: Any) -> Scenario:
@@ -50,6 +52,8 @@ def _base(**changes: Any) -> Scenario:
         "prior_shift": 0.0,
         "prior_width_scale": 1.0,
         "prior_speed_ratio": 1.0,
+        "window_centre_spread": 0.0,
+        "counts_base": "normal",
     }
     values.update(changes)
     return Scenario(**values)
@@ -62,6 +66,7 @@ def _numeric_equal(first: pd.DataFrame, second: pd.DataFrame) -> None:
             "scenario",
             "variant",
             "metric",
+            "space",
             "target",
             "reason",
             "boot_failures",
@@ -155,8 +160,10 @@ def test_summarize_matches_values_and_column_order() -> None:
             "scenario": ["x"] * 4,
             "variant": ["within"] * 4,
             "metric": ["noise_raw"] * 4,
+            "space": ["full"] * 4,
             "target": ["tau_start"] * 4,
             "truth": [0.6] * 4,
+            "k": [np.nan] * 4,
             "estimate": [0.5, 0.7, np.nan, 0.4],
             "reason": ["", "", "too_few_cells", ""],
             **{
@@ -174,6 +181,7 @@ def test_summarize_matches_values_and_column_order() -> None:
         "scenario",
         "variant",
         "metric",
+        "space",
         "target",
         "n_rep",
         "n_ok",
@@ -182,6 +190,10 @@ def test_summarize_matches_values_and_column_order() -> None:
         "bias_mcse",
         "rmse",
         "mae",
+        "mae_median",
+        "info_spearman",
+        "info_slope",
+        "k_median",
         "n_boot",
         "cover_boot",
         "cover_boot_mcse",
@@ -203,6 +215,7 @@ def test_summarize_matches_values_and_column_order() -> None:
     assert row["bias_mcse"] == pytest.approx(0.08819171036881968, abs=1e-12)
     assert row["rmse"] == pytest.approx(0.14142135623730948, abs=1e-12)
     assert row["mae"] == pytest.approx(0.1333333333333, abs=1e-12)
+    assert row["mae_median"] == pytest.approx(0.1, abs=1e-12)
     for kind in ("boot", "post", "prior"):
         assert row[f"n_{kind}"] == 3
         assert row[f"cover_{kind}"] == pytest.approx(1 / 3, abs=1e-12)
@@ -248,7 +261,7 @@ def test_low_noise_recovery() -> None:
     scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
     for seed in range(5):
         data_rng = np.random.default_rng(seed)
-        config_rngs = [np.random.default_rng(100 + index) for index in range(8)]
+        config_rngs = [np.random.default_rng(100 + index) for index in range(16)]
         rows, _ = run_replicate(
             scenario, seed, data_rng=data_rng, config_rngs=config_rngs, n_boot=20
         )
@@ -264,14 +277,14 @@ def test_run_replicate_is_deterministic_and_configurations_are_independent() -> 
         scenario,
         3,
         data_rng=np.random.default_rng(7),
-        config_rngs=[np.random.default_rng(8 + index) for index in range(8)],
+        config_rngs=[np.random.default_rng(8 + index) for index in range(16)],
         n_boot=10,
     )
     second, calibration_second = run_replicate(
         scenario,
         3,
         data_rng=np.random.default_rng(7),
-        config_rngs=[np.random.default_rng(8 + index) for index in range(8)],
+        config_rngs=[np.random.default_rng(8 + index) for index in range(16)],
         n_boot=10,
     )
     pd.testing.assert_frame_equal(first, second)
@@ -281,6 +294,7 @@ def test_run_replicate_is_deterministic_and_configurations_are_independent() -> 
         "scenario",
         "variant",
         "metric",
+        "space",
         "target",
         "reason",
         "boot_failures",
@@ -297,11 +311,14 @@ def test_run_replicate_is_deterministic_and_configurations_are_independent() -> 
         scenario,
         variant=CONFIGS[5][0],
         metric=CONFIGS[5][1],
+        space=CONFIGS[5][2],
         n_boot=10,
         rng=np.random.default_rng(13),
     )
     full_config = first.loc[
-        (first["variant"] == CONFIGS[5][0]) & (first["metric"] == CONFIGS[5][1])
+        (first["variant"] == CONFIGS[5][0])
+        & (first["metric"] == CONFIGS[5][1])
+        & (first["space"] == CONFIGS[5][2])
     ]
     _numeric_equal(full_config.reset_index(drop=True), alone.reset_index(drop=True))
 
@@ -312,10 +329,10 @@ def test_failed_replicate_is_recorded() -> None:
         _base(drop_prob=1.0),
         0,
         data_rng=np.random.default_rng(7),
-        config_rngs=[np.random.default_rng(8 + index) for index in range(8)],
+        config_rngs=[np.random.default_rng(8 + index) for index in range(16)],
         n_boot=5,
     )
-    assert len(rows) == 24
+    assert len(rows) == 48
     assert set(rows["reason"]) == {"too_few_df"}
     assert set(rows["post_reason"]) == {"estimate_failed"}
     assert set(rows["boot_ok"]) == {0}
@@ -344,6 +361,15 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
         replace(
             base, platform="counts", zero_inflation=0.2, corruption="swap", corruption_prob=0.5
         ),
+        replace(
+            base,
+            platform="counts",
+            counts_base="cole",
+            zero_inflation=0.2,
+            corruption="swap",
+            corruption_prob=0.5,
+        ),
+        replace(base, window_centre_spread=0.2),
         replace(base, bias_magnitude=1.0, bias_gene_fraction=0.4, corruption="shuffle"),
     ]
     expected_prefix = ["standard_normal"] * 23
@@ -355,21 +381,20 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
     expected = expected_prefix + snapshot_calls + ["standard_normal"] * 4
     for case in cases:
         recording = RecordingGenerator(0)
-        rep = simulate_replicate(case, rng=recording)
+        rep = simulate_replicate(
+            case,
+            rng=recording,
+            base_log_expr=np.linspace(-9, -5, 200) if case.counts_base == "cole" else None,
+        )
         names = [call[0] for call in recording.calls]
+        centre_offset = 1 if case.window_centre_spread > 0 else 0
         if case.platform == "counts":
+            base_count = 2 if case.counts_base == "cole" else 3
             expected_case = (
                 expected_prefix
                 + snapshot_calls
-                + [
-                    "standard_normal",
-                    "standard_normal",
-                    "standard_normal",
-                    "gamma",
-                    "poisson",
-                    "random",
-                    "random",
-                ]
+                + ["standard_normal"] * base_count
+                + ["gamma", "poisson", "random", "random"]
             )
         elif case.bias_magnitude > 0:
             expected_case = expected + ["choice", "choice"]
@@ -382,9 +407,11 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
             )
         else:
             expected_case = expected + []
+        if case.window_centre_spread > 0:
+            expected_case = ["uniform"] + expected_case
         assert names == expected_case
         if case.platform != "counts":
-            parameter_offset = 2 if case.bias_magnitude > 0 else 0
+            parameter_offset = centre_offset + (2 if case.bias_magnitude > 0 else 0)
             assert all(
                 _argument(
                     recording.calls[23 + len(snapshot_calls) + parameter_offset + i], 0, "size"
@@ -398,6 +425,11 @@ def test_simulator_draw_order_and_gaussian_parameter_sizes() -> None:
             assert rep.calibration["n_genes_kept"] == 200
             for field in ("n_genes_calib", "child_median", "sister_median", "zero_fraction"):
                 assert np.isnan(rep.calibration[field])
+        if case.window_centre_spread > 0:
+            expected_centres = 0.5 + np.random.default_rng(0).uniform(-0.2, 0.2, size=4)
+            np.testing.assert_array_equal(
+                [rep.calibration[f"centre_g{i}"] for i in range(4)], expected_centres
+            )
 
 
 def test_scenario_validation_covers_every_rule() -> None:
@@ -428,6 +460,10 @@ def test_scenario_validation_covers_every_rule() -> None:
         {"prior_shift": -0.6},
         {"prior_width_scale": 0},
         {"prior_speed_ratio": 0},
+        {"window_centre_spread": -0.1},
+        {"window_centre_spread": 0.4},
+        {"counts_base": "bad"},
+        {"counts_base": "cole"},
         {"corruption_prob": 0.1},
         {"corruption": "shuffle", "corruption_prob": 0.1},
         {"bias_gene_fraction": 0.1},
@@ -435,6 +471,17 @@ def test_scenario_validation_covers_every_rule() -> None:
     for changes in cases:
         with pytest.raises(ValueError):
             _base(**changes)
+    rep = simulate_replicate(_base(), rng=np.random.default_rng(7))
+    with pytest.raises(ValueError):
+        analyze_replicate(
+            rep,
+            _base(),
+            variant="within",
+            metric="euclid",
+            space="fixed4",
+            n_boot=1,
+            rng=np.random.default_rng(8),
+        )
 
 
 def test_constant_bootstrap_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,7 +495,13 @@ def test_constant_bootstrap_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None
 
     monkeypatch.setattr(landmarks, "bootstrap_junction", fake)
     rows = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
     tau_rows = rows.iloc[:2]
     assert set(tau_rows["boot_ok"]) == {5}
@@ -465,7 +518,13 @@ def test_failed_s_estimate_skips_s_intervals_and_preserves_tau(
     scenario = _base()
     rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
     baseline = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
 
     def fail_segment(*args: Any, **kwargs: Any) -> float:
@@ -479,7 +538,13 @@ def test_failed_s_estimate_skips_s_intervals_and_preserves_tau(
     monkeypatch.setattr(landmarks, "segment_s", fail_segment)
     monkeypatch.setattr(landmarks, "s_interval", fail_interval)
     rows = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
     assert rows.iloc[2]["reason"] == "degenerate_direction"
     assert rows.iloc[2]["post_reason"] == "estimate_failed"
@@ -508,7 +573,13 @@ def test_failed_prior_s_interval_is_recorded_and_post_interval_runs(
 
     monkeypatch.setattr(landmarks, "s_interval", fail_first)
     rows = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
     s_row = rows.iloc[2]
     assert calls == 2
@@ -525,7 +596,13 @@ def test_failed_tau_point_estimate_uses_estimate_failed_post_reason(
     scenario = _base()
     rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
     baseline = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
     original = landmarks.estimate_junction
     calls = 0
@@ -540,7 +617,13 @@ def test_failed_tau_point_estimate_uses_estimate_failed_post_reason(
 
     monkeypatch.setattr(landmarks, "estimate_junction", fail_end)
     rows = analyze_replicate(
-        rep, scenario, variant="within", metric="noise_raw", n_boot=5, rng=np.random.default_rng(8)
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=5,
+        rng=np.random.default_rng(8),
     )
     tau_end = rows.iloc[1]
     assert tau_end["reason"] == "too_few_cells"
@@ -567,3 +650,325 @@ def test_one_child_cluster_contributes_one_child_pair() -> None:
     assert calibration["child_median"] == pytest.approx(18.69434804797685, abs=1e-12)
     assert np.isnan(calibration["sister_median"])
     assert np.isnan(calibration["zero_fraction"])
+
+
+def _summary_rows(estimates: list[float], truths: list[float]) -> pd.DataFrame:
+    """Build complete replicate rows for the summary fixtures."""
+    rows = []
+    for estimate, truth in zip(estimates, truths, strict=True):
+        row = {column: np.nan for column in REPLICATE_COLUMNS}
+        row.update(
+            {
+                "scenario": "t",
+                "replicate": 0,
+                "variant": "within",
+                "metric": "noise_shrink",
+                "space": "full",
+                "target": "tau_start",
+                "truth": truth,
+                "estimate": estimate,
+                "reason": "",
+                "boot_failures": "",
+                "post_reason": "",
+            }
+        )
+        rows.append(row)
+    return pd.DataFrame(rows, columns=REPLICATE_COLUMNS)
+
+
+def test_information_summary_matches_golden_values() -> None:
+    """Check median absolute error, Spearman, and slope information values (S15/S15b)."""
+    result = summarize(_summary_rows([0.1, 0.4, 0.35, 0.8, np.nan], [0.2, 0.3, 0.5, 0.7, 0.6]))
+    row = result.iloc[0]
+    assert row["n_ok"] == 4
+    assert row["info_spearman"] == pytest.approx(0.8, abs=1e-12)
+    assert row["info_slope"] == pytest.approx(1.1779661016949157, abs=1e-12)
+    assert row["mae_median"] == pytest.approx(0.1, abs=1e-12)
+
+    tied = summarize(_summary_rows([0.5, 0.5, 0.6, 0.7], [0.1, 0.2, 0.3, 0.3])).iloc[0]
+    assert tied["info_spearman"] == pytest.approx(0.888888888888889, abs=1e-12)
+    assert tied["info_slope"] == pytest.approx(0.818181818181818, abs=1e-12)
+    assert tied["mae_median"] == pytest.approx(0.35, abs=1e-12)
+
+
+def test_summary_information_is_nan_for_constant_truth() -> None:
+    """Check that constant truth does not produce information statistics (S3)."""
+    result = summarize(_summary_rows([0.1, 0.2, 0.3], [0.2, 0.2, 0.2])).iloc[0]
+    assert np.isnan(result["info_spearman"])
+    assert np.isnan(result["info_slope"])
+
+
+def test_varying_windows_and_analysis_prior_match_golden_values() -> None:
+    """Check centre-specific windows and the widened analysis prior (S16/S17)."""
+    np.testing.assert_allclose(
+        windows(0.3, centres=(0.4, 0.5, 0.6, 0.3)),
+        [(5, 11), (27, 33), (49, 55), (63, 69)],
+        atol=1e-12,
+        rtol=0,
+    )
+    with pytest.raises(ValueError):
+        windows(0.3, centres=(0.4, 0.5, 0.6))
+    scenario = _base(window_centre_spread=0.2)
+    assert analysis_prior_interval(scenario) == pytest.approx((0.15, 0.85), abs=1e-12)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant=CONFIGS[0][0],
+        metric=CONFIGS[0][1],
+        space=CONFIGS[0][2],
+        n_boot=5,
+        rng=np.random.default_rng(8),
+    )
+    prior = landmarks.tau_prior((0.15, 0.85), (0.15, 0.85), speed_ratio=1.0)
+    expected = landmarks.posterior_summary(prior, prior)
+    np.testing.assert_allclose(
+        rows.loc[:1, ["prior_lo", "prior_hi"]].to_numpy(),
+        [[expected.q025, expected.q975]] * 2,
+        atol=1e-12,
+        rtol=0,
+    )
+
+
+def test_subspace_low_noise_recovery() -> None:
+    """Check the eight subspace configurations recover low-noise truth (S18)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    for seed in range(5):
+        rows, _ = run_replicate(
+            scenario,
+            seed,
+            data_rng=np.random.default_rng(seed),
+            config_rngs=[np.random.default_rng(100 + index) for index in range(16)],
+            n_boot=20,
+        )
+        subspace_rows = rows.loc[rows["space"] != "full"]
+        assert not subspace_rows["reason"].astype(bool).any()
+        assert np.nanmax(np.abs(subspace_rows["estimate"] - subspace_rows["truth"])) < 0.02
+
+
+def test_subspace_bootstrap_and_point_k(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check recomputed subspace bootstraps and point dimensions (S18b/S19)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(0))
+    original = subspace.centroid_basis
+    returned: list[Basis] = []
+    calls: list[list[np.ndarray]] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Basis:
+        """Record basis calls and delegate."""
+        basis = original(*args, **kwargs)
+        returned.append(basis)
+        return basis
+
+    monkeypatch.setattr(subspace, "centroid_basis", spy)
+    rows = []
+    for index in range(8, 16):
+        variant, metric, space = simstudy.CONFIGS[index]
+        rows.append(
+            analyze_replicate(
+                rep,
+                scenario,
+                variant=variant,
+                metric=metric,
+                space=space,
+                n_boot=20,
+                rng=np.random.default_rng(100 + index),
+            )
+        )
+    combined = pd.concat(rows, ignore_index=True)
+    assert len(returned) == 8 * 21
+    assert all(combined["boot_ok"] == 20)
+    assert set(combined["boot_failures"]) == {""}
+    assert np.isfinite(combined["boot_sd"]).all()
+    assert (combined["boot_sd"] > 0).all()
+    assert (combined["boot_lo"] < combined["boot_hi"]).all()
+    for index, frame in zip(range(8, 16), rows, strict=True):
+        assert set(frame["k"]) == {returned[(index - 8) * 21].k}
+        expected_k = 4 if index in {8, 10} else 8
+        assert returned[(index - 8) * 21].k == expected_k
+
+    original_resample = landmarks.resample_units
+
+    def resample_spy(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+    ) -> list[np.ndarray]:
+        """Record one node-wise resampling call and delegate."""
+        calls.append(unit_arrays)
+        return original_resample(unit_arrays, rng=rng)
+
+    monkeypatch.setattr(landmarks, "resample_units", resample_spy)
+    small_rep = simulate_replicate(_base(), rng=np.random.default_rng(7))
+    before = len(returned)
+    analyze_replicate(
+        small_rep,
+        _base(),
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=7,
+        rng=np.random.default_rng(8),
+    )
+    assert len(calls) == 7
+    assert all(len(unit_arrays) == 15 for unit_arrays in calls)
+    assert len(returned) - before == 8
+
+
+def test_subspace_bootstrap_projects_with_its_basis(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check bootstrap projections use each replicate's recomputed basis (S19b)."""
+    scenario = _base()
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    plain = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=7,
+        rng=np.random.default_rng(8),
+    )
+    original = subspace.centroid_basis
+    calls = 0
+    point_basis: Basis | None = None
+
+    def span_changing_spy(*args: Any, **kwargs: Any) -> Basis:
+        """Replace bootstrap bases with a different coordinate span."""
+        nonlocal calls, point_basis
+        basis = original(*args, **kwargs)
+        calls += 1
+        if calls == 1:
+            point_basis = basis
+            return basis
+        return Basis(np.eye(args[0].shape[1])[:, : basis.k], basis.k, basis.ratios, basis.trace)
+
+    monkeypatch.setattr(subspace, "centroid_basis", span_changing_spy)
+    altered = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=7,
+        rng=np.random.default_rng(8),
+    )
+    assert point_basis is not None
+    np.testing.assert_allclose(plain["estimate"], altered["estimate"], atol=0, rtol=0)
+    assert not np.array_equal(plain["boot_sd"], altered["boot_sd"])
+
+
+def test_subspace_bootstrap_maps_local_positions_through_node_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check node-local resampling positions are mapped to rows of Z (S20b)."""
+    scenario = _base()
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    original_basis = subspace.centroid_basis
+    basis_inputs: list[tuple[np.ndarray, np.ndarray]] = []
+
+    def identity_resample(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+    ) -> list[np.ndarray]:
+        """Keep each node's local rows in their original order."""
+        return [np.arange(len(units), dtype=np.int64) for units in unit_arrays]
+
+    def record_basis(*args: Any, **kwargs: Any) -> Basis:
+        """Record the matrix and labels passed to every basis call."""
+        basis_inputs.append((args[0].copy(), args[1].copy()))
+        return original_basis(*args, **kwargs)
+
+    monkeypatch.setattr(landmarks, "resample_units", identity_resample)
+    monkeypatch.setattr(subspace, "centroid_basis", record_basis)
+    analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=1,
+        rng=np.random.default_rng(8),
+    )
+    Z, labels = basis_inputs[0]
+    nodes = list(rep.lineage)
+    order = np.concatenate([np.flatnonzero(labels == node) for node in nodes])
+    assert not np.array_equal(order, np.arange(len(order)))
+    np.testing.assert_array_equal(basis_inputs[1][0], Z[order])
+    np.testing.assert_array_equal(basis_inputs[1][1], labels[order])
+
+
+def test_subspace_bootstrap_records_one_reason_per_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check first-failure precedence for each bootstrap target (S20c)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(0))
+    original = landmarks.estimate_junction
+    calls = 0
+
+    def fail_first_bootstrap(*args: Any, **kwargs: Any) -> Any:
+        """Fail the first bootstrap start and end estimates only."""
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise EstimationError("degenerate_direction", "forced start failure")
+        if calls == 4:
+            raise EstimationError("parallel_lines", "forced end failure")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(landmarks, "estimate_junction", fail_first_bootstrap)
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=5,
+        rng=np.random.default_rng(108),
+    )
+    assert rows.loc[0, "boot_failures"] == "degenerate_direction=1"
+    assert rows.loc[1, "boot_failures"] == "parallel_lines=1"
+    assert rows.loc[2, "boot_failures"] == "degenerate_direction=1"
+    assert set(rows["boot_ok"]) == {4}
+
+
+def test_window_centres_match_one_uniform_draw_and_phase_bounds() -> None:
+    """Check centre draws precede simulation and bound sampled phases (S20)."""
+    scenario = _base(window_centre_spread=0.2)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    centres = 0.5 + np.random.default_rng(7).uniform(-0.2, 0.2, size=4)
+    np.testing.assert_array_equal([rep.calibration[f"centre_g{i}"] for i in range(4)], centres)
+    for generation, centre in enumerate(centres):
+        phases = rep.obs.loc[rep.obs["generation"] == generation, "phase"]
+        assert np.all((phases >= centre - 0.15) & (phases <= centre + 0.15))
+
+
+def test_cole_base_is_forwarded_and_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the Cole expression profile is required and passed unchanged (S21/S21b)."""
+    scenario = _base(n_genes=200, platform="counts", counts_base="cole")
+    vector = np.linspace(-9, -5, 200)
+    original = simulate.platform_counts
+    seen: list[np.ndarray] = []
+
+    def record_counts(*args: Any, **kwargs: Any) -> np.ndarray:
+        """Record the supplied baseline and delegate to the simulator."""
+        seen.append(kwargs["base_log_expr"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(simulate, "platform_counts", record_counts)
+    simulate_replicate(scenario, rng=np.random.default_rng(7), base_log_expr=vector)
+    np.testing.assert_array_equal(seen[0], vector)
+    with pytest.raises(ValueError):
+        simulate_replicate(scenario, rng=np.random.default_rng(7))
+    with pytest.raises(ValueError):
+        simulate_replicate(
+            _base(counts_base="normal"), rng=np.random.default_rng(7), base_log_expr=vector
+        )
+
+    seen.clear()
+    run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 20261108]),
+        config_rngs=[np.random.default_rng([0, 0, 1 + c, 20261108]) for c in range(16)],
+        n_boot=2,
+        base_log_expr=vector,
+    )
+    np.testing.assert_array_equal(seen[0], vector)

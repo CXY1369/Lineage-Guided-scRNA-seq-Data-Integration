@@ -1085,7 +1085,7 @@ def run_replicate(
     data_rng : numpy.random.Generator
         Generator used only for simulation draws.
     config_rngs : sequence[numpy.random.Generator]
-        Eight independent bootstrap generators in configuration order.
+        Sixteen independent bootstrap generators in configuration order.
     n_boot : int
         Number of bootstrap replicates per configuration and target.
     base_log_expr : numpy.ndarray, optional
@@ -1128,6 +1128,7 @@ def run_replicate(
         "scenario",
         "variant",
         "metric",
+        "space",
         "target",
         "reason",
         "boot_failures",
@@ -1211,11 +1212,11 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             estimate_centered = estimate_values - estimate_values.mean()
             truth_var = float(truth_centered @ truth_centered / (n_ok - 1))
             estimate_var = float(estimate_centered @ estimate_centered / (n_ok - 1))
-            if truth_var == 0 or estimate_var == 0:
+            if np.isclose(truth_var, 0.0) or np.isclose(estimate_var, 0.0):
                 info_spearman = info_slope = np.nan
             else:
-                truth_rank = pd.Series(truth_values).rank(method="average").to_numpy()
-                estimate_rank = pd.Series(estimate_values).rank(method="average").to_numpy()
+                truth_rank = pd.Series(truth_values).rank(method="average").to_numpy().copy()
+                estimate_rank = pd.Series(estimate_values).rank(method="average").to_numpy().copy()
                 truth_rank -= truth_rank.mean()
                 estimate_rank -= estimate_rank.mean()
                 info_spearman = float(
