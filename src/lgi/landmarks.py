@@ -15,7 +15,7 @@ v0.5 §3A.1, §3A.3, §3A.4 and task spec 0b1 T2.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -374,7 +374,10 @@ def estimate_junction(
 
 
 def resample_units(
-    unit_arrays: Sequence[np.ndarray], *, rng: np.random.Generator
+    unit_arrays: Sequence[np.ndarray],
+    *,
+    rng: np.random.Generator,
+    strata: Mapping[str, str] | None = None,
 ) -> list[np.ndarray]:
     """Jointly resample units and return cell-index arrays for each cluster.
 
@@ -384,6 +387,9 @@ def resample_units(
         One-dimensional unit labels for each cluster.
     rng : numpy.random.Generator
         Generator used for the single joint unit draw.
+    strata : mapping, optional
+        Mapping from unit label to stratum label. When supplied, units are resampled
+        independently within each stratum.
 
     Returns
     -------
@@ -408,7 +414,24 @@ def resample_units(
             f"unit arrays must be one-dimensional: {[array.shape for array in arrays]}"
         )
     units = np.unique(np.concatenate(arrays))
-    draws = rng.choice(len(units), size=len(units), replace=True)
+    if strata is None:
+        draws = rng.choice(len(units), size=len(units), replace=True)
+    else:
+        unit_strata: list[str] = []
+        for unit in units:
+            key = str(unit)
+            if key not in strata:
+                raise ValueError(f"strata is missing unit {key!r}")
+            stratum = strata[key]
+            if not isinstance(stratum, str):
+                raise ValueError(f"stratum for unit {key!r} must be a string")
+            unit_strata.append(stratum)
+        draws_parts = []
+        for stratum in sorted(set(unit_strata)):
+            members = np.flatnonzero(np.asarray(unit_strata) == stratum)
+            picks = rng.choice(members.size, size=members.size, replace=True)
+            draws_parts.append(members[picks])
+        draws = np.concatenate(draws_parts).astype(np.int64, copy=False)
     result: list[np.ndarray] = []
     for array in arrays:
         if len(draws) == 0:
@@ -431,6 +454,7 @@ def bootstrap_junction(
     grandchildren: tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]] | None = None,
     n_boot: int,
     rng: np.random.Generator,
+    strata: Mapping[str, str] | None = None,
 ) -> BootstrapResult:
     """Bootstrap a virtual junction by jointly resampling its units.
 
@@ -446,6 +470,8 @@ def bootstrap_junction(
         Number of bootstrap replicates.
     rng : numpy.random.Generator
         Generator used for all unit draws.
+    strata : mapping, optional
+        Mapping forwarded to joint unit resampling.
 
     Returns
     -------
@@ -479,7 +505,7 @@ def bootstrap_junction(
     taus: list[float] = []
     failures: dict[str, int] = {}
     for _ in range(boot_count):
-        indices = resample_units([cluster.units for cluster in clusters], rng=rng)
+        indices = resample_units([cluster.units for cluster in clusters], rng=rng, strata=strata)
         resampled = [
             Cluster(cluster.cells[index], cluster.units[index])
             for cluster, index in zip(clusters, indices, strict=True)
@@ -548,6 +574,7 @@ def bootstrap_segment_s(
     grandchildren_end: tuple[tuple[Cluster, Cluster], tuple[Cluster, Cluster]] | None = None,
     n_boot: int,
     rng: np.random.Generator,
+    strata: Mapping[str, str] | None = None,
 ) -> SegmentBootstrap:
     """Jointly bootstrap endpoint junctions and the query progress value.
 
@@ -563,6 +590,8 @@ def bootstrap_segment_s(
         Number of bootstrap replicates.
     rng : numpy.random.Generator
         Generator used for joint unit draws.
+    strata : mapping, optional
+        Mapping forwarded to joint unit resampling.
 
     Returns
     -------
@@ -614,7 +643,7 @@ def bootstrap_segment_s(
     successful_end: list[float] = []
     failures: dict[str, int] = {}
     for _ in range(boot_count):
-        indices = resample_units([cluster.units for cluster in distinct], rng=rng)
+        indices = resample_units([cluster.units for cluster in distinct], rng=rng, strata=strata)
         resampled_by_id = {
             id(cluster): Cluster(cluster.cells[index], cluster.units[index])
             for cluster, index in zip(distinct, indices, strict=True)
