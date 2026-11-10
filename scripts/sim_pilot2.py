@@ -1,4 +1,4 @@
-"""Run the 34-scenario, 16-configuration phase 0b2a2 pilot."""
+"""Run the 34-scenario, 20-configuration phase 0b2a2 pilot."""
 
 from __future__ import annotations
 
@@ -168,7 +168,7 @@ if __name__ == "__main__":
             data_rng = np.random.default_rng([scenario_index, replicate, 0, PILOT2_SEED])
             config_rngs = [
                 np.random.default_rng([scenario_index, replicate, 1 + config, PILOT2_SEED])
-                for config in range(16)
+                for config in range(20)
             ]
             rows, calibration = run_replicate(
                 scenario,

@@ -55,6 +55,7 @@ def _scenarios(summary: pd.DataFrame) -> list[Scenario]:
         prior_speed_ratio=1.0,
         window_centre_spread=0.0,
         counts_base="normal",
+        boot_method="pooled_sd",
     )
     changes: list[tuple[str, dict[str, object]]] = [
         ("nominal", {}),
@@ -133,7 +134,7 @@ if __name__ == "__main__":
             data_rng = np.random.default_rng([scenario_index, replicate, 0, PILOT_SEED])
             config_rngs = [
                 np.random.default_rng([scenario_index, replicate, 1 + config, PILOT_SEED])
-                for config in range(16)
+                for config in range(20)
             ]
             rows, calibration = run_replicate(
                 scenario,
