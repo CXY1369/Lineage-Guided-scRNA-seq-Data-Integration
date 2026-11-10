@@ -29,6 +29,7 @@ def test_0b2a_nominal_replicate_is_reproducible(derived_file) -> None:
         scenario,
         0,
         data_rng=np.random.default_rng([0, 0, 0, 20261107]),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng([0, 0, 1 + c, 20261107]) for c in range(20)],
         n_boot=100,
     )
@@ -77,6 +78,7 @@ def _run_nominal(scenario, *, boot_method: str):
         replace(scenario, boot_method=boot_method),
         0,
         data_rng=np.random.default_rng([0, 0, 0, 20261108]),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng([0, 0, 1 + c, 20261108]) for c in range(20)],
         n_boot=100,
     )[0]
@@ -140,3 +142,120 @@ def test_population_truth_matches_golden_nominal_replicate(derived_file) -> None
         rtol=1e-9,
         atol=0,
     )
+
+
+def _pilot3_scenario31(derived_file, *, min_boot_ok: int, s_interval: str):
+    """Build pilot 3 scenario 31 with explicit 0b2b fields."""
+    calibration = pd.read_csv(
+        derived_file("sim/calibration_summary.tsv"), sep="\t", keep_default_na=False
+    )
+    cole_base_summary = pd.read_csv(derived_file("sim/cole_counts_base_summary.tsv"), sep="\t")
+    cole_base = pd.read_csv(derived_file("sim/cole_counts_base.tsv"), sep="\t")[
+        "base_log_expr"
+    ].to_numpy()
+    scripts_dir = str(Path(__file__).parents[2] / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from sim_pilot2 import _scenarios
+
+        scenario = _scenarios(calibration, float(cole_base_summary.loc[0, "kept_fraction_median"]))[
+            31
+        ]
+    finally:
+        sys.path.pop(0)
+    return replace(
+        scenario,
+        boot_method="stratified_mad",
+        min_boot_ok=min_boot_ok,
+        s_interval=s_interval,
+    ), cole_base
+
+
+def test_pilot3_counts_replicate_matches_all_columns(derived_file) -> None:
+    """Check the counts refactor reproduces pilot 3 scenario 31 (R5)."""
+    scenario, cole_base = _pilot3_scenario31(derived_file, min_boot_ok=2, s_interval="tau_only")
+    old = pd.read_csv(derived_file("sim/pilot3_replicates.tsv"), sep="\t", keep_default_na=False)
+    rows, _ = run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng([31, 0, 0, 20261108]),
+        config_ids=range(20),
+        config_rngs=[np.random.default_rng([31, 0, 1 + c, 20261108]) for c in range(20)],
+        n_boot=100,
+        base_log_expr=cole_base,
+    )
+    old_rows = old.loc[
+        (old["scenario"] == "cole_counts_L70") & (old["replicate"] == 0)
+    ].reset_index(drop=True)
+    new_rows = rows.reset_index(drop=True)
+    for column in old.columns:
+        if column in {
+            "scenario",
+            "variant",
+            "metric",
+            "space",
+            "target",
+            "reason",
+            "boot_failures",
+            "post_reason",
+        }:
+            assert old_rows[column].tolist() == new_rows[column].tolist()
+        else:
+            np.testing.assert_allclose(
+                pd.to_numeric(old_rows[column], errors="coerce").to_numpy(),
+                pd.to_numeric(new_rows[column], errors="coerce").to_numpy(),
+                rtol=1e-9,
+                atol=0,
+                equal_nan=True,
+            )
+    assert new_rows["n_geometry"].isna().all()
+
+
+def test_pilot3_fixed4_boot_geometry_reuses_point_values(derived_file) -> None:
+    """Check pilot 3 fixed4 point values reproduce under boot_geometry (R6)."""
+    scenario, cole_base = _pilot3_scenario31(
+        derived_file, min_boot_ok=50, s_interval="boot_geometry"
+    )
+    old = pd.read_csv(derived_file("sim/pilot3_replicates.tsv"), sep="\t", keep_default_na=False)
+    config_ids = (8, 10)
+    rows, _ = run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng([31, 0, 0, 20261108]),
+        config_ids=config_ids,
+        config_rngs=[np.random.default_rng([31, 0, 1 + c, 20261108]) for c in config_ids],
+        n_boot=100,
+        base_log_expr=cole_base,
+    )
+    old_rows = old.loc[
+        (old["scenario"] == "cole_counts_L70") & (old["replicate"] == 0) & old["space"].eq("fixed4")
+    ].reset_index(drop=True)
+    new_rows = rows.reset_index(drop=True)
+    for column in (
+        "truth",
+        "truth_pop",
+        "estimate",
+        "k",
+        "boot_ok",
+        "boot_sd",
+        "boot_scale",
+        "boot_lo",
+        "boot_hi",
+    ):
+        np.testing.assert_allclose(
+            old_rows[column].to_numpy(dtype=np.float64),
+            new_rows[column].to_numpy(dtype=np.float64),
+            rtol=1e-9,
+            atol=0,
+            equal_nan=True,
+        )
+    for index in (0, 1, 3, 4):
+        if old_rows.loc[index, "boot_ok"] >= 50:
+            for column in ("post_mean", "post_lo", "post_hi"):
+                np.testing.assert_allclose(
+                    float(old_rows.loc[index, column]),
+                    new_rows.loc[index, column],
+                    rtol=1e-9,
+                    atol=0,
+                )
+    assert np.isfinite(new_rows.loc[[2, 5], "n_geometry"]).all()

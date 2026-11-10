@@ -1662,6 +1662,8 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             for kind in INTERVAL_KINDS
             for item in (f"cover_{kind}_pop", f"cover_{kind}_pop_mcse")
         ],
+        "info_spearman_pop",
+        "info_lower_pop",
         *[f"cover_{kind}_pop_all" for kind in INTERVAL_KINDS],
     ]
     return pd.DataFrame(output, columns=columns)
