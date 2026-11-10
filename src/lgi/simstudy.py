@@ -32,6 +32,7 @@ CORRUPTIONS = ("none", "swap", "shuffle", "contaminate")
 VARIANTS = ("within", "next_generation")
 METRICS = ("noise_shrink", "noise_raw", "euclid", "zscore")
 BOOT_METHODS = ("pooled_sd", "stratified_mad")
+S_INTERVALS = ("tau_only", "boot_geometry")
 SPACES = ("full", "fixed4", "snr3", "snr5", "snr10", "fixed4_frozen", "snr5_frozen")
 SPACE_RULES = {
     "fixed4": ("fixed", 4),
@@ -55,10 +56,13 @@ CONFIGS = tuple((variant, metric, "full") for variant in VARIANTS for metric in 
     ("next_generation", "noise_shrink", "fixed4_frozen"),
     ("within", "noise_shrink", "snr5_frozen"),
     ("next_generation", "noise_shrink", "snr5_frozen"),
+    ("within", "euclid", "fixed4"),
+    ("next_generation", "euclid", "fixed4"),
+    ("within", "zscore", "fixed4"),
+    ("next_generation", "zscore", "fixed4"),
 )
 TARGETS = ("tau_start", "tau_end", "s")
 INTERVAL_KINDS = ("boot", "post", "prior")
-MIN_BOOT_OK = 2
 SIGMA_LOG_SD = 0.5
 BIAS_NODES = ("r0",)
 POP_GRID = 1000
@@ -119,6 +123,8 @@ class Scenario:
     window_centre_spread: float
     counts_base: str
     boot_method: str
+    min_boot_ok: int
+    s_interval: str
 
     def __post_init__(self) -> None:
         """Validate every field and reject settings that would be silently ignored."""
@@ -178,6 +184,9 @@ class Scenario:
             )
         if self.boot_method not in BOOT_METHODS:
             raise ValueError(f"boot_method must be one of {BOOT_METHODS}, got {self.boot_method!r}")
+        _count(self.min_boot_ok, "min_boot_ok", 2)
+        if self.s_interval not in S_INTERVALS:
+            raise ValueError(f"s_interval must be one of {S_INTERVALS}, got {self.s_interval!r}")
         if self.corruption in {"none", "shuffle"} and self.corruption_prob != 0:
             raise ValueError(
                 f"corruption_prob must be 0 for corruption {self.corruption!r}, "
@@ -467,41 +476,8 @@ def _simulation_calibration(
     }
 
 
-def simulate_replicate(
-    scenario: Scenario,
-    *,
-    rng: np.random.Generator,
-    base_log_expr: np.ndarray | None = None,
-) -> SimReplicate:
-    """Simulate one lineage snapshot, apply the analysis gene filter, and record truth.
-
-    Parameters
-    ----------
-    scenario : Scenario
-        Fully validated simulation parameters.
-    rng : numpy.random.Generator
-        Generator owning every draw in the specified T2.3 order.
-    base_log_expr : numpy.ndarray, optional
-        Cole gene log-expression profile for the counts platform.
-
-    Returns
-    -------
-    SimReplicate
-        Analysis-scale expression, possibly corrupted metadata, truth, calibration, and
-        the lineage used to construct the data.
-
-    Raises
-    ------
-    EstimationError
-        Never for a failed analysis gene filter; such an error is recorded in ``reason``.
-    ValueError
-        If the simulator itself rejects a parameter or produces an all-zero count row.
-
-    Notes
-    -----
-    Design ref: task spec 0b2a2 T3.3 and 0b1 T3. The platform is applied before label
-    corruption, and all random draws come from the caller's generator in fixed order.
-    """
+def _validate_base_log_expr(scenario: Scenario, base_log_expr: np.ndarray | None) -> None:
+    """Validate the optional Cole profile before any simulation draw."""
     if scenario.counts_base == "cole":
         if base_log_expr is None:
             raise ValueError("base_log_expr is required when counts_base is 'cole'")
@@ -512,28 +488,33 @@ def simulate_replicate(
             )
     elif base_log_expr is not None:
         raise ValueError("base_log_expr must be None when counts_base is 'normal'")
-    lineage = simulate.binary_lineage([CYCLE_MINUTES] * N_GENERATIONS)
+
+
+def _draw_centres(scenario: Scenario, rng: np.random.Generator) -> np.ndarray:
+    """Draw one scenario's generation centres in the simulator's existing order."""
     if scenario.window_centre_spread > 0:
-        centres = 0.5 + rng.uniform(
+        return 0.5 + rng.uniform(
             -scenario.window_centre_spread,
             scenario.window_centre_spread,
             size=N_GENERATIONS,
         )
-    else:
-        centres = np.full(N_GENERATIONS, 0.5, dtype=np.float64)
-    sampling_windows = windows(scenario.window_width, centres)
-    trajectory = simulate.simulate_trajectory(
-        lineage,
-        scenario.n_genes,
-        segment_length=scenario.segment_length,
-        divergence_deg=scenario.divergence_deg,
-        curvature=scenario.curvature,
-        rng=rng,
-    )
+    return np.full(N_GENERATIONS, 0.5, dtype=np.float64)
+
+
+def _simulate_dataset(
+    scenario: Scenario,
+    lineage: dict[str, simulate.SimNode],
+    trajectory: simulate.Trajectory,
+    centres: np.ndarray,
+    *,
+    rng: np.random.Generator,
+    base_log_expr: np.ndarray | None,
+) -> SimReplicate:
+    """Sample and platform one dataset from shared lineage and trajectory objects."""
     latent, obs = simulate.sample_snapshot(
         lineage,
         trajectory,
-        sampling_windows,
+        windows(scenario.window_width, centres),
         scenario.n_units,
         drop_prob=scenario.drop_prob,
         rng=rng,
@@ -585,7 +566,7 @@ def simulate_replicate(
             obs, source_label="r1", target_label="r0", prob=scenario.corruption_prob, rng=rng
         )
     truth = _truth(lineage, trajectory, latent, obs)
-    truth_pop = _population_truth(lineage, trajectory, sampling_windows)
+    truth_pop = _population_truth(lineage, trajectory, windows(scenario.window_width, centres))
     try:
         pooled, _ = progress.pooled_variance(X_all, obs["label"].to_numpy())
     except EstimationError as error:
@@ -610,6 +591,124 @@ def simulate_replicate(
     )
     calibration.update({f"centre_g{index}": float(value) for index, value in enumerate(centres)})
     return SimReplicate(analysis, obs, truth, "", calibration, lineage, truth_pop)
+
+
+def simulate_replicate(
+    scenario: Scenario,
+    *,
+    rng: np.random.Generator,
+    base_log_expr: np.ndarray | None = None,
+) -> SimReplicate:
+    """Simulate one lineage snapshot, apply the analysis gene filter, and record truth.
+
+    Parameters
+    ----------
+    scenario : Scenario
+        Fully validated simulation parameters.
+    rng : numpy.random.Generator
+        Generator owning every draw in the specified T2.3 order.
+    base_log_expr : numpy.ndarray, optional
+        Cole gene log-expression profile for the counts platform.
+
+    Returns
+    -------
+    SimReplicate
+        Analysis-scale expression, possibly corrupted metadata, truth, calibration, and
+        the lineage used to construct the data.
+
+    Raises
+    ------
+    EstimationError
+        Never for a failed analysis gene filter; such an error is recorded in ``reason``.
+    ValueError
+        If the simulator itself rejects a parameter or produces an all-zero count row.
+
+    Notes
+    -----
+    Design ref: task spec 0b2a2 T3.3 and 0b1 T3. The platform is applied before label
+    corruption, and all random draws come from the caller's generator in fixed order.
+    """
+    _validate_base_log_expr(scenario, base_log_expr)
+    lineage = simulate.binary_lineage([CYCLE_MINUTES] * N_GENERATIONS)
+    centres = _draw_centres(scenario, rng)
+    trajectory = simulate.simulate_trajectory(
+        lineage,
+        scenario.n_genes,
+        segment_length=scenario.segment_length,
+        divergence_deg=scenario.divergence_deg,
+        curvature=scenario.curvature,
+        rng=rng,
+    )
+    return _simulate_dataset(
+        scenario,
+        lineage,
+        trajectory,
+        centres,
+        rng=rng,
+        base_log_expr=base_log_expr,
+    )
+
+
+@dataclass(frozen=True)
+class PairScenario:
+    """Describe two datasets sampled from one biological trajectory."""
+
+    name: str
+    a: Scenario
+    b: Scenario
+    offset: float
+
+    def __post_init__(self) -> None:
+        """Validate shared trajectory fields and the shifted B sampling windows."""
+        trajectory_fields = ("n_genes", "segment_length", "divergence_deg", "curvature")
+        for field in trajectory_fields:
+            if getattr(self.a, field) != getattr(self.b, field):
+                raise ValueError(f"a and b must agree on trajectory field {field!r}")
+        offset = _finite(self.offset, "offset")
+        lower = 0.5 + offset - self.b.window_centre_spread - self.b.window_width / 2
+        upper = 0.5 + offset + self.b.window_centre_spread + self.b.window_width / 2
+        if lower < 0 or upper > 1:
+            raise ValueError("every B window must stay within [0, 1]")
+
+
+def simulate_pair(
+    pair: PairScenario,
+    *,
+    rng: np.random.Generator,
+    base_log_expr_a: np.ndarray | None = None,
+    base_log_expr_b: np.ndarray | None = None,
+) -> tuple[SimReplicate, SimReplicate]:
+    """Simulate two independently sampled datasets on one shared trajectory."""
+    _validate_base_log_expr(pair.a, base_log_expr_a)
+    _validate_base_log_expr(pair.b, base_log_expr_b)
+    lineage = simulate.binary_lineage([CYCLE_MINUTES] * N_GENERATIONS)
+    centres_a = _draw_centres(pair.a, rng)
+    centres_b = _draw_centres(pair.b, rng) + pair.offset
+    trajectory = simulate.simulate_trajectory(
+        lineage,
+        pair.a.n_genes,
+        segment_length=pair.a.segment_length,
+        divergence_deg=pair.a.divergence_deg,
+        curvature=pair.a.curvature,
+        rng=rng,
+    )
+    replicate_a = _simulate_dataset(
+        pair.a,
+        lineage,
+        trajectory,
+        centres_a,
+        rng=rng,
+        base_log_expr=base_log_expr_a,
+    )
+    replicate_b = _simulate_dataset(
+        pair.b,
+        lineage,
+        trajectory,
+        centres_b,
+        rng=rng,
+        base_log_expr=base_log_expr_b,
+    )
+    return replicate_a, replicate_b
 
 
 def _failure_rows(
@@ -650,6 +749,7 @@ def _failure_rows(
                 "shift": np.nan,
                 "prior_lo": np.nan,
                 "prior_hi": np.nan,
+                "n_geometry": np.nan,
             }
         )
     return pd.DataFrame(rows)
@@ -665,12 +765,12 @@ def _failure_string(failures: dict[str, int]) -> str:
 
 
 def _bootstrap_values(
-    values: np.ndarray, failures: dict[str, int]
+    values: np.ndarray, failures: dict[str, int], min_boot_ok: int
 ) -> tuple[int, str, float, float, float, float]:
-    """Summarize one bootstrap vector with the provisional minimum-success rule."""
+    """Summarize one bootstrap vector with the requested minimum-success rule."""
     boot_ok = int(values.size)
     boot_failures = _failure_string(failures)
-    if boot_ok < MIN_BOOT_OK:
+    if boot_ok < min_boot_ok:
         return boot_ok, boot_failures, np.nan, np.nan, np.nan, np.nan
     boot_sd = float(np.std(values, ddof=1))
     median = float(np.median(values))
@@ -759,14 +859,19 @@ def _subspace_bootstrap_summaries(
     rule: str,
     value: float,
     n_boot: int,
+    min_boot_ok: int,
     rng: np.random.Generator,
     strata: dict[str, str] | None = None,
     point_basis: subspace.Basis | None = None,
-) -> dict[str, tuple[int, str, float, float, float, float]]:
+) -> tuple[
+    dict[str, tuple[int, str, float, float, float, float]],
+    tuple[landmarks.SegmentGeometry, ...],
+]:
     """Bootstrap subspace estimates with one jointly resampled basis per replicate."""
     node_rows = [np.flatnonzero(labels == node) for node in nodes]
     successful: dict[str, list[float]] = {target: [] for target in TARGETS}
     failures: dict[str, dict[str, int]] = {target: {} for target in TARGETS}
+    geometries: list[landmarks.SegmentGeometry] = []
 
     def add_failure(target: str, reason: str) -> None:
         """Record one failure for one target in one bootstrap replicate."""
@@ -815,10 +920,18 @@ def _subspace_bootstrap_summaries(
                 add_failure("s", point_b.s_reason)
             else:
                 successful["s"].append(point_b.s_value)
-    return {
-        target: _bootstrap_values(np.asarray(successful[target]), failures[target])
-        for target in TARGETS
-    }
+                geometries.append(
+                    landmarks.SegmentGeometry(
+                        clusters_b["r0"].cells.mean(axis=0), point_b.start, point_b.end
+                    )
+                )
+    return (
+        {
+            target: _bootstrap_values(np.asarray(successful[target]), failures[target], min_boot_ok)
+            for target in TARGETS
+        },
+        tuple(geometries),
+    )
 
 
 def analyze_replicate(
@@ -873,8 +986,8 @@ def analyze_replicate(
         raise ValueError(f"unknown metric: {metric!r}")
     if space not in SPACES:
         raise ValueError(f"unknown space: {space!r}")
-    if space != "full" and metric != "noise_shrink":
-        raise ValueError(f"space {space!r} is only allowed with metric 'noise_shrink'")
+    if (variant, metric, space) not in CONFIGS:
+        raise ValueError(f"configuration {(variant, metric, space)!r} is not in CONFIGS")
     _count(n_boot, "n_boot", 1)
     if rep.reason:
         return _failure_rows(rep, variant, metric, space)
@@ -974,13 +1087,16 @@ def analyze_replicate(
             strata=strata,
         )
         boot_summaries = {
-            "tau_start": _bootstrap_values(start_boot.taus, start_boot.failures),
-            "tau_end": _bootstrap_values(end_boot.taus, end_boot.failures),
-            "s": _bootstrap_values(segment_boot.s, segment_boot.failures),
+            "tau_start": _bootstrap_values(
+                start_boot.taus, start_boot.failures, scenario.min_boot_ok
+            ),
+            "tau_end": _bootstrap_values(end_boot.taus, end_boot.failures, scenario.min_boot_ok),
+            "s": _bootstrap_values(segment_boot.s, segment_boot.failures, scenario.min_boot_ok),
         }
+        geometries = segment_boot.geometry
     else:
         rule, value = SPACE_RULES[space]
-        boot_summaries = _subspace_bootstrap_summaries(
+        boot_summaries, geometries = _subspace_bootstrap_summaries(
             Z,
             labels,
             units,
@@ -989,6 +1105,7 @@ def analyze_replicate(
             rule=rule,
             value=value,
             n_boot=n_boot,
+            min_boot_ok=scenario.min_boot_ok,
             rng=rng,
             strata=strata,
             point_basis=point_basis if space in FROZEN_SPACES else None,
@@ -1012,7 +1129,7 @@ def analyze_replicate(
         post_reason = "estimate_failed" if point_reasons_by_target[target] else ""
         post_mean = post_lo = post_hi = info_gain = shift = np.nan
         if not post_reason:
-            if boot_ok < MIN_BOOT_OK or sd_used == 0:
+            if boot_ok < scenario.min_boot_ok or sd_used == 0:
                 post_reason = "insufficient_boot"
             else:
                 try:
@@ -1052,35 +1169,62 @@ def analyze_replicate(
                 "shift": shift,
                 "prior_lo": prior_post.q025,
                 "prior_hi": prior_post.q975,
+                "n_geometry": np.nan,
             }
         )
     prior_lo = prior_hi = post_lo = post_hi = np.nan
+    n_geometry = np.nan
     s_post_reason = ""
+    boot_ok, boot_failures, boot_sd, boot_scale, boot_lo, boot_hi = boot_summaries["s"]
     if s_reason:
         s_post_reason = "estimate_failed"
+    elif scenario.s_interval == "boot_geometry" and boot_ok < scenario.min_boot_ok:
+        s_post_reason = "insufficient_boot"
     else:
         query = clusters["r0"].cells.mean(axis=0)
         prior_error = ""
-        try:
-            prior_lo, prior_hi = landmarks.s_interval(query, start, prior_post, end, prior_post)
-        except EstimationError as error:
-            prior_error = error.reason
+        if scenario.s_interval == "boot_geometry":
+            try:
+                prior_lo, prior_hi, n_prior = landmarks.s_interval_resampled(
+                    geometries, prior_post, prior_post
+                )
+            except EstimationError as error:
+                prior_error = error.reason
+            else:
+                if n_prior < scenario.min_boot_ok:
+                    prior_lo = prior_hi = np.nan
+                    prior_error = "insufficient_boot"
+        else:
+            try:
+                prior_lo, prior_hi = landmarks.s_interval(query, start, prior_post, end, prior_post)
+            except EstimationError as error:
+                prior_error = error.reason
         post_error = ""
         if tau_posteriors["tau_start"] is not None and tau_posteriors["tau_end"] is not None:
             try:
-                post_lo, post_hi = landmarks.s_interval(
-                    query,
-                    start,
-                    tau_posteriors["tau_start"],
-                    end,
-                    tau_posteriors["tau_end"],
-                )
+                if scenario.s_interval == "boot_geometry":
+                    post_lo, post_hi, used = landmarks.s_interval_resampled(
+                        geometries,
+                        tau_posteriors["tau_start"],
+                        tau_posteriors["tau_end"],
+                    )
+                    n_geometry = float(used)
+                    if used < scenario.min_boot_ok:
+                        post_lo = post_hi = np.nan
+                        post_error = "insufficient_boot"
+                else:
+                    post_lo, post_hi = landmarks.s_interval(
+                        query,
+                        start,
+                        tau_posteriors["tau_start"],
+                        end,
+                        tau_posteriors["tau_end"],
+                    )
             except EstimationError as error:
                 post_error = error.reason
         else:
             post_error = "posterior_failed"
         s_post_reason = prior_error or post_error
-    boot_ok, boot_failures, boot_sd, boot_scale, boot_lo, boot_hi = boot_summaries["s"]
     rows.append(
         {
             "variant": variant,
@@ -1107,6 +1251,7 @@ def analyze_replicate(
             "shift": np.nan,
             "prior_lo": prior_lo,
             "prior_hi": prior_hi,
+            "n_geometry": n_geometry,
         }
     )
     return pd.DataFrame(rows)
@@ -1139,68 +1284,48 @@ REPLICATE_COLUMNS = (
     "shift",
     "prior_lo",
     "prior_hi",
+    "n_geometry",
 )
 
 
-def run_replicate(
-    scenario: Scenario,
-    replicate: int,
-    *,
-    data_rng: np.random.Generator,
-    config_rngs: Sequence[np.random.Generator],
-    n_boot: int,
-    base_log_expr: np.ndarray | None = None,
-) -> tuple[pd.DataFrame, dict[str, object]]:
-    """Simulate once and analyze the same data under all twenty configurations.
+PAIR_COLUMNS = ("pair", "dataset", *REPLICATE_COLUMNS)
 
-    Parameters
-    ----------
-    scenario : Scenario
-        Scenario to simulate.
-    replicate : int
-        Replicate identifier written into every row.
-    data_rng : numpy.random.Generator
-        Generator used only for simulation draws.
-    config_rngs : sequence[numpy.random.Generator]
-        Twenty independent bootstrap generators in configuration order.
-    n_boot : int
-        Number of bootstrap replicates per configuration and target.
-    base_log_expr : numpy.ndarray, optional
-        Cole gene log-expression profile forwarded unchanged to the simulator.
 
-    Returns
-    -------
-    tuple[pandas.DataFrame, dict[str, object]]
-        The 60 ordered target rows and the simulated calibration row.
+def _validate_config_ids(
+    config_ids: Sequence[int], *config_rngs: Sequence[np.random.Generator]
+) -> tuple[int, ...]:
+    """Validate selected configuration ids and matching generator sequences."""
+    try:
+        ids = list(config_ids)
+    except TypeError as error:
+        raise ValueError("config_ids must be a sequence") from error
+    if not ids:
+        raise ValueError("config_ids must be non-empty")
+    if any(
+        isinstance(config_id, bool) or not isinstance(config_id, (int, np.integer))
+        for config_id in ids
+    ):
+        raise ValueError("config_ids must contain only integer ids")
+    if len(set(ids)) != len(ids):
+        raise ValueError("config_ids must be unique")
+    if any(config_id < 0 or config_id >= len(CONFIGS) for config_id in ids):
+        raise ValueError(f"config_ids must lie in range({len(CONFIGS)})")
+    for generators in config_rngs:
+        if len(generators) != len(ids):
+            raise ValueError(f"config_rngs has length {len(generators)}, expected {len(ids)}")
+    return tuple(int(config_id) for config_id in ids)
 
-    Raises
-    ------
-    ValueError
-        If the generator count is not twenty.
 
-    Notes
-    -----
-    Design ref: task spec 0b2a2 T3.3. Separate generators preserve configuration
-    independence while keeping common simulated data for paired comparisons.
-    """
-    if len(config_rngs) != len(CONFIGS):
-        raise ValueError(f"config_rngs has length {len(config_rngs)}, expected {len(CONFIGS)}")
-    rep = simulate_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
-    frames = []
-    for (variant, metric, space), config_rng in zip(CONFIGS, config_rngs, strict=True):
-        frame = analyze_replicate(
-            rep,
-            scenario,
-            variant=variant,
-            metric=metric,
-            space=space,
-            n_boot=n_boot,
-            rng=config_rng,
-        ).copy()
-        frame.insert(0, "replicate", int(replicate))
-        frame.insert(0, "scenario", scenario.name)
-        frames.append(frame)
-    result = pd.concat(frames, ignore_index=True)[list(REPLICATE_COLUMNS)]
+def _format_replicate_rows(
+    frames: Sequence[pd.DataFrame], *, scenario: str, replicate: int
+) -> pd.DataFrame:
+    """Apply the fixed columns and dtypes to analyzed target frames."""
+    analysis_columns = [
+        column for column in REPLICATE_COLUMNS if column not in {"scenario", "replicate"}
+    ]
+    result = pd.concat(frames, ignore_index=True)[analysis_columns]
+    result.insert(0, "replicate", int(replicate))
+    result.insert(0, "scenario", scenario)
     string_columns = (
         "scenario",
         "variant",
@@ -1222,9 +1347,120 @@ def run_replicate(
     ]
     for column in numeric_columns:
         result[column] = result[column].astype(np.float64)
+    return result
+
+
+def run_replicate(
+    scenario: Scenario,
+    replicate: int,
+    *,
+    data_rng: np.random.Generator,
+    config_ids: Sequence[int],
+    config_rngs: Sequence[np.random.Generator],
+    n_boot: int,
+    base_log_expr: np.ndarray | None = None,
+) -> tuple[pd.DataFrame, dict[str, object]]:
+    """Simulate once and analyze the same data under selected configurations.
+
+    Parameters
+    ----------
+    scenario : Scenario
+        Scenario to simulate.
+    replicate : int
+        Replicate identifier written into every row.
+    data_rng : numpy.random.Generator
+        Generator used only for simulation draws.
+    config_ids : sequence[int]
+        Selected configuration indices in output order.
+    config_rngs : sequence[numpy.random.Generator]
+        Independent bootstrap generators paired with ``config_ids``.
+    n_boot : int
+        Number of bootstrap replicates per configuration and target.
+    base_log_expr : numpy.ndarray, optional
+        Cole gene log-expression profile forwarded unchanged to the simulator.
+
+    Returns
+    -------
+    tuple[pandas.DataFrame, dict[str, object]]
+        Three target rows per selected configuration and the calibration row.
+
+    Raises
+    ------
+    ValueError
+        If configuration ids or generator counts are invalid.
+
+    Notes
+    -----
+    Design ref: task spec 0b2a2 T3.3. Separate generators preserve configuration
+    independence while keeping common simulated data for paired comparisons.
+    """
+    ids = _validate_config_ids(config_ids, config_rngs)
+    _count(n_boot, "n_boot", 1)
+    rep = simulate_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
+    frames = []
+    for config_id, config_rng in zip(ids, config_rngs, strict=True):
+        variant, metric, space = CONFIGS[config_id]
+        frame = analyze_replicate(
+            rep,
+            scenario,
+            variant=variant,
+            metric=metric,
+            space=space,
+            n_boot=n_boot,
+            rng=config_rng,
+        ).copy()
+        frames.append(frame)
+    result = _format_replicate_rows(frames, scenario=scenario.name, replicate=replicate)
     calibration = {"scenario": scenario.name, "replicate": int(replicate), "reason": rep.reason}
     calibration.update(rep.calibration)
     return result, calibration
+
+
+def run_pair_replicate(
+    pair: PairScenario,
+    replicate: int,
+    *,
+    data_rng: np.random.Generator,
+    config_ids: Sequence[int],
+    config_rngs_a: Sequence[np.random.Generator],
+    config_rngs_b: Sequence[np.random.Generator],
+    n_boot: int,
+    base_log_expr_a: np.ndarray | None = None,
+    base_log_expr_b: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Simulate and analyze both datasets of one paired replicate."""
+    ids = _validate_config_ids(config_ids, config_rngs_a, config_rngs_b)
+    _count(n_boot, "n_boot", 1)
+    rep_a, rep_b = simulate_pair(
+        pair,
+        rng=data_rng,
+        base_log_expr_a=base_log_expr_a,
+        base_log_expr_b=base_log_expr_b,
+    )
+    dataset_frames: list[pd.DataFrame] = []
+    for dataset, scenario, rep, generators in (
+        ("A", pair.a, rep_a, config_rngs_a),
+        ("B", pair.b, rep_b, config_rngs_b),
+    ):
+        frames = []
+        for config_id, config_rng in zip(ids, generators, strict=True):
+            variant, metric, space = CONFIGS[config_id]
+            frames.append(
+                analyze_replicate(
+                    rep,
+                    scenario,
+                    variant=variant,
+                    metric=metric,
+                    space=space,
+                    n_boot=n_boot,
+                    rng=config_rng,
+                )
+            )
+        result = _format_replicate_rows(frames, scenario=scenario.name, replicate=replicate)
+        result.insert(0, "dataset", dataset)
+        result.insert(0, "pair", pair.name)
+        dataset_frames.append(result)
+    return pd.concat(dataset_frames, ignore_index=True)[list(PAIR_COLUMNS)]
 
 
 def summarize(rows: pd.DataFrame) -> pd.DataFrame:
@@ -1250,6 +1486,8 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
     Design ref: task spec 0b2a2 T3.5. Failure strings follow ``ESTIMATION_REASONS``;
     information statistics use average ranks and ddof-one covariance.
     """
+    from lgi import vgates
+
     group_columns = ["scenario", "variant", "metric", "space", "target"]
     output: list[dict[str, object]] = []
     for keys, group in rows.groupby(group_columns, sort=False, dropna=False):
@@ -1307,6 +1545,32 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         summary["info_spearman"] = info_spearman
         summary["info_slope"] = info_slope
         summary["k_median"] = float(np.median(finite_k)) if finite_k.size else np.nan
+        truth_pop_values = group["truth_pop"].to_numpy(dtype=np.float64)
+        pop_finite = np.isfinite(group["estimate"].to_numpy(dtype=np.float64)) & np.isfinite(
+            truth_pop_values
+        )
+        pop_truth = truth_pop_values[pop_finite]
+        pop_estimate = group.loc[pop_finite, "estimate"].to_numpy(dtype=np.float64)
+        n_pop_info = int(pop_truth.size)
+        if n_pop_info >= 3 and np.ptp(pop_truth) != 0 and np.ptp(pop_estimate) != 0:
+            pop_truth_rank = pd.Series(pop_truth).rank(method="average").to_numpy().copy()
+            pop_estimate_rank = pd.Series(pop_estimate).rank(method="average").to_numpy().copy()
+            pop_truth_rank -= pop_truth_rank.mean()
+            pop_estimate_rank -= pop_estimate_rank.mean()
+            info_spearman_pop = float(
+                (pop_truth_rank @ pop_estimate_rank)
+                / np.sqrt(
+                    (pop_truth_rank @ pop_truth_rank) * (pop_estimate_rank @ pop_estimate_rank)
+                )
+            )
+        else:
+            info_spearman_pop = np.nan
+        if n_pop_info <= 3 or not np.isfinite(info_spearman_pop) or abs(info_spearman_pop) == 1:
+            info_lower_pop = np.nan
+        else:
+            info_lower_pop = vgates.fisher_lower(info_spearman_pop, n_pop_info)
+        summary["info_spearman_pop"] = info_spearman_pop
+        summary["info_lower_pop"] = info_lower_pop
         scale_valid = (
             np.isfinite(group["estimate"].to_numpy(dtype=np.float64))
             & np.isfinite(group["truth_pop"].to_numpy(dtype=np.float64))
@@ -1345,14 +1609,13 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             summary[f"width_{kind}"] = (
                 float(np.mean(upper[valid] - lower[valid])) if n_interval else np.nan
             )
-            truth_pop = group["truth_pop"].to_numpy(dtype=np.float64)
-            pop_valid = np.isfinite(lower) & np.isfinite(upper) & np.isfinite(truth_pop)
+            pop_valid = np.isfinite(lower) & np.isfinite(upper) & np.isfinite(truth_pop_values)
             n_pop_interval = int(np.count_nonzero(pop_valid))
             pop_coverage = (
                 float(
                     np.mean(
-                        (lower[pop_valid] <= truth_pop[pop_valid])
-                        & (truth_pop[pop_valid] <= upper[pop_valid])
+                        (lower[pop_valid] <= truth_pop_values[pop_valid])
+                        & (truth_pop_values[pop_valid] <= upper[pop_valid])
                     )
                 )
                 if n_pop_interval
@@ -1363,6 +1626,12 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
                 float(np.sqrt(pop_coverage * (1 - pop_coverage) / n_pop_interval))
                 if n_pop_interval
                 else np.nan
+            )
+            summary[f"cover_{kind}_pop_all"] = float(
+                np.count_nonzero(
+                    pop_valid & (lower <= truth_pop_values) & (truth_pop_values <= upper)
+                )
+                / len(group)
             )
         output.append(summary)
     columns = [
@@ -1393,5 +1662,6 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             for kind in INTERVAL_KINDS
             for item in (f"cover_{kind}_pop", f"cover_{kind}_pop_mcse")
         ],
+        *[f"cover_{kind}_pop_all" for kind in INTERVAL_KINDS],
     ]
     return pd.DataFrame(output, columns=columns)
