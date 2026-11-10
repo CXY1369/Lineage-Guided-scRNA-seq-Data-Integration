@@ -146,9 +146,9 @@ def _run_segment_with_spies(
     groups: list[dict[str, object]] = []
 
     def wrapped_resample(
-        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator, strata: object = None
     ) -> list[np.ndarray]:
-        indices = original_resample(unit_arrays, rng=rng)
+        indices = original_resample(unit_arrays, rng=rng, strata=strata)
         groups.append(
             {
                 "unit_arrays": [array.copy() for array in unit_arrays],
@@ -312,6 +312,93 @@ def test_resample_units_is_joint_and_seeded() -> None:
             ) * np.count_nonzero(original == unit)
 
 
+def test_resample_units_stratifies_in_sorted_order() -> None:
+    """Check exact stage-stratified draws and the pooled contrast (L1, L1b)."""
+    arrays = [np.array(["a0", "a0", "a1", "a2"]), np.array(["b1", "b0", "b1"])]
+    strata = {"a0": "s0", "a1": "s0", "a2": "s0", "b0": "s1", "b1": "s1"}
+    np.testing.assert_array_equal(
+        resample_units(arrays, rng=np.random.default_rng(3), strata=strata)[0],
+        np.array([3, 0, 1, 0, 1]),
+    )
+    np.testing.assert_array_equal(
+        resample_units(arrays, rng=np.random.default_rng(3), strata=strata)[1],
+        np.array([1, 1]),
+    )
+    pooled = resample_units(arrays, rng=np.random.default_rng(3), strata=None)
+    np.testing.assert_array_equal(pooled[0], np.array([0, 1, 0, 1, 2, 0, 1]))
+    np.testing.assert_array_equal(pooled[1], np.array([0, 2]))
+
+    swapped = {"a0": "s1", "a1": "s1", "a2": "s1", "b0": "s0", "b1": "s0"}
+    swapped_result = resample_units(arrays, rng=np.random.default_rng(3), strata=swapped)
+    np.testing.assert_array_equal(swapped_result[0], np.array([0, 1, 0, 1, 0, 1]))
+    np.testing.assert_array_equal(swapped_result[1], np.array([0, 2, 1]))
+
+
+def test_resample_units_strata_validation() -> None:
+    """Check missing and non-string strata, while ignoring extra keys (L2)."""
+    arrays = [np.array(["a", "b"])]
+    with pytest.raises(ValueError, match="missing"):
+        resample_units(arrays, rng=np.random.default_rng(0), strata={"a": "s0"})
+    with pytest.raises(ValueError, match="stratum"):
+        resample_units(arrays, rng=np.random.default_rng(0), strata={"a": "s0", "b": 1})
+    result = resample_units(
+        arrays,
+        rng=np.random.default_rng(0),
+        strata={"a": "s0", "b": "s0", "extra": "ignored"},
+    )
+    assert result[0].dtype == np.int64
+
+
+def test_bootstrap_forwards_strata_to_resampling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check both bootstrap APIs forward mapping and None unchanged (L3)."""
+    mother, d1, d2, _ = _f6_f7()
+    child0 = _cluster(d1.cells + 1.0, d1.units.copy())
+    child1 = _cluster(d2.cells + 1.0, d2.units.copy())
+    original = landmarks.resample_units
+    seen: list[object] = []
+
+    def spy(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator, strata: object = None
+    ) -> list[np.ndarray]:
+        seen.append(strata)
+        return original(unit_arrays, rng=rng, strata=strata)
+
+    monkeypatch.setattr(landmarks, "resample_units", spy)
+    mapping = {f"e{i}": "stage" for i in range(1, 4)}
+    bootstrap_junction(
+        mother, d1, d2, variant="within", n_boot=2, rng=np.random.default_rng(0), strata=mapping
+    )
+    bootstrap_junction(
+        mother, d1, d2, variant="within", n_boot=2, rng=np.random.default_rng(0), strata=None
+    )
+    landmarks.bootstrap_segment_s(
+        mother,
+        d1,
+        d2,
+        child0,
+        child1,
+        variant="within",
+        n_boot=2,
+        rng=np.random.default_rng(0),
+        strata=mapping,
+    )
+    landmarks.bootstrap_segment_s(
+        mother,
+        d1,
+        d2,
+        child0,
+        child1,
+        variant="within",
+        n_boot=2,
+        rng=np.random.default_rng(0),
+        strata=None,
+    )
+    assert seen[:2] == [mapping, mapping]
+    assert seen[2:4] == [None, None]
+    assert seen[4:6] == [mapping, mapping]
+    assert seen[6:8] == [None, None]
+
+
 def test_bootstrap_junction_checks_joint_replicates_and_failures(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -328,9 +415,9 @@ def test_bootstrap_junction_checks_joint_replicates_and_failures(
         estimates: list[dict[str, object]] = []
 
         def wrapped_resample(
-            unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+            unit_arrays: list[np.ndarray], *, rng: np.random.Generator, strata: object = None
         ) -> list[np.ndarray]:
-            indices = original_resample(unit_arrays, rng=rng)
+            indices = original_resample(unit_arrays, rng=rng, strata=strata)
             resamples.append(
                 {
                     "units": [array.copy() for array in unit_arrays],
@@ -450,9 +537,9 @@ def test_bootstrap_junction_g2_resamples_grandchildren_jointly(
     estimates: list[dict[str, object]] = []
 
     def wrapped_resample(
-        unit_arrays: list[np.ndarray], *, rng: np.random.Generator
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator, strata: object = None
     ) -> list[np.ndarray]:
-        indices = original_resample(unit_arrays, rng=rng)
+        indices = original_resample(unit_arrays, rng=rng, strata=strata)
         resamples.append(
             {
                 "units": [array.copy() for array in unit_arrays],
