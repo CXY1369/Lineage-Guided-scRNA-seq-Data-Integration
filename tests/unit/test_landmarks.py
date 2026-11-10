@@ -14,6 +14,7 @@ from lgi.landmarks import (
     TAU_WIDTH,
     Cluster,
     Junction,
+    SegmentGeometry,
     bootstrap_junction,
     cluster_direction,
     division_plane,
@@ -23,6 +24,7 @@ from lgi.landmarks import (
     posterior_summary,
     resample_units,
     s_interval,
+    s_interval_resampled,
     segment_s,
     tau_posterior,
     tau_prior,
@@ -716,6 +718,152 @@ def test_s_interval_and_quantiles() -> None:
     assert lo < midpoint < hi
 
 
+def _pooled_interval_fixture() -> tuple[
+    tuple[SegmentGeometry, SegmentGeometry, SegmentGeometry],
+    landmarks.Posterior,
+    landmarks.Posterior,
+]:
+    """Build the fixed geometries and posteriors for pooled s-interval tests."""
+    prior = tau_prior((0.35, 0.65), (0.35, 0.65))
+    start_post = tau_posterior(prior, 0.45, 0.08)
+    end_post = tau_posterior(prior, 0.55, 0.10)
+
+    def make_geometry(
+        query: list[float],
+        start_mother: list[float],
+        start_daughter: list[float],
+        end_mother: list[float],
+        end_daughter: list[float],
+    ) -> SegmentGeometry:
+        """Build a geometry from its five vectors."""
+        start = Junction(
+            0.0,
+            np.asarray(start_mother, dtype=np.float64),
+            np.asarray(start_mother, dtype=np.float64),
+            np.asarray(start_mother, dtype=np.float64),
+            np.asarray(start_daughter, dtype=np.float64),
+            "within",
+        )
+        end = Junction(
+            0.0,
+            np.asarray(end_mother, dtype=np.float64),
+            np.asarray(end_mother, dtype=np.float64),
+            np.asarray(end_mother, dtype=np.float64),
+            np.asarray(end_daughter, dtype=np.float64),
+            "within",
+        )
+        return SegmentGeometry(np.asarray(query, dtype=np.float64), start, end)
+
+    geometries = (
+        make_geometry([2.0, 0.2], [0.0, 0.0], [2.0, 0.0], [2.0, 0.0], [4.0, 0.0]),
+        make_geometry([2.1, -0.1], [0.1, 0.1], [2.1, -0.1], [1.9, 0.1], [3.8, 0.2]),
+        make_geometry([1.9, 0.3], [0.0, 0.0], [2.0, 0.0], [2.0, 0.0], [4.0, 0.0]),
+    )
+    return geometries, start_post, end_post
+
+
+def test_s_interval_resampled_matches_single_geometry() -> None:
+    """Check one pooled geometry equals s_interval and the golden values (L4)."""
+    geometries, start_post, end_post = _pooled_interval_fixture()
+    direct = s_interval(
+        geometries[0].query, geometries[0].start, start_post, geometries[0].end, end_post
+    )
+    result = s_interval_resampled([geometries[0]], start_post, end_post)
+
+    assert result[0] == direct[0]
+    assert result[1] == direct[1]
+    assert result[0] == pytest.approx(0.4327817993795243, rel=1e-12)
+    assert result[1] == pytest.approx(0.5742619926199263, rel=1e-12)
+    assert result[2] == 1
+
+
+def test_s_interval_resampled_pools_geometries() -> None:
+    """Check pooled geometry quantiles and the geometry count (L4b)."""
+    geometries, start_post, end_post = _pooled_interval_fixture()
+    lo, hi, n_used = s_interval_resampled(geometries, start_post, end_post)
+
+    assert lo == pytest.approx(0.4017221997644428, rel=1e-12)
+    assert hi == pytest.approx(0.6238158296763231, rel=1e-12)
+    assert n_used == 3
+
+
+def test_s_interval_resampled_skips_degenerate_geometries() -> None:
+    """Check degenerate geometries are skipped and empty inputs fail (L4c)."""
+    geometries, start_post, end_post = _pooled_interval_fixture()
+    degenerate = SegmentGeometry(
+        geometries[0].query.copy(),
+        geometries[0].start,
+        Junction(
+            0.0,
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.daughter_midpoint.copy(),
+            "within",
+        ),
+    )
+
+    expected = s_interval_resampled([geometries[0]], start_post, end_post)
+    assert s_interval_resampled([geometries[0], degenerate], start_post, end_post) == expected
+    with pytest.raises(EstimationError, match="degenerate") as error:
+        s_interval_resampled([degenerate], start_post, end_post)
+    assert error.value.reason == "degenerate_direction"
+    with pytest.raises(ValueError, match="non-empty"):
+        s_interval_resampled([], start_post, end_post)
+
+
+def test_s_interval_resampled_validates_all_geometry_dimensions() -> None:
+    """Check geometry validation precedes the grid and permits independent dimensions (L4d)."""
+    geometries, start_post, end_post = _pooled_interval_fixture()
+    bad_query = SegmentGeometry(
+        np.append(geometries[0].query, 0.0), geometries[0].start, geometries[0].end
+    )
+    bad_nan = SegmentGeometry(
+        geometries[0].query.copy(),
+        Junction(
+            0.0,
+            np.array([np.nan, 0.0]),
+            np.array([np.nan, 0.0]),
+            np.array([np.nan, 0.0]),
+            np.array([2.0, 0.0]),
+            "within",
+        ),
+        geometries[0].end,
+    )
+    with pytest.raises(ValueError):
+        s_interval_resampled([geometries[0], bad_query], start_post, end_post)
+    with pytest.raises(ValueError):
+        s_interval_resampled([geometries[0], bad_nan], start_post, end_post)
+
+    def embed(vector: np.ndarray) -> np.ndarray:
+        """Embed a two-dimensional vector in three dimensions."""
+        return np.append(vector, 0.0)
+
+    geometry_3d = SegmentGeometry(
+        embed(geometries[0].query),
+        Junction(
+            0.0,
+            embed(geometries[0].start.point),
+            embed(geometries[0].start.on_line),
+            embed(geometries[0].start.mother_centroid),
+            embed(geometries[0].start.daughter_midpoint),
+            "within",
+        ),
+        Junction(
+            0.0,
+            embed(geometries[0].end.point),
+            embed(geometries[0].end.on_line),
+            embed(geometries[0].end.mother_centroid),
+            embed(geometries[0].end.daughter_midpoint),
+            "within",
+        ),
+    )
+    result = s_interval_resampled([geometries[0], geometry_3d], start_post, end_post)
+    assert result[0] == pytest.approx(0.4327817993795243, rel=1e-12)
+    assert result[1] == pytest.approx(0.5742619926199263, rel=1e-12)
+    assert result[2] == 2
+
+
 def _assert_segment_run(
     result: landmarks.SegmentBootstrap,
     groups: list[dict[str, object]],
@@ -731,6 +879,7 @@ def _assert_segment_run(
     successful_s: list[float] = []
     successful_start: list[float] = []
     successful_end: list[float] = []
+    successful_queries: list[np.ndarray] = []
     failure_reasons: dict[str, int] = {}
     for group in groups:
         unit_arrays = group["unit_arrays"]
@@ -802,19 +951,23 @@ def _assert_segment_run(
             successful_s.append(value)
             successful_start.append(start_outcome.tau)
             successful_end.append(end_outcome.tau)
+            successful_queries.append(start_call["d1"].cells.mean(axis=0))
 
     assert len(result.s) == len(result.tau_start) == len(result.tau_end) == len(successful_s)
     assert len(successful_s) + result.n_failed == n_boot
     np.testing.assert_array_equal(result.s, successful_s)
     np.testing.assert_array_equal(result.tau_start, successful_start)
     np.testing.assert_array_equal(result.tau_end, successful_end)
+    assert len(result.geometry) == len(successful_s)
+    for geometry, expected_query in zip(result.geometry, successful_queries, strict=True):
+        np.testing.assert_array_equal(geometry.query, expected_query)
     assert failure_reasons == result.failures
 
 
 def test_segment_bootstrap_groups_replicates_and_shares_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check direct segment geometry and full within-segment bootstrap results (U2.12)."""
+    """Check direct segment geometry and full bootstrap results (U2.12, L5)."""
     query_mean = np.array([1.0, 0.0])
     start_direct = Junction(
         0.0,

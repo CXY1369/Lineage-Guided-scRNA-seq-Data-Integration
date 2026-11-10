@@ -76,6 +76,15 @@ class BootstrapResult:
 
 
 @dataclass(frozen=True)
+class SegmentGeometry:
+    """Store one successful bootstrap replicate's query and endpoint geometry."""
+
+    query: np.ndarray
+    start: Junction
+    end: Junction
+
+
+@dataclass(frozen=True)
 class SegmentBootstrap:
     """Store joint bootstrap s values, endpoint taus, and failure counts."""
 
@@ -84,6 +93,7 @@ class SegmentBootstrap:
     tau_end: np.ndarray
     n_failed: int
     failures: dict[str, int]
+    geometry: tuple[SegmentGeometry, ...] = ()
 
 
 def _vector(value: np.ndarray, name: str) -> np.ndarray:
@@ -645,6 +655,7 @@ def bootstrap_segment_s(
     successful_s: list[float] = []
     successful_start: list[float] = []
     successful_end: list[float] = []
+    successful_geometry: list[SegmentGeometry] = []
     failures: dict[str, int] = {}
     for _ in range(boot_count):
         indices = resample_units([cluster.units for cluster in distinct], rng=rng, strata=strata)
@@ -692,12 +703,14 @@ def bootstrap_segment_s(
             successful_s.append(value)
             successful_start.append(start.tau)
             successful_end.append(end.tau)
+            successful_geometry.append(SegmentGeometry(query_r.cells.mean(axis=0), start, end))
     return SegmentBootstrap(
         np.asarray(successful_s, dtype=np.float64),
         np.asarray(successful_start, dtype=np.float64),
         np.asarray(successful_end, dtype=np.float64),
         int(boot_count - len(successful_s)),
         failures,
+        tuple(successful_geometry),
     )
 
 
@@ -984,3 +997,48 @@ def s_interval(
     )
     quantiles = np.quantile(values, [0.025, 0.975])
     return float(quantiles[0]), float(quantiles[1])
+
+
+def s_interval_resampled(
+    geometries: Sequence[SegmentGeometry], start_post: Posterior, end_post: Posterior
+) -> tuple[float, float, int]:
+    """Pool tau-quantile s grids over successful bootstrap geometries."""
+    if not geometries:
+        raise ValueError("geometries must be non-empty")
+
+    validated: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for geometry in geometries:
+        vectors = (
+            _vector(geometry.query, "geometry.query"),
+            _vector(geometry.start.mother_centroid, "geometry.start.mother_centroid"),
+            _vector(geometry.start.daughter_midpoint, "geometry.start.daughter_midpoint"),
+            _vector(geometry.end.mother_centroid, "geometry.end.mother_centroid"),
+            _vector(geometry.end.daughter_midpoint, "geometry.end.daughter_midpoint"),
+        )
+        lengths = {vector.size for vector in vectors}
+        if len(lengths) != 1 or next(iter(lengths)) == 0:
+            raise ValueError("geometry vectors must have one common positive length")
+        validated.append(vectors)
+
+    probabilities = (np.arange(99, dtype=np.float64) + 0.5) / 99
+    start_tau = posterior_quantiles(start_post, probabilities)
+    end_tau = posterior_quantiles(end_post, probabilities)
+    pooled: list[np.ndarray] = []
+    n_used = 0
+    for query, start_mother, start_daughter, end_mother, end_daughter in validated:
+        start_points = start_mother + start_tau[:, None] * (start_daughter - start_mother)
+        end_points = end_mother + end_tau[:, None] * (end_daughter - end_mother)
+        directions = end_points[None, :, :] - start_points[:, None, :]
+        denominators = np.sum(directions * directions, axis=2)
+        if np.any(denominators == 0):
+            continue
+        points = query[None, None, :] - start_points[:, None, :]
+        values = np.sum(points * directions, axis=2) / denominators
+        pooled.append(values.ravel())
+        n_used += 1
+    if not pooled:
+        raise EstimationError(
+            "degenerate_direction", "every geometry has a degenerate endpoint direction"
+        )
+    quantiles = np.quantile(np.concatenate(pooled), [0.025, 0.975])
+    return float(quantiles[0]), float(quantiles[1]), n_used
