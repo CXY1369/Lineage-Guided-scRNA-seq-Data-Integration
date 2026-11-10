@@ -1119,9 +1119,11 @@ def test_stratified_bootstraps_forward_stage_mapping(monkeypatch: pytest.MonkeyP
             original_units = np.asarray(units)
             drawn_units = original_units[selected]
             for stage in set(strata[str(unit)] for unit in original_units):
-                assert np.count_nonzero(
-                    [strata[str(unit)] == stage for unit in drawn_units]
-                ) == np.count_nonzero([strata[str(unit)] == stage for unit in original_units])
+                stage_units = [str(unit) for unit in original_units if strata[str(unit)] == stage]
+                assert sum(
+                    np.count_nonzero(drawn_units == unit) / np.count_nonzero(original_units == unit)
+                    for unit in stage_units
+                ) == len(stage_units)
 
     calls.clear()
     pooled = replace(scenario, boot_method="pooled_sd")

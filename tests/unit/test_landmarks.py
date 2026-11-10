@@ -349,6 +349,17 @@ def test_resample_units_strata_validation() -> None:
     assert result[0].dtype == np.int64
 
 
+def test_resample_units_empty_strata_consumes_no_draw() -> None:
+    """Check that empty stratified input returns int64 and consumes no draw (L6)."""
+    rng = np.random.default_rng(0)
+    result = resample_units([np.array([], dtype=str)], rng=rng, strata={})
+
+    assert len(result) == 1
+    assert result[0].dtype == np.int64
+    assert result[0].size == 0
+    assert rng.random() == np.random.default_rng(0).random()
+
+
 def test_bootstrap_forwards_strata_to_resampling(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check both bootstrap APIs forward mapping and None unchanged (L3)."""
     mother, d1, d2, _ = _f6_f7()

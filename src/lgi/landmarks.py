@@ -386,7 +386,7 @@ def resample_units(
     unit_arrays : sequence[numpy.ndarray]
         One-dimensional unit labels for each cluster.
     rng : numpy.random.Generator
-        Generator used for the single joint unit draw.
+        Generator used for the joint unit draw (one draw per stratum when `strata` is given).
     strata : mapping, optional
         Mapping from unit label to stratum label. When supplied, units are resampled
         independently within each stratum.
@@ -431,7 +431,11 @@ def resample_units(
             members = np.flatnonzero(np.asarray(unit_strata) == stratum)
             picks = rng.choice(members.size, size=members.size, replace=True)
             draws_parts.append(members[picks])
-        draws = np.concatenate(draws_parts).astype(np.int64, copy=False)
+        draws = (
+            np.concatenate(draws_parts).astype(np.int64, copy=False)
+            if draws_parts
+            else np.empty(0, dtype=np.int64)
+        )
     result: list[np.ndarray] = []
     for array in arrays:
         if len(draws) == 0:
