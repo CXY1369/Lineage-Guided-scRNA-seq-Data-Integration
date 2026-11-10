@@ -6,7 +6,8 @@ The phase 0a ``.h5ad`` files and a Sulston parent function.
 
 Outputs
 -------
-Calibration summaries, lineage-pair distances, gene filters, and excluded-cell tables.
+Calibration summaries, lineage-pair distances, gene filters, excluded-cell tables, and
+the Cole counts simulation base.
 
 Design references
 -----------------
@@ -168,6 +169,76 @@ class GeneSelection:
     pooled: np.ndarray
     df: float
     keep: np.ndarray
+
+
+@dataclass(frozen=True)
+class CountsBase:
+    """Store the kept-gene profile used by the Cole counts simulator."""
+
+    genes: np.ndarray
+    total: np.ndarray
+    base_log_expr: np.ndarray
+    kept_fraction: np.ndarray
+
+
+def counts_base(snapshot: Snapshot, keep: np.ndarray) -> CountsBase:
+    """Compute a kept-gene expression profile and per-cell kept-count fractions.
+
+    Parameters
+    ----------
+    snapshot : Snapshot
+        QC-passing snapshot counts and genes in h5ad order.
+    keep : numpy.ndarray
+        One-dimensional Boolean gene mask with one entry per snapshot gene.
+
+    Returns
+    -------
+    CountsBase
+        Kept genes, integer gene totals, normalized gene log-expression, and per-cell
+        fractions of counts in kept genes.
+
+    Raises
+    ------
+    ValueError
+        If the mask or snapshot shapes are invalid, counts are not finite nonnegative
+        integers, a row has zero total counts, or a kept gene has zero total counts.
+
+    Notes
+    -----
+    Design ref: task spec 0b2a2 T1. The profile uses the h5ad row-sum depth and the
+    kept genes from the existing Cole calibration filter.
+    """
+    counts = np.asarray(snapshot.counts, dtype=np.float64)
+    mask = np.asarray(keep)
+    if (
+        counts.ndim != 2
+        or counts.shape[0] != len(snapshot.obs)
+        or counts.shape[1] != len(snapshot.genes)
+    ):
+        raise ValueError(
+            f"counts shape {counts.shape}, obs rows {len(snapshot.obs)}, "
+            f"genes {len(snapshot.genes)}"
+        )
+    if mask.ndim != 1 or mask.dtype != np.bool_ or mask.size != counts.shape[1]:
+        raise ValueError(
+            f"keep must be a one-dimensional Boolean array of length {counts.shape[1]}: "
+            f"shape {mask.shape}, dtype {mask.dtype}"
+        )
+    if not np.all(np.isfinite(counts)) or np.any(counts < 0) or np.any(counts != np.floor(counts)):
+        raise ValueError("snapshot counts must be finite, nonnegative, and integer-valued")
+    row_total = counts.sum(axis=1)
+    if np.any(row_total == 0):
+        raise ValueError(f"snapshot has a zero row total: {row_total}")
+    total = counts[:, mask].sum(axis=0).astype(np.int64)
+    if np.any(total == 0):
+        raise ValueError(f"a kept gene has zero total counts: {total}")
+    total_sum = int(total.sum())
+    return CountsBase(
+        genes=np.asarray(snapshot.genes[mask], dtype=str),
+        total=total,
+        base_log_expr=np.log(total / total_sum),
+        kept_fraction=counts[:, mask].sum(axis=1) / row_total,
+    )
 
 
 def select_genes(

@@ -163,3 +163,32 @@ def test_calibration_tables_are_consistent(derived_file) -> None:
         assert len(second) == 1
         assert sister.n_a == first.iloc[0]["n_b"]
         assert sister.n_b == second.iloc[0]["n_b"]
+
+
+def test_cole_counts_base_matches_golden_values(derived_file) -> None:
+    """Check the Cole counts base table and summary against §0.1 (D5)."""
+    base = pd.read_csv(derived_file("sim/cole_counts_base.tsv"), sep="\t")
+    summary = pd.read_csv(derived_file("sim/cole_counts_base_summary.tsv"), sep="\t")
+    assert len(base) == 2629
+    assert len(summary) == 1
+    assert int(summary.loc[0, "n_cells"]) == 814
+    assert int(summary.loc[0, "n_genes"]) == 2629
+    assert summary.loc[0, "kept_fraction_median"] == pytest.approx(
+        0.861696126248, rel=1e-9, abs=0
+    )
+    assert summary.loc[0, "kept_fraction_pooled"] == pytest.approx(
+        0.827366235577, rel=1e-9, abs=0
+    )
+    assert int(base["total"].min()) == 2932
+    values = base["base_log_expr"].to_numpy()
+    assert float(values.mean()) == pytest.approx(-8.30145225372, rel=1e-9, abs=0)
+    assert float(values.std(ddof=1)) == pytest.approx(0.798453267771, rel=1e-9, abs=0)
+    assert float(values.min()) == pytest.approx(-9.69269091582, rel=1e-9, abs=0)
+    assert float(values.max()) == pytest.approx(-4.53620277024, rel=1e-9, abs=0)
+    assert base.loc[0, "gene"] == "WBGene00014999"
+    assert base.loc[0, "base_log_expr"] == pytest.approx(-8.92055100668, rel=1e-9, abs=0)
+    assert base.loc[len(base) - 1, "gene"] == "WBGene00007068"
+    assert base.loc[len(base) - 1, "base_log_expr"] == pytest.approx(
+        -7.9670173216, rel=1e-9, abs=0
+    )
+    assert np.logaddexp.reduce(values) == pytest.approx(0.0, abs=1e-12)
