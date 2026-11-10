@@ -90,6 +90,7 @@ def test_pilot2_nominal_replicate_matches_all_columns(derived_file) -> None:
     for column in old.columns:
         if column in {
             "scenario",
+            "space",
             "variant",
             "metric",
             "target",
