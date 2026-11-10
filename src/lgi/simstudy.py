@@ -31,13 +31,17 @@ PLATFORMS = ("gaussian", "gaussian_nonprop", "counts")
 CORRUPTIONS = ("none", "swap", "shuffle", "contaminate")
 VARIANTS = ("within", "next_generation")
 METRICS = ("noise_shrink", "noise_raw", "euclid", "zscore")
-SPACES = ("full", "fixed4", "snr3", "snr5", "snr10")
+BOOT_METHODS = ("pooled_sd", "stratified_mad")
+SPACES = ("full", "fixed4", "snr3", "snr5", "snr10", "fixed4_frozen", "snr5_frozen")
 SPACE_RULES = {
     "fixed4": ("fixed", 4),
     "snr3": ("snr", 3.0),
     "snr5": ("snr", 5.0),
     "snr10": ("snr", 10.0),
+    "fixed4_frozen": ("fixed", 4),
+    "snr5_frozen": ("snr", 5.0),
 }
+FROZEN_SPACES = ("fixed4_frozen", "snr5_frozen")
 CONFIGS = tuple((variant, metric, "full") for variant in VARIANTS for metric in METRICS) + (
     ("within", "noise_shrink", "fixed4"),
     ("within", "noise_shrink", "snr3"),
@@ -47,12 +51,17 @@ CONFIGS = tuple((variant, metric, "full") for variant in VARIANTS for metric in 
     ("within", "noise_shrink", "snr10"),
     ("next_generation", "noise_shrink", "snr5"),
     ("next_generation", "noise_shrink", "snr10"),
+    ("within", "noise_shrink", "fixed4_frozen"),
+    ("next_generation", "noise_shrink", "fixed4_frozen"),
+    ("within", "noise_shrink", "snr5_frozen"),
+    ("next_generation", "noise_shrink", "snr5_frozen"),
 )
 TARGETS = ("tau_start", "tau_end", "s")
 INTERVAL_KINDS = ("boot", "post", "prior")
 MIN_BOOT_OK = 2
 SIGMA_LOG_SD = 0.5
 BIAS_NODES = ("r0",)
+POP_GRID = 1000
 
 
 def _finite(value: float, field: str) -> float:
@@ -109,6 +118,7 @@ class Scenario:
     prior_speed_ratio: float
     window_centre_spread: float
     counts_base: str
+    boot_method: str
 
     def __post_init__(self) -> None:
         """Validate every field and reject settings that would be silently ignored."""
@@ -166,6 +176,8 @@ class Scenario:
             raise ValueError(
                 f"counts_base='cole' requires platform='counts', got {self.platform!r}"
             )
+        if self.boot_method not in BOOT_METHODS:
+            raise ValueError(f"boot_method must be one of {BOOT_METHODS}, got {self.boot_method!r}")
         if self.corruption in {"none", "shuffle"} and self.corruption_prob != 0:
             raise ValueError(
                 f"corruption_prob must be 0 for corruption {self.corruption!r}, "
@@ -301,6 +313,7 @@ class SimReplicate:
     reason: str
     calibration: dict[str, float | int]
     lineage: dict[str, simulate.SimNode]
+    truth_pop: dict[str, float]
 
 
 def _truth(
@@ -346,6 +359,30 @@ def _truth(
         "s": s,
         "s_oracle": s_oracle,
     }
+
+
+def _population_truth(
+    lineage: dict[str, simulate.SimNode],
+    trajectory: simulate.Trajectory,
+    bounds: Sequence[tuple[float, float]],
+) -> dict[str, float]:
+    """Compute deterministic population truth on midpoint grids for each window."""
+    latent_rows: list[np.ndarray] = []
+    nodes: list[str] = []
+    phases: list[float] = []
+    for lo, hi in bounds:
+        times = lo + (np.arange(POP_GRID, dtype=np.float64) + 0.5) * (hi - lo) / POP_GRID
+        for node_name, node in lineage.items():
+            alive = (node.birth <= times) & (times < node.division)
+            if not np.any(alive):
+                continue
+            node_phases = (times[alive] - node.birth) / (node.division - node.birth)
+            latent_rows.append(simulate.position(trajectory, node_name, node_phases))
+            nodes.extend([node_name] * int(node_phases.size))
+            phases.extend(node_phases.tolist())
+    latent = np.vstack(latent_rows).astype(np.float64, copy=False)
+    obs = pd.DataFrame({"node": nodes, "phase": np.asarray(phases, dtype=np.float64)})
+    return _truth(lineage, trajectory, latent, obs)
 
 
 def _empty_calibration(n_cells: int, centres: np.ndarray) -> dict[str, float | int]:
@@ -484,6 +521,7 @@ def simulate_replicate(
         )
     else:
         centres = np.full(N_GENERATIONS, 0.5, dtype=np.float64)
+    sampling_windows = windows(scenario.window_width, centres)
     trajectory = simulate.simulate_trajectory(
         lineage,
         scenario.n_genes,
@@ -495,7 +533,7 @@ def simulate_replicate(
     latent, obs = simulate.sample_snapshot(
         lineage,
         trajectory,
-        windows(scenario.window_width, centres),
+        sampling_windows,
         scenario.n_units,
         drop_prob=scenario.drop_prob,
         rng=rng,
@@ -547,6 +585,7 @@ def simulate_replicate(
             obs, source_label="r1", target_label="r0", prob=scenario.corruption_prob, rng=rng
         )
     truth = _truth(lineage, trajectory, latent, obs)
+    truth_pop = _population_truth(lineage, trajectory, sampling_windows)
     try:
         pooled, _ = progress.pooled_variance(X_all, obs["label"].to_numpy())
     except EstimationError as error:
@@ -557,6 +596,7 @@ def simulate_replicate(
             error.reason,
             _empty_calibration(len(obs), centres),
             lineage,
+            truth_pop,
         )
     keep = np.greater(pooled, 0)
     analysis = X_all[:, keep]
@@ -569,7 +609,7 @@ def simulate_replicate(
         counts,
     )
     calibration.update({f"centre_g{index}": float(value) for index, value in enumerate(centres)})
-    return SimReplicate(analysis, obs, truth, "", calibration, lineage)
+    return SimReplicate(analysis, obs, truth, "", calibration, lineage, truth_pop)
 
 
 def _failure_rows(
@@ -592,12 +632,14 @@ def _failure_rows(
                 "k": np.nan,
                 "target": target,
                 "truth": rep.truth[target],
+                "truth_pop": rep.truth_pop[target],
                 "oracle": rep.truth["s_oracle"] if target == "s" else np.nan,
                 "estimate": np.nan,
                 "reason": failure_reason,
                 "boot_ok": 0,
                 "boot_failures": "",
                 "boot_sd": np.nan,
+                "boot_scale": np.nan,
                 "boot_lo": np.nan,
                 "boot_hi": np.nan,
                 "post_reason": "estimate_failed",
@@ -624,15 +666,17 @@ def _failure_string(failures: dict[str, int]) -> str:
 
 def _bootstrap_values(
     values: np.ndarray, failures: dict[str, int]
-) -> tuple[int, str, float, float, float]:
+) -> tuple[int, str, float, float, float, float]:
     """Summarize one bootstrap vector with the provisional minimum-success rule."""
     boot_ok = int(values.size)
     boot_failures = _failure_string(failures)
     if boot_ok < MIN_BOOT_OK:
-        return boot_ok, boot_failures, np.nan, np.nan, np.nan
+        return boot_ok, boot_failures, np.nan, np.nan, np.nan, np.nan
     boot_sd = float(np.std(values, ddof=1))
+    median = float(np.median(values))
+    boot_scale = float(1.4826 * np.median(np.abs(values - median)))
     boot_lo, boot_hi = np.quantile(values, [0.025, 0.975], method="linear")
-    return boot_ok, boot_failures, boot_sd, float(boot_lo), float(boot_hi)
+    return boot_ok, boot_failures, boot_sd, boot_scale, float(boot_lo), float(boot_hi)
 
 
 @dataclass(frozen=True)
@@ -716,7 +760,9 @@ def _subspace_bootstrap_summaries(
     value: float,
     n_boot: int,
     rng: np.random.Generator,
-) -> dict[str, tuple[int, str, float, float, float]]:
+    strata: dict[str, str] | None = None,
+    point_basis: subspace.Basis | None = None,
+) -> dict[str, tuple[int, str, float, float, float, float]]:
     """Bootstrap subspace estimates with one jointly resampled basis per replicate."""
     node_rows = [np.flatnonzero(labels == node) for node in nodes]
     successful: dict[str, list[float]] = {target: [] for target in TARGETS}
@@ -727,19 +773,24 @@ def _subspace_bootstrap_summaries(
         failures[target][reason] = failures[target].get(reason, 0) + 1
 
     for _ in range(n_boot):
-        indices = landmarks.resample_units([units[rows] for rows in node_rows], rng=rng)
+        indices = landmarks.resample_units(
+            [units[rows] for rows in node_rows], rng=rng, strata=strata
+        )
         rows_b = np.concatenate(
             [rows[index] for rows, index in zip(node_rows, indices, strict=True)]
         )
         Zb = Z[rows_b]
         labels_b = labels[rows_b]
         units_b = units[rows_b]
-        try:
-            basis_b = subspace.centroid_basis(Zb, labels_b, nodes, rule=rule, value=value)
-        except EstimationError as error:
-            for target in TARGETS:
-                add_failure(target, error.reason)
-            continue
+        if point_basis is None:
+            try:
+                basis_b = subspace.centroid_basis(Zb, labels_b, nodes, rule=rule, value=value)
+            except EstimationError as error:
+                for target in TARGETS:
+                    add_failure(target, error.reason)
+                continue
+        else:
+            basis_b = point_basis
         Pb = Zb @ basis_b.V
         clusters_b = {
             node: landmarks.Cluster(Pb[labels_b == node], units_b[labels_b == node])
@@ -829,6 +880,17 @@ def analyze_replicate(
         return _failure_rows(rep, variant, metric, space)
     if rep.X is None:
         raise ValueError("rep.X is None for a successful replicate")
+    strata: dict[str, str] | None = None
+    if scenario.boot_method == "stratified_mad":
+        seen_stages: dict[str, str] = {}
+        for unit_value, stage_value in zip(rep.obs["unit"], rep.obs["stage"], strict=True):
+            unit = str(unit_value)
+            stage = str(stage_value)
+            previous = seen_stages.get(unit)
+            if previous is not None and previous != stage:
+                raise ValueError(f"unit {unit!r} has multiple stages: {previous!r}, {stage!r}")
+            seen_stages[unit] = stage
+        strata = seen_stages
     metric_kind = {
         "noise_shrink": ("noise", True),
         "noise_raw": ("noise", False),
@@ -840,16 +902,19 @@ def analyze_replicate(
     try:
         estimate = progress.metric_variance(rep.X, labels, metric_kind[0], shrink=metric_kind[1])
     except EstimationError as error:
-        failed = SimReplicate(None, rep.obs, rep.truth, error.reason, rep.calibration, rep.lineage)
+        failed = SimReplicate(
+            None, rep.obs, rep.truth, error.reason, rep.calibration, rep.lineage, rep.truth_pop
+        )
         return _failure_rows(failed, variant, metric, space)
     Z = progress.whiten(rep.X, estimate.var)
     k = np.nan
+    point_basis: subspace.Basis | None = None
     if space == "full":
         analysis_matrix = Z
     else:
         rule, value = SPACE_RULES[space]
         try:
-            basis = subspace.centroid_basis(
+            point_basis = subspace.centroid_basis(
                 Z,
                 labels,
                 list(rep.lineage),
@@ -858,8 +923,8 @@ def analyze_replicate(
             )
         except EstimationError as error:
             return _failure_rows(rep, variant, metric, space, reason=error.reason)
-        analysis_matrix = Z @ basis.V
-        k = float(basis.k)
+        analysis_matrix = Z @ point_basis.V
+        k = float(point_basis.k)
     clusters = {
         node: landmarks.Cluster(analysis_matrix[labels == node], units[labels == node])
         for node in rep.lineage
@@ -883,6 +948,7 @@ def analyze_replicate(
             grandchildren=grandchildren_start,
             n_boot=n_boot,
             rng=rng,
+            strata=strata,
         )
         end_boot = landmarks.bootstrap_junction(
             clusters["r0"],
@@ -892,6 +958,7 @@ def analyze_replicate(
             grandchildren=grandchildren_end,
             n_boot=n_boot,
             rng=rng,
+            strata=strata,
         )
         segment_boot = landmarks.bootstrap_segment_s(
             clusters["r"],
@@ -904,6 +971,7 @@ def analyze_replicate(
             grandchildren_end=grandchildren_end,
             n_boot=n_boot,
             rng=rng,
+            strata=strata,
         )
         boot_summaries = {
             "tau_start": _bootstrap_values(start_boot.taus, start_boot.failures),
@@ -922,6 +990,8 @@ def analyze_replicate(
             value=value,
             n_boot=n_boot,
             rng=rng,
+            strata=strata,
+            point_basis=point_basis if space in FROZEN_SPACES else None,
         )
     phi = analysis_prior_interval(scenario)
     prior = landmarks.tau_prior(phi, phi, speed_ratio=scenario.prior_speed_ratio)
@@ -937,15 +1007,16 @@ def analyze_replicate(
     }
     point_reasons_by_target = {"tau_start": start_reason, "tau_end": end_reason}
     for target in ("tau_start", "tau_end"):
-        boot_ok, boot_failures, boot_sd, boot_lo, boot_hi = boot_summaries[target]
+        boot_ok, boot_failures, boot_sd, boot_scale, boot_lo, boot_hi = boot_summaries[target]
+        sd_used = boot_scale if scenario.boot_method == "stratified_mad" else boot_sd
         post_reason = "estimate_failed" if point_reasons_by_target[target] else ""
         post_mean = post_lo = post_hi = info_gain = shift = np.nan
         if not post_reason:
-            if boot_ok < MIN_BOOT_OK or boot_sd == 0:
+            if boot_ok < MIN_BOOT_OK or sd_used == 0:
                 post_reason = "insufficient_boot"
             else:
                 try:
-                    posterior = landmarks.tau_posterior(prior, point_values[target], boot_sd)
+                    posterior = landmarks.tau_posterior(prior, point_values[target], sd_used)
                 except EstimationError as error:
                     post_reason = error.reason
                 else:
@@ -963,12 +1034,14 @@ def analyze_replicate(
                 "k": k,
                 "target": target,
                 "truth": rep.truth[target],
+                "truth_pop": rep.truth_pop[target],
                 "oracle": np.nan,
                 "estimate": point_values[target],
                 "reason": point_reasons_by_target[target],
                 "boot_ok": boot_ok,
                 "boot_failures": boot_failures,
                 "boot_sd": boot_sd,
+                "boot_scale": boot_scale,
                 "boot_lo": boot_lo,
                 "boot_hi": boot_hi,
                 "post_reason": post_reason,
@@ -1007,7 +1080,7 @@ def analyze_replicate(
         else:
             post_error = "posterior_failed"
         s_post_reason = prior_error or post_error
-    boot_ok, boot_failures, boot_sd, boot_lo, boot_hi = boot_summaries["s"]
+    boot_ok, boot_failures, boot_sd, boot_scale, boot_lo, boot_hi = boot_summaries["s"]
     rows.append(
         {
             "variant": variant,
@@ -1016,12 +1089,14 @@ def analyze_replicate(
             "k": k,
             "target": "s",
             "truth": rep.truth["s"],
+            "truth_pop": rep.truth_pop["s"],
             "oracle": rep.truth["s_oracle"],
             "estimate": s_value,
             "reason": s_reason,
             "boot_ok": boot_ok,
             "boot_failures": boot_failures,
             "boot_sd": boot_sd,
+            "boot_scale": boot_scale,
             "boot_lo": boot_lo,
             "boot_hi": boot_hi,
             "post_reason": s_post_reason,
@@ -1046,12 +1121,14 @@ REPLICATE_COLUMNS = (
     "k",
     "target",
     "truth",
+    "truth_pop",
     "oracle",
     "estimate",
     "reason",
     "boot_ok",
     "boot_failures",
     "boot_sd",
+    "boot_scale",
     "boot_lo",
     "boot_hi",
     "post_reason",
@@ -1074,7 +1151,7 @@ def run_replicate(
     n_boot: int,
     base_log_expr: np.ndarray | None = None,
 ) -> tuple[pd.DataFrame, dict[str, object]]:
-    """Simulate once and analyze the same data under all sixteen configurations.
+    """Simulate once and analyze the same data under all twenty configurations.
 
     Parameters
     ----------
@@ -1085,7 +1162,7 @@ def run_replicate(
     data_rng : numpy.random.Generator
         Generator used only for simulation draws.
     config_rngs : sequence[numpy.random.Generator]
-        Sixteen independent bootstrap generators in configuration order.
+        Twenty independent bootstrap generators in configuration order.
     n_boot : int
         Number of bootstrap replicates per configuration and target.
     base_log_expr : numpy.ndarray, optional
@@ -1094,12 +1171,12 @@ def run_replicate(
     Returns
     -------
     tuple[pandas.DataFrame, dict[str, object]]
-        The 48 ordered target rows and the simulated calibration row.
+        The 60 ordered target rows and the simulated calibration row.
 
     Raises
     ------
     ValueError
-        If the generator count is not sixteen.
+        If the generator count is not twenty.
 
     Notes
     -----
@@ -1230,6 +1307,25 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         summary["info_spearman"] = info_spearman
         summary["info_slope"] = info_slope
         summary["k_median"] = float(np.median(finite_k)) if finite_k.size else np.nan
+        scale_valid = (
+            np.isfinite(group["estimate"].to_numpy(dtype=np.float64))
+            & np.isfinite(group["truth_pop"].to_numpy(dtype=np.float64))
+            & np.isfinite(group["boot_scale"].to_numpy(dtype=np.float64))
+        )
+        scale_errors = group.loc[scale_valid, "estimate"].to_numpy(dtype=np.float64) - group.loc[
+            scale_valid, "truth_pop"
+        ].to_numpy(dtype=np.float64)
+        if scale_errors.size >= 3:
+            error_median = float(np.median(scale_errors))
+            error_scale = float(1.4826 * np.median(np.abs(scale_errors - error_median)))
+            scale_ratio = (
+                float(np.median(group.loc[scale_valid, "boot_scale"]) / error_scale)
+                if error_scale != 0
+                else np.nan
+            )
+        else:
+            scale_ratio = np.nan
+        summary["scale_ratio"] = scale_ratio
         for kind in INTERVAL_KINDS:
             lower = group[f"{kind}_lo"].to_numpy(dtype=np.float64)
             upper = group[f"{kind}_hi"].to_numpy(dtype=np.float64)
@@ -1249,6 +1345,25 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
             summary[f"width_{kind}"] = (
                 float(np.mean(upper[valid] - lower[valid])) if n_interval else np.nan
             )
+            truth_pop = group["truth_pop"].to_numpy(dtype=np.float64)
+            pop_valid = np.isfinite(lower) & np.isfinite(upper) & np.isfinite(truth_pop)
+            n_pop_interval = int(np.count_nonzero(pop_valid))
+            pop_coverage = (
+                float(
+                    np.mean(
+                        (lower[pop_valid] <= truth_pop[pop_valid])
+                        & (truth_pop[pop_valid] <= upper[pop_valid])
+                    )
+                )
+                if n_pop_interval
+                else np.nan
+            )
+            summary[f"cover_{kind}_pop"] = pop_coverage
+            summary[f"cover_{kind}_pop_mcse"] = (
+                float(np.sqrt(pop_coverage * (1 - pop_coverage) / n_pop_interval))
+                if n_pop_interval
+                else np.nan
+            )
         output.append(summary)
     columns = [
         "scenario",
@@ -1267,10 +1382,16 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
         "info_spearman",
         "info_slope",
         "k_median",
+        "scale_ratio",
         *[
             item
             for kind in INTERVAL_KINDS
             for item in (f"n_{kind}", f"cover_{kind}", f"cover_{kind}_mcse", f"width_{kind}")
+        ],
+        *[
+            item
+            for kind in INTERVAL_KINDS
+            for item in (f"cover_{kind}_pop", f"cover_{kind}_pop_mcse")
         ],
     ]
     return pd.DataFrame(output, columns=columns)
