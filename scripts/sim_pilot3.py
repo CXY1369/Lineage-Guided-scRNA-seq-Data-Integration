@@ -63,6 +63,7 @@ if __name__ == "__main__":
                 scenario,
                 replicate,
                 data_rng=data_rng,
+                config_ids=range(20),
                 config_rngs=config_rngs,
                 n_boot=N_BOOT,
                 base_log_expr=cole_base if scenario_index >= 30 else None,
