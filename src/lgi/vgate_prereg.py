@@ -591,7 +591,9 @@ def _failure_row(group: pd.DataFrame, *, pair: str = "", dataset: str = "") -> d
     for _, item in selected.iterrows():
         if item["boot_ok"] < MIN_BOOT_OK:
             row["cause_boot_ok"] += 1
-        elif not np.isfinite(item["n_geometry"]) or item["n_geometry"] < MIN_BOOT_OK:
+        elif not np.isfinite(item["n_geometry"]):
+            row["cause_other"] += 1
+        elif item["n_geometry"] < MIN_BOOT_OK:
             row["cause_n_geometry"] += 1
         elif np.isfinite(item["post_lo"]) and np.isfinite(item["post_hi"]):
             row["cause_prior_only"] += 1

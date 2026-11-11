@@ -1056,6 +1056,15 @@ def test_failure_cause_counts_are_disjoint() -> None:
                 post_reason="insufficient_boot",
                 post_finite=False,
             ),
+            _row(
+                "nominal",
+                4,
+                8,
+                "s",
+                boot_ok=60,
+                n_geometry=np.nan,
+                post_reason="insufficient_boot",
+            ),
         ],
         columns=REPLICATE_COLUMNS,
     )
@@ -1063,14 +1072,14 @@ def test_failure_cause_counts_are_disjoint() -> None:
         rows,
         pd.DataFrame(columns=PAIR_COLUMNS),
         pd.DataFrame(),
-        n_rep=4,
+        n_rep=5,
         seed=7,
         make_rng=np.random.default_rng,
     )
     failure = result["failures"].iloc[0]
     assert failure[
         ["cause_boot_ok", "cause_n_geometry", "cause_prior_only", "cause_other"]
-    ].tolist() == [1, 1, 1, 1]
+    ].tolist() == [1, 1, 1, 2]
 
 
 def test_pairing_preserves_platform_and_twin_states() -> None:
