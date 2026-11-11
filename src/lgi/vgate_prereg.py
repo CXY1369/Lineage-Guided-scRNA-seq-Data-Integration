@@ -1019,7 +1019,7 @@ def evaluate(
                         n_draws=N_DRAWS,
                     )
                     median = float(np.median(differences))
-                    state = "computed"
+                    state = "computed" if differences.size == n_rep else "insufficient"
                 else:
                     median = lo = hi = np.nan
                     state = "insufficient"

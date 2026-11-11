@@ -1170,3 +1170,29 @@ def test_paired_streams_counts_missing_keys_and_twin_columns() -> None:
     scenario = twin_stream.loc[twin_stream["column"] == "scenario"]
     assert post_lo.tolist() == [1]
     assert scenario.empty
+
+
+def test_g1g2_requires_all_replicates_but_keeps_description() -> None:
+    """Mark a partial G1/G2 comparison insufficient while retaining its values (K21)."""
+    replicates, pairs, summary = _complete_tables(3)
+    missing = replicates.loc[
+        (replicates["scenario"] == "nominal")
+        & (replicates["variant"] == "next_generation")
+        & (replicates["metric"] == "noise_shrink")
+        & (replicates["space"] == "fixed4")
+        & (replicates["target"] == "s")
+        & (replicates["replicate"] == 0),
+        "estimate",
+    ].index
+    replicates.loc[missing, "estimate"] = np.nan
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    row = (
+        result["g1g2"]
+        .loc[(result["g1g2"]["scenario"] == "nominal") & (result["g1g2"]["target"] == "s")]
+        .iloc[0]
+    )
+    assert row["n_available"] == 2
+    assert row["state"] == "insufficient"
+    assert np.isfinite(row["median_diff"])
