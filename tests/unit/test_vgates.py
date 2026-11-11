@@ -8,11 +8,19 @@ import pytest
 
 from lgi.vgates import (
     METRIC_DIFFERENCES_COLUMNS,
+    PAIR_OUTCOME_COLUMNS,
     PAIRING_RATES_COLUMNS,
+    POOLED_PAIRING_COLUMNS,
+    bias_difference_bootstrap,
+    clopper_pearson,
     fisher_lower,
+    mcnemar_exact,
+    median_bootstrap,
     metric_differences,
+    pair_outcomes,
     pairing_rates,
     pairing_table,
+    pooled_pairing,
 )
 
 
@@ -150,3 +158,252 @@ def test_metric_differences_matches_hand_fixture() -> None:
     missing = pd.DataFrame(rows).query("metric != 'noise_shrink'")
     with pytest.raises(ValueError):
         metric_differences(missing)
+
+
+def _outcome_rows() -> pd.DataFrame:
+    """Build the fourteen-row J7 pairing fixture."""
+    post_b = {"T": (0.45, 0.60), "F": (0.55, 0.70), "N": (np.nan, np.nan)}
+    prior_b = {"T": (0.50, 0.80), "F": (0.65, 0.90), "N": (np.nan, np.nan)}
+    rows = [
+        (0, 0.02, "T", "T"),
+        (1, 0.03, "N", "T"),
+        (2, 0.04, "F", "T"),
+        (3, 0.01, "T", "N"),
+        (4, 0.30, "F", "T"),
+        (5, 0.30, "N", "T"),
+        (6, 0.35, "F", "N"),
+        (7, 0.40, "T", "T"),
+        (8, 0.26, "F", "T"),
+        (9, 0.28, "N", "N"),
+        (10, 0.15, "N", "T"),
+        (11, None, "T", "T"),
+        (12, 0.05, "T", "T"),
+        (13, 0.25, "F", "T"),
+    ]
+    output = []
+    for replicate, delta, post_flag, prior_flag in rows:
+        for dataset in ("A", "B"):
+            post_lo, post_hi = (0.30, 0.50) if dataset == "A" else post_b[post_flag]
+            prior_lo, prior_hi = (0.20, 0.60) if dataset == "A" else prior_b[prior_flag]
+            truth = 0.0 if dataset == "A" else (np.nan if delta is None else delta)
+            estimate = 0.0 if dataset == "A" else truth + 0.01
+            output.append(
+                {
+                    "pair": "p",
+                    "dataset": dataset,
+                    "scenario": dataset,
+                    "replicate": replicate,
+                    "variant": "within",
+                    "metric": "noise_shrink",
+                    "space": "fixed4",
+                    "target": "s",
+                    "truth_pop": truth,
+                    "estimate": estimate,
+                    "post_lo": post_lo,
+                    "post_hi": post_hi,
+                    "prior_lo": prior_lo,
+                    "prior_hi": prior_hi,
+                }
+            )
+    return pd.DataFrame(output)
+
+
+def test_pair_outcomes_scores_nonfinite_tails() -> None:
+    """Check J7 pairing outcome columns, scoring, and boundaries (W1)."""
+    result = pair_outcomes(_outcome_rows(), near=0.05, far=0.25)
+    assert tuple(result.columns) == PAIR_OUTCOME_COLUMNS
+    expected_tail = [
+        "near",
+        "near",
+        "near",
+        "near",
+        "far",
+        "far",
+        "far",
+        "far",
+        "far",
+        "far",
+        "middle",
+        "nonfinite",
+        "near",
+        "far",
+    ]
+    assert result["tail"].tolist() == expected_tail
+    assert result["post_finite"].tolist() == [
+        True,
+        False,
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        False,
+        False,
+        True,
+        True,
+        True,
+    ]
+    assert result["prior_finite"].tolist() == [
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert result["post_raw"].tolist() == [
+        True,
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+        False,
+        False,
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert result["prior_raw"].tolist() == [
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert result["post_scored"].tolist() == [
+        True,
+        False,
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        False,
+        True,
+        True,
+        False,
+    ]
+    assert result["prior_scored"].tolist() == [
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
+    with pytest.raises(ValueError):
+        pair_outcomes(_outcome_rows(), near=0.3, far=0.2)
+
+
+def test_pooled_pairing_matches_j7_counts() -> None:
+    """Check pooled rates, exact intervals, and McNemar's p-value (W2)."""
+    outcomes = pair_outcomes(_outcome_rows(), near=0.05, far=0.25)
+    result = pooled_pairing(
+        outcomes.assign(platform="P47"), by=("platform", "variant", "metric", "space")
+    ).iloc[0]
+    assert (
+        tuple(
+            pooled_pairing(
+                outcomes.assign(platform="P47"), by=("platform", "variant", "metric", "space")
+            ).columns
+        )
+        == POOLED_PAIRING_COLUMNS
+    )
+    assert result["n_rows"] == 14
+    assert result["n_delta_nonfinite"] == 1
+    assert result["n_near"] == 5
+    assert result["k_near"] == 3
+    assert result["rate_near"] == pytest.approx(0.6, abs=1e-12)
+    assert result["near_cp_lo"] == pytest.approx(0.14663279963467313, rel=1e-12)
+    assert result["near_cp_hi"] == pytest.approx(0.9472550494736831, rel=1e-12)
+    assert result["n_far"] == 7
+    assert result["k_far_post"] == 3
+    assert result["rate_far"] == pytest.approx(3 / 7, abs=1e-12)
+    assert result["far_cp_lo"] == pytest.approx(0.09898827844250786, rel=1e-12)
+    assert result["far_cp_hi"] == pytest.approx(0.8159484323599169, rel=1e-12)
+    assert result["k_far_prior"] == 5
+    assert result["rate_far_prior"] == pytest.approx(5 / 7, abs=1e-12)
+    assert result["post_only"] == 1
+    assert result["prior_only"] == 3
+    assert result["mcnemar_p"] == pytest.approx(0.625, abs=1e-12)
+
+
+def test_exact_binomial_helpers_match_fixtures() -> None:
+    """Check Clopper–Pearson and exact McNemar edge cases (W3)."""
+    expected = {
+        (0, 20): (0.0, 0.16843347098308528),
+        (4, 20): (0.05733399705003277, 0.4366140029966683),
+        (18, 20): (0.6830172859809177, 0.9876514728297052),
+        (20, 20): (0.8315665290169146, 1.0),
+        (3, 45): (0.01396509704437054, 0.1826844565782268),
+    }
+    for key, values in expected.items():
+        assert clopper_pearson(*key) == pytest.approx(values, rel=1e-12)
+    assert mcnemar_exact(1, 3) == pytest.approx(0.625, abs=1e-12)
+    assert np.isnan(mcnemar_exact(0, 0))
+    for values in ((-1, 20), (21, 20), (0, 0)):
+        with pytest.raises(ValueError):
+            clopper_pearson(*values)
+
+
+def test_bootstrap_statistics_are_stratified_and_keyed() -> None:
+    """Check joint stratified and median bootstrap fixtures (W4/W5)."""
+    err_a = [
+        np.array([0.00, 0.02, -0.01, 0.03, 0.01]),
+        np.array([0.05, 0.04, 0.06, 0.02]),
+    ]
+    err_b = [
+        np.array([0.10, 0.12, 0.08, 0.15, 0.11]),
+        np.array([0.20, 0.18, 0.25, 0.22]),
+    ]
+    result = bias_difference_bootstrap(
+        err_a, err_b, rng=np.random.default_rng([9001, 1, 0, 0]), n_draws=2000
+    )
+    assert result == pytest.approx((0.13, 0.09999999999999999, 0.13), rel=1e-12)
+    values = np.array([0.03, -0.01, 0.02, 0.05, -0.02, 0.04, 0.01, 0.00, 0.06, -0.03])
+    result = median_bootstrap(values, rng=np.random.default_rng([9002, 1, 0, 0]), n_draws=2000)
+    assert result == pytest.approx((0.015, -0.01, 0.04), rel=1e-12)
+    with pytest.raises(ValueError):
+        bias_difference_bootstrap(
+            [np.array([0.0])], [np.array([0.0, 1.0])], rng=np.random.default_rng(1)
+        )
+    with pytest.raises(ValueError):
+        bias_difference_bootstrap(
+            [np.array([np.nan])], [np.array([0.0])], rng=np.random.default_rng(1)
+        )
+    with pytest.raises(ValueError):
+        median_bootstrap(np.array([np.nan]), rng=np.random.default_rng(1))
