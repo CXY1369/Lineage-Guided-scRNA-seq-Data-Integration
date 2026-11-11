@@ -50,7 +50,7 @@ def run(
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     run_record = start_run(
-        "vgate_report0b2c",
+        "vgate_report0b2c" if expected_seed == STUDY_SEED else "vgate_smoke0b2c",
         {"seed": expected_seed, "n_rep": n_rep, "input_prefix": prefix},
     )
     for name in ("scenarios", "replicates", "summary", "pairs"):

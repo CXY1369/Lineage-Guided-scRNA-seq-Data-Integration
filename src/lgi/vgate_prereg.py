@@ -647,6 +647,30 @@ def evaluate(
                     key=[9001, int(seed), platform_index, variant_index, offset_index + 1],
                 )
 
+    metric_frames: list[pd.DataFrame] = []
+    scenario_order = [*SET_M, *SET_THETA, *SET_C, *SET_P, *SET_B]
+    for scenario in scenario_order:
+        for variant, main_config in VARIANT_CONFIG.items():
+            for metric_name in ("euclid", "zscore"):
+                arm_config = V5_CONFIGS[(variant, metric_name)]
+                for target in TARGET_ORDER:
+                    reference = _group_single(reps, scenario, main_config, target)
+                    arm = _group_single(reps, scenario, arm_config, target)
+                    if len(reference) != n_rep or len(arm) != n_rep:
+                        continue
+                    metric_frames.append(
+                        vgates.metric_differences(
+                            pd.concat([reference, arm], ignore_index=True),
+                            reference="noise_shrink",
+                            space="fixed4",
+                        )
+                    )
+    metric_frame = (
+        pd.concat(metric_frames, ignore_index=True)
+        if metric_frames
+        else pd.DataFrame(columns=vgates.METRIC_DIFFERENCES_COLUMNS)
+    )
+
     for variant_index, variant in enumerate(("within", "next_generation")):
         main_config = VARIANT_CONFIG[variant]
         for scenario in SET_M:
@@ -737,25 +761,19 @@ def evaluate(
                     }
                 )
         for metric_name in ("euclid", "zscore"):
-            config_id = V5_CONFIGS[(variant, metric_name)]
             for scenario in SET_M:
-                arm = _group_single(reps, scenario, config_id, "s")
-                reference = _group_single(reps, scenario, main_config, "s")
-                joined = arm.set_index("replicate").join(
-                    reference.set_index("replicate"), lsuffix="_arm", rsuffix="_ref", how="inner"
-                )
-                finite = (
-                    np.isfinite(joined["estimate_arm"].to_numpy(dtype=np.float64))
-                    & np.isfinite(joined["truth_pop_arm"].to_numpy(dtype=np.float64))
-                    & np.isfinite(joined["estimate_ref"].to_numpy(dtype=np.float64))
-                    & np.isfinite(joined["truth_pop_ref"].to_numpy(dtype=np.float64))
-                )
-                differences = np.abs(
-                    joined.loc[finite, "estimate_arm"].to_numpy(dtype=np.float64)
-                    - joined.loc[finite, "estimate_ref"].to_numpy(dtype=np.float64)
-                )
-                n_available = int(differences.size)
-                q90 = float(np.quantile(differences, 0.9)) if differences.size else np.nan
+                metric = metric_frame.loc[
+                    (metric_frame["scenario"] == scenario)
+                    & (metric_frame["variant"] == variant)
+                    & (metric_frame["metric"] == metric_name)
+                    & (metric_frame["target"] == "s")
+                ]
+                if len(metric) == 1:
+                    n_available = int(metric.iloc[0]["n"])
+                    q90 = float(metric.iloc[0]["q90_abs_diff"])
+                else:
+                    n_available = 0
+                    q90 = np.nan
                 state = (
                     "insufficient" if n_available < n_rep else ("pass" if q90 <= V5_MAX else "fail")
                 )
@@ -997,8 +1015,11 @@ def evaluate(
             for target_index, target in enumerate(("s", "tau_start", "tau_end")):
                 g1 = _group_single(reps, scenario, VARIANT_CONFIG["within"], target)
                 g2 = _group_single(reps, scenario, VARIANT_CONFIG["next_generation"], target)
-                joined = g1.set_index("replicate").join(
-                    g2.set_index("replicate"), lsuffix="_g1", rsuffix="_g2", how="inner"
+                joined = g1.merge(
+                    g2,
+                    on="replicate",
+                    suffixes=("_g1", "_g2"),
+                    how="inner",
                 )
                 valid = (
                     np.isfinite(joined["estimate_g1"].to_numpy(dtype=np.float64))
@@ -1153,7 +1174,9 @@ def evaluate(
                         else np.nan
                         for kind in ("boot", "post", "prior")
                     }
-                    info = _finite_info(group)[2]
+                    info = _summary_value(
+                        summary_rows, group, "info_lower_pop", _finite_info(group)[2]
+                    )
                     scale = _summary_value(summary_rows, group, "scale_ratio")
                     single_rows.append(
                         {
@@ -1182,16 +1205,6 @@ def evaluate(
                             "median_width_prior": median_width["prior"],
                         }
                     )
-
-    if reps.empty:
-        metric_frame = pd.DataFrame(columns=vgates.METRIC_DIFFERENCES_COLUMNS)
-    else:
-        try:
-            metric_frame = vgates.metric_differences(
-                reps.loc[reps["space"] == "fixed4"], reference="noise_shrink", space="fixed4"
-            )
-        except ValueError:
-            metric_frame = pd.DataFrame(columns=vgates.METRIC_DIFFERENCES_COLUMNS)
 
     failures: list[dict[str, object]] = []
     for (_scenario, _variant, _metric, _space, _target), group in reps.groupby(

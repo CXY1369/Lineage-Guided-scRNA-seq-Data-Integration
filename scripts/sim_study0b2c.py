@@ -63,7 +63,7 @@ def run(
         cole_base,
     )
     run_record = start_run(
-        prefix,
+        "sim_study0b2c" if seed == STUDY_SEED else "sim_smoke0b2c",
         {
             "seed": seed,
             "n_rep": n_rep,
