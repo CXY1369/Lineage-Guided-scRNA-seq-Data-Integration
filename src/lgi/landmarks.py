@@ -1002,7 +1002,13 @@ def s_interval(
 def s_interval_resampled(
     geometries: Sequence[SegmentGeometry], start_post: Posterior, end_post: Posterior
 ) -> tuple[float, float, int]:
-    """Pool tau-quantile s grids over successful bootstrap geometries."""
+    """Pool tau-quantile s grids over successful bootstrap geometries.
+
+    Dimensions through four use the current input-space grid arithmetic exactly. Higher
+    dimensions use an orthonormal four-dimensional projection, after checking exact
+    endpoint degeneracy in the input space; a projected zero denominator is the
+    underflow exception to that input-space check and skips the geometry.
+    """
     if not geometries:
         raise ValueError("geometries must be non-empty")
 
@@ -1028,12 +1034,38 @@ def s_interval_resampled(
     for query, start_mother, start_daughter, end_mother, end_daughter in validated:
         start_points = start_mother + start_tau[:, None] * (start_daughter - start_mother)
         end_points = end_mother + end_tau[:, None] * (end_daughter - end_mother)
-        directions = end_points[None, :, :] - start_points[:, None, :]
-        denominators = np.sum(directions * directions, axis=2)
-        if np.any(denominators == 0):
-            continue
-        points = query[None, None, :] - start_points[:, None, :]
-        values = np.sum(points * directions, axis=2) / denominators
+        if query.size <= 4:
+            directions = end_points[None, :, :] - start_points[:, None, :]
+            denominators = np.sum(directions * directions, axis=2)
+            if np.any(denominators == 0):
+                continue
+            points = query[None, None, :] - start_points[:, None, :]
+            values = np.sum(points * directions, axis=2) / denominators
+        else:
+            candidates = np.argwhere(start_points[:, 0][:, None] == end_points[:, 0][None, :])
+            if any(np.array_equal(start_points[i], end_points[j]) for i, j in candidates):
+                continue
+            basis = np.column_stack(
+                [
+                    query - start_mother,
+                    start_daughter - start_mother,
+                    end_mother - start_mother,
+                    end_daughter - start_mother,
+                ]
+            )
+            r = np.linalg.qr(basis, mode="r")
+            query_coordinates, start_daughter_coordinates = r[:, 0], r[:, 1]
+            end_mother_coordinates, end_daughter_coordinates = r[:, 2], r[:, 3]
+            start_coordinates = start_tau[:, None] * start_daughter_coordinates
+            end_coordinates = end_mother_coordinates + end_tau[:, None] * (
+                end_daughter_coordinates - end_mother_coordinates
+            )
+            directions = end_coordinates[None, :, :] - start_coordinates[:, None, :]
+            denominators = np.sum(directions * directions, axis=2)
+            if np.any(denominators == 0):
+                continue
+            points = query_coordinates[None, None, :] - start_coordinates[:, None, :]
+            values = np.sum(points * directions, axis=2) / denominators
         pooled.append(values.ravel())
         n_used += 1
     if not pooled:

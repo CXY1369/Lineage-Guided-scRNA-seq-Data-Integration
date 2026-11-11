@@ -879,6 +879,119 @@ def test_s_interval_resampled_validates_all_geometry_dimensions() -> None:
     assert result[2] == 2
 
 
+def _random_geometries_for_a7(
+    rng: np.random.Generator, n: int, dimension: int, noise: float = 0.05
+) -> list[SegmentGeometry]:
+    """Build the random geometries used by the A7 fixtures."""
+    base = rng.normal(size=(5, dimension))
+    geometries = []
+    for _ in range(n):
+        values = base + noise * rng.normal(size=(5, dimension))
+        start = Junction(0.0, values[1], values[1], values[1], values[2], "within")
+        end = Junction(0.0, values[3], values[3], values[3], values[4], "within")
+        geometries.append(SegmentGeometry(values[0], start, end))
+    return geometries
+
+
+def test_s_interval_resampled_projected_golden_values() -> None:
+    """Check projected full-space values against the A7 fixtures (L7)."""
+    prior = tau_prior((0.35, 0.65), (0.35, 0.65))
+    start_post = tau_posterior(prior, 0.45, 0.08)
+    end_post = tau_posterior(prior, 0.55, 0.10)
+    expected = {
+        (1, 3, 5): (-0.5752873357702772, -0.40160898072600026, 3),
+        (2, 20, 50): (0.41157640854318256, 0.49731228419561446, 20),
+    }
+    for (seed, n, dimension), values in expected.items():
+        result = s_interval_resampled(
+            _random_geometries_for_a7(np.random.default_rng(seed), n, dimension),
+            start_post,
+            end_post,
+        )
+        assert result[0] == pytest.approx(values[0], rel=1e-12)
+        assert result[1] == pytest.approx(values[1], rel=1e-12)
+        assert result[2] == values[2]
+
+
+def test_s_interval_resampled_keeps_low_dimensions_exact() -> None:
+    """Check the unchanged dimension-two and dimension-four paths (L7b)."""
+    prior = tau_prior((0.35, 0.65), (0.35, 0.65))
+    start_post = tau_posterior(prior, 0.45, 0.08)
+    end_post = tau_posterior(prior, 0.55, 0.10)
+    for seed, dimension in ((5, 2), (6, 4)):
+        geometries = _random_geometries_for_a7(np.random.default_rng(seed), 30, dimension)
+        result = s_interval_resampled(geometries, start_post, end_post)
+        reference_values = []
+        for geometry in geometries:
+            start_tau = posterior_quantiles(start_post, (np.arange(99) + 0.5) / 99)
+            end_tau = posterior_quantiles(end_post, (np.arange(99) + 0.5) / 99)
+            start_points = geometry.start.mother_centroid + start_tau[:, None] * (
+                geometry.start.daughter_midpoint - geometry.start.mother_centroid
+            )
+            end_points = geometry.end.mother_centroid + end_tau[:, None] * (
+                geometry.end.daughter_midpoint - geometry.end.mother_centroid
+            )
+            directions = end_points[None, :, :] - start_points[:, None, :]
+            denominators = np.sum(directions * directions, axis=2)
+            if np.any(denominators == 0):
+                continue
+            points = geometry.query[None, None, :] - start_points[:, None, :]
+            values = np.sum(points * directions, axis=2) / denominators
+            reference_values.append(values.ravel())
+        reference_quantiles = np.quantile(np.concatenate(reference_values), [0.025, 0.975])
+        reference = (float(reference_quantiles[0]), float(reference_quantiles[1]), len(geometries))
+        assert result == reference
+
+
+def test_s_interval_resampled_full_space_degeneracy_and_underflow_guard() -> None:
+    """Check exact input-space degeneracy and projected zero-denominator handling (L7c)."""
+    prior = tau_prior((0.35, 0.65), (0.35, 0.65))
+    start_post = tau_posterior(prior, 0.45, 0.08)
+    end_post = tau_posterior(prior, 0.55, 0.10)
+    good = _random_geometries_for_a7(np.random.default_rng(7), 1, 10)[0]
+    degenerate = SegmentGeometry(
+        good.query,
+        good.start,
+        Junction(
+            0.0,
+            good.start.mother_centroid.copy(),
+            good.start.mother_centroid.copy(),
+            good.start.mother_centroid.copy(),
+            good.start.daughter_midpoint.copy(),
+            "within",
+        ),
+    )
+    assert s_interval_resampled([good, degenerate], start_post, end_post) == s_interval_resampled(
+        [good], start_post, end_post
+    )
+    with pytest.raises(EstimationError) as error:
+        s_interval_resampled([degenerate], start_post, end_post)
+    assert error.value.reason == "degenerate_direction"
+
+    zero_prior = tau_prior((0.0, 1.0), (0.0, 1.0), speed_ratio=1.0)
+    zero_post = posterior_summary(zero_prior, zero_prior)
+    tiny = np.r_[np.zeros(9), 1e-170]
+    start_mother = np.zeros(10)
+    start_daughter = np.r_[1.0, 2.0, np.zeros(8)]
+    underflow = SegmentGeometry(
+        np.r_[0.5, 1.0, np.zeros(8)],
+        Junction(0.0, start_mother, start_mother, start_mother, start_daughter, "within"),
+        Junction(
+            0.0,
+            start_mother + tiny,
+            start_mother + tiny,
+            start_mother + tiny,
+            start_daughter + tiny,
+            "within",
+        ),
+    )
+    other = _random_geometries_for_a7(np.random.default_rng(9), 1, 10)[0]
+    result = s_interval_resampled([underflow, other], zero_post, zero_post)
+    assert result[2] == 1
+    assert result[0] == pytest.approx(0.2992072989670948, rel=1e-12)
+    assert result[1] == pytest.approx(0.5994954128873756, rel=1e-12)
+
+
 def _assert_segment_run(
     result: landmarks.SegmentBootstrap,
     groups: list[dict[str, object]],
