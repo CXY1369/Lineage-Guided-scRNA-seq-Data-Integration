@@ -493,7 +493,7 @@ def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
     )
     replicates, pairs, summary = _complete_tables(20)
     missing_truth = pairs.loc[
-        (pairs["pair"] == "P47_d0")
+        (pairs["pair"] == "P47_d10")
         & (pairs["dataset"] == "B")
         & (pairs["target"] == "s")
         & (pairs["replicate"] == 0),
