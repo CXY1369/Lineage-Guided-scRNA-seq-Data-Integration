@@ -1,0 +1,694 @@
+"""Test the approved phase-0 V-gate preregistration implementation."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import lgi.vgate_prereg as prereg
+from lgi.simstudy import CONFIGS, PAIR_COLUMNS, REPLICATE_COLUMNS, Scenario, summarize
+from lgi.tables import write_tsv
+
+
+def test_constants_match_the_approved_preregistration() -> None:
+    """Check the frozen sets, indices, and seeds (K1)."""
+    assert prereg.SMOKE_SEED == 20261111
+    all_indices = (
+        set(prereg.SET_M.values())
+        | set(prereg.SET_THETA.values())
+        | set(prereg.SET_C.values())
+        | set(prereg.SET_P.values())
+        | set(prereg.SET_B.values())
+    )
+    assert all_indices == set(range(34))
+    assert prereg.PAIR_INDEX["P47", 0.0] == 34
+    assert prereg.PAIR_INDEX["P70", 0.25] == 41
+    assert prereg.PAIR_INDEX["P110", 0.25] == 45
+
+
+def test_gate_state_prioritizes_failures() -> None:
+    """Check the three verdict-state combinations and validation (K2)."""
+    assert prereg.gate_state(("pass", "insufficient", "fail")) == "fail"
+    assert prereg.gate_state(("pass", "insufficient")) == "insufficient"
+    assert prereg.gate_state(("pass",)) == "pass"
+    with pytest.raises(ValueError):
+        prereg.gate_state(())
+    with pytest.raises(ValueError):
+        prereg.gate_state(("x",))
+
+
+def test_finite_information_matches_the_preregistered_bound() -> None:
+    """Check information pass/fail/insufficient values (K3)."""
+
+    def frame(values: list[float], truth: list[float]) -> pd.DataFrame:
+        """Build the minimum information table."""
+        return pd.DataFrame({"estimate": values, "truth_pop": truth})
+
+    finite = prereg._finite_info(frame([0, 1, 3, 2], [0, 1, 2, 3]))
+    assert finite[0] == 4
+    assert np.isfinite(finite[2])
+    constant = prereg._finite_info(frame([0, 1, 2], [1, 1, 1]))
+    assert np.isnan(constant[2])
+    incomplete = prereg._finite_info(frame([0, 1, np.nan], [0, 1, 2]))
+    assert incomplete[0] == 2
+    assert np.isnan(incomplete[2])
+    rows = pd.DataFrame(
+        [_row("nominal", replicate, 8, "s") for replicate in range(3)],
+    )
+    result = prereg.evaluate(
+        rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(
+            [
+                {
+                    "scenario": "nominal",
+                    "variant": "within",
+                    "metric": "noise_shrink",
+                    "space": "fixed4",
+                    "target": "s",
+                    "info_lower_pop": np.nan,
+                }
+            ]
+        ),
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    information = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V1")
+            & (result["rules"]["rule"] == "information")
+            & (result["rules"]["unit"] == "nominal")
+            & (result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
+    assert information["state"] == "fail"
+
+
+def _scenario(name: str, *, counts_base: str = "normal") -> Scenario:
+    """Build a small valid scenario for study-plan tests."""
+    return Scenario(
+        name=name,
+        n_genes=20,
+        segment_length=30.0,
+        divergence_deg=30.0,
+        curvature=0.0,
+        n_units=4,
+        window_width=0.3,
+        drop_prob=0.0,
+        platform="counts" if counts_base == "cole" else "gaussian",
+        affine_log_sd=0.7,
+        counts_sigma=0.2,
+        depth_median=50000.0,
+        depth_log_sd=0.5,
+        dispersion=0.1,
+        zero_inflation=0.0,
+        bias_magnitude=0.0,
+        bias_gene_fraction=0.0,
+        corruption="none",
+        corruption_prob=0.0,
+        prior_shift=0.0,
+        prior_width_scale=1.0,
+        prior_speed_ratio=1.0,
+        window_centre_spread=0.0,
+        counts_base=counts_base,
+        boot_method="pooled_sd",
+        min_boot_ok=2,
+        s_interval="tau_only",
+    )
+
+
+def _study_scenarios() -> list[Scenario]:
+    """Build the 34 named scenarios needed by ``study_plan``."""
+    names = [
+        "nominal",
+        "L_half",
+        "L_double",
+        "L_200",
+        "theta_0",
+        "theta_10",
+        "theta_60",
+        "units_3",
+        "units_10",
+        "units_20",
+        "curv_0",
+        "curv_0.5",
+        "window_0.1",
+        "window_0.6",
+        "drop_0.2",
+        "nonprop",
+        "counts",
+        "counts_sigma_0.5",
+        "counts_zi_0.2",
+        "state_bias",
+        "swap_0.5",
+        "shuffle",
+        "contaminate_0.2",
+        "prior_shift_0.1",
+        "prior_width_0.5",
+        "prior_width_2",
+        "prior_speed_true",
+        "tintori_like",
+        "stress_counts_drop_curv",
+        "stress_units3_contaminate",
+        "cole_counts_L47",
+        "cole_counts_L70",
+        "cole_counts_L110",
+        "cole_counts_L70_theta10",
+    ]
+    scenarios = []
+    for index, name in enumerate(names):
+        scenario = _scenario(name, counts_base="cole" if index >= 30 else "normal")
+        if name == "cole_counts_L70":
+            scenario = replace(scenario, segment_length=70.0)
+        elif name == "cole_counts_L110":
+            scenario = replace(scenario, segment_length=110.0)
+        scenarios.append(scenario)
+    return scenarios
+
+
+def test_study_plan_assigns_streams_configs_and_cole_bases() -> None:
+    """Check the complete 55-run plan and Cole-base routing (K14)."""
+    cole = np.arange(20, dtype=np.float64)
+    plan = prereg.study_plan(_study_scenarios(), cole)
+    assert len(plan) == 55
+    singles = [item for item in plan if item.kind == "single"]
+    assert len(singles) == 34
+    assert all(item.stream_index == 0 for item in singles if item.index in prereg.SET_P.values())
+    for item in singles:
+        expected = cole if item.scenario.counts_base == "cole" else None
+        assert item.base_log_expr is expected or np.array_equal(item.base_log_expr, expected)
+    pairs = [item for item in plan if item.kind == "pair"]
+    assert len(pairs) == 21
+    assert all(item.config_ids == (8, 10) for item in pairs)
+    assert all(item.base_log_expr_a is None for item in pairs)
+    assert all(item.base_log_expr_b is cole for item in pairs)
+
+
+def _row(
+    scenario: str,
+    replicate: int,
+    config_id: int,
+    target: str,
+    *,
+    truth_pop: float | None = None,
+    estimate: float | None = None,
+    boot_ok: int = 60,
+    n_geometry: float = 60.0,
+    post_reason: str = "",
+    post_finite: bool = True,
+    coverage: tuple[bool, bool, bool] = (True, True, True),
+) -> dict[str, object]:
+    """Build one compact synthetic replicate row."""
+    variant, metric, space = CONFIGS[config_id]
+    truth_value = float(replicate if truth_pop is None else truth_pop)
+    estimate_value = float(truth_value if estimate is None else estimate)
+    truth = truth_value
+    boot_lo = truth_value - 0.1 if coverage[0] else truth_value + 0.1
+    post_lo = truth_value - 0.1 if coverage[1] and post_finite else np.nan
+    prior_lo = truth_value - 0.1 if coverage[2] else truth_value + 0.1
+    return {
+        "scenario": scenario,
+        "replicate": replicate,
+        "variant": variant,
+        "metric": metric,
+        "space": space,
+        "target": target,
+        "truth": truth,
+        "truth_pop": truth_value,
+        "oracle": truth,
+        "estimate": estimate_value,
+        "reason": "",
+        "post_reason": post_reason,
+        "k": 4.0,
+        "boot_ok": float(boot_ok),
+        "boot_failures": "",
+        "boot_sd": 0.1,
+        "boot_scale": 0.1,
+        "boot_lo": boot_lo,
+        "boot_hi": truth_value + 0.1 if coverage[0] else truth_value + 0.2,
+        "post_mean": estimate_value,
+        "post_lo": post_lo,
+        "post_hi": truth_value + 0.1 if coverage[1] and post_finite else np.nan,
+        "prior_mean": estimate_value,
+        "prior_lo": prior_lo,
+        "prior_hi": truth_value + 0.1 if coverage[2] else truth_value + 0.2,
+        "n_geometry": n_geometry,
+    }
+
+
+def _complete_tables(n_rep: int = 3) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build the complete single and pair key grids for preregistration tests."""
+    scenarios = _study_scenarios()
+    rows = []
+    for index, scenario in enumerate(scenarios):
+        config_ids = (
+            (0, 4, 8, 10, 20, 21, 22, 23)
+            if index in prereg.SET_M.values()
+            else (8, 10, 20, 21, 22, 23)
+        )
+        for config_id in config_ids:
+            for target in ("tau_start", "tau_end", "s"):
+                rows.extend(
+                    _row(scenario.name, replicate, config_id, target) for replicate in range(n_rep)
+                )
+    pair_rows = []
+    for platform in prereg.PLATFORMS:
+        for offset in prereg.OFFSETS:
+            pair_name = f"{platform}_d{round(100 * offset):d}"
+            names = [pair_name] if offset == 0 else [pair_name, f"{pair_name}_twin"]
+            for pair_name_used in names:
+                for config_id in (8, 10):
+                    for target in ("tau_start", "tau_end", "s"):
+                        for replicate in range(n_rep):
+                            for dataset in ("A", "B"):
+                                value = 0.0 if dataset == "A" else offset
+                                row = _row(
+                                    "nominal" if dataset == "A" else "cole_counts_L47",
+                                    replicate,
+                                    config_id,
+                                    target,
+                                    truth_pop=value,
+                                )
+                                row.update({"pair": pair_name_used, "dataset": dataset})
+                                pair_rows.append(row)
+    return (
+        pd.DataFrame(rows, columns=REPLICATE_COLUMNS),
+        pd.DataFrame(pair_rows, columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+    )
+
+
+def test_complete_synthetic_tables_have_all_rules_and_order() -> None:
+    """Check the two 81-row rule sets and their preregistered order (K1)."""
+    replicates, pairs, summary = _complete_tables()
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    assert result["rules"].groupby("variant", sort=False).size().to_dict() == {
+        "within": 81,
+        "next_generation": 81,
+    }
+    assert result["rules"].iloc[0]["section"] == "2.1"
+    assert result["rules"].iloc[-1]["section"] == "5.3"
+
+
+def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
+    """Check separate tail floors and the missing-truth rule (K4/K5)."""
+    row = pd.Series({"n_near": 25, "k_near": 21, "n_far": 19, "k_far_post": 4, "k_far_prior": 4})
+    assert prereg._pairing_state(row, "near", 60) == "fail"
+    assert prereg._pairing_state(row, "far", 60) == "insufficient"
+    assert prereg._pairing_state(row, "clock_baseline", 60) == "insufficient"
+    assert prereg._state_coverage(54, 60) == "pass"
+    assert prereg._state_coverage(53, 60) == "fail"
+    assert prereg._pairing_state(pd.Series({"n_near": 20, "k_near": 18}), "near", 60) == "pass"
+    assert (
+        prereg._pairing_state(
+            pd.Series({"n_far": 20, "k_far_post": 4, "k_far_prior": 4}), "far", 60
+        )
+        == "pass"
+    )
+    assert (
+        prereg._pairing_state(
+            pd.Series({"n_far": 20, "k_far_post": 5, "k_far_prior": 4}), "far", 60
+        )
+        == "fail"
+    )
+
+
+def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
+    """Check negative-control and no-flip boundary decisions (K6/K7)."""
+    replicates, pairs, _ = _complete_tables(3)
+    summary = pd.DataFrame(
+        [
+            {
+                "scenario": name,
+                "variant": "within",
+                "metric": "noise_shrink",
+                "space": "fixed4",
+                "target": "s",
+                "info_lower_pop": 0.5,
+                "info_spearman_pop": 0.6,
+                "cover_boot_pop_all": 1.0,
+                "cover_post_pop_all": 1.0,
+                "cover_prior_pop_all": 1.0,
+            }
+            for name in ("swap_0.5", "shuffle", "nominal")
+        ]
+    )
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    negative = result["rules"].loc[
+        (result["rules"]["gate"] == "V7") & (result["rules"]["variant"] == "within")
+    ]
+    assert negative["state"].tolist() == ["fail", "fail"]
+    assert negative["detail"].tolist() == ["neither", "neither"]
+    incomplete = replicates.copy()
+    incomplete.loc[
+        (incomplete["scenario"] == "shuffle")
+        & (incomplete["variant"] == "within")
+        & (incomplete["metric"] == "noise_shrink")
+        & (incomplete["space"] == "fixed4")
+        & (incomplete["target"] == "s")
+        & (incomplete["replicate"] == 0),
+        "estimate",
+    ] = np.nan
+    result = prereg.evaluate(
+        incomplete, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    insufficient = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V7")
+            & (result["rules"]["unit"] == "shuffle")
+            & (result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
+    assert insufficient["state"] == "pass"
+    assert insufficient["detail"] == "information"
+
+
+def test_no_flip_compares_integer_coverage_decisions() -> None:
+    """Check the no-flip rule compares pass/fail decisions, not floating rates (K7)."""
+
+    def build_rows(nominal_bad: int, scenario_bad: int) -> pd.DataFrame:
+        rows = []
+        for scenario, bad in (("nominal", nominal_bad), ("prior_shift_0.1", scenario_bad)):
+            for config_id in (8, 10):
+                for target in ("tau_start", "tau_end", "s"):
+                    rows.extend(
+                        _row(
+                            scenario,
+                            replicate,
+                            config_id,
+                            target,
+                            coverage=(True, replicate >= bad, True),
+                        )
+                        for replicate in range(20)
+                    )
+        return pd.DataFrame(rows, columns=REPLICATE_COLUMNS)
+
+    first = prereg.evaluate(
+        build_rows(2, 1),
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=20,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    first_rule = (
+        first["rules"]
+        .loc[
+            (first["rules"]["gate"] == "V8")
+            & (first["rules"]["rule"] == "no_flip")
+            & (first["rules"]["variant"] == "within")
+            & (first["rules"]["unit"] == "prior_shift_0.1")
+            & (first["rules"]["target"] == "s")
+        ]
+        .iloc[0]
+    )
+    assert first_rule["state"] == "pass"
+    second = prereg.evaluate(
+        build_rows(2, 3),
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=20,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    second_rule = (
+        second["rules"]
+        .loc[
+            (second["rules"]["gate"] == "V8")
+            & (second["rules"]["rule"] == "no_flip")
+            & (second["rules"]["variant"] == "within")
+            & (second["rules"]["unit"] == "prior_shift_0.1")
+            & (second["rules"]["target"] == "s")
+        ]
+        .iloc[0]
+    )
+    assert second_rule["state"] == "fail"
+    assert second_rule["detail"] == "pass→fail"
+
+
+def test_bias_boundary_and_tolerance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check strict bias bounds and the sequential tolerance rule (K8/K9)."""
+    arrays = [np.array([0.0]) for _ in range(4)]
+    monkeypatch.setattr(
+        prereg.vgates,
+        "bias_difference_bootstrap",
+        lambda *args, **kwargs: (0.0, -0.1, 0.0999),
+    )
+    assert (
+        prereg._bias_result(arrays, arrays, required=4, make_rng=lambda key: None, key=[])[4]
+        == "fail"
+    )
+    monkeypatch.setattr(
+        prereg.vgates,
+        "bias_difference_bootstrap",
+        lambda *args, **kwargs: (0.0, -0.0999, 0.1),
+    )
+    assert (
+        prereg._bias_result(arrays, arrays, required=4, make_rng=lambda key: None, key=[])[4]
+        == "fail"
+    )
+    monkeypatch.setattr(
+        prereg.vgates,
+        "bias_difference_bootstrap",
+        lambda *args, **kwargs: (0.0, -0.0999, 0.0999),
+    )
+    assert (
+        prereg._bias_result(arrays, arrays, required=4, make_rng=lambda key: None, key=[])[4]
+        == "pass"
+    )
+
+    def fake_strata(
+        *args: object, **kwargs: object
+    ) -> tuple[list[np.ndarray], list[np.ndarray], int]:
+        """Return one finite observation in each requested offset stratum."""
+        values = [np.array([0.0]) for _ in range(4)]
+        return values, values, 4
+
+    states = ("pass", "fail", "pass", "pass")
+
+    def fake_bias(*args: object, **kwargs: object) -> tuple[float, float, float, int, str, bool]:
+        """Return the boundary-state pattern for the offset bootstrap calls."""
+        key = kwargs["key"]
+        state = states[key[-1] - 1] if len(key) == 5 else "pass"
+        return 0.0, -0.01, 0.01, 4, state, False
+
+    monkeypatch.setattr(prereg, "_pair_strata", fake_strata)
+    monkeypatch.setattr(prereg, "_bias_result", fake_bias)
+    rows = pd.DataFrame([_row("nominal", 0, 8, "s")], columns=REPLICATE_COLUMNS)
+    result = prereg.evaluate(
+        rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=1,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    assert (result["tolerance"]["tolerance"] == 0.0).all()
+
+
+def test_bonett_labels_and_prior_stream_comparisons() -> None:
+    """Check the descriptive information bound and prior-free stream comparison (K11/K12)."""
+    assert prereg._bonett_lower(0.6, 60) == pytest.approx(0.389444894907824, abs=1e-12)
+    replicates, pairs, summary = _complete_tables()
+    changed = replicates.copy()
+    mask = (
+        (changed["scenario"] == "prior_shift_0.1")
+        & (changed["variant"] == "within")
+        & (changed["metric"] == "noise_shrink")
+        & (changed["space"] == "fixed4")
+        & (changed["target"] == "s")
+        & (changed["replicate"] == 0)
+    )
+    changed.loc[mask, "boot_lo"] += 1.0
+    result = prereg.evaluate(
+        changed, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    mismatches = result["paired_streams"].loc[
+        (result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal")
+        & (result["paired_streams"]["column"] == "boot_lo")
+    ]
+    assert mismatches["n_mismatch"].tolist() == [1]
+
+
+def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
+    """Check all bootstrap keys and their order without using the study seed (K13)."""
+    replicates, pairs, summary = _complete_tables()
+    keys: list[list[int]] = []
+
+    def make_rng(key: list[int]):
+        keys.append(key.copy())
+        return np.random.default_rng(key)
+
+    prereg.evaluate(replicates, pairs, summary, n_rep=3, seed=7, make_rng=make_rng)
+    expected = [[9001, 7, platform, variant] for platform in range(3) for variant in range(2)]
+    expected.extend(
+        [9001, 7, platform, variant, offset]
+        for platform in range(3)
+        for variant in range(2)
+        for offset in range(1, 5)
+    )
+    expected.extend(
+        [9002, 7, index, target] for index in sorted(prereg.SET_M.values()) for target in range(3)
+    )
+    assert keys == expected
+
+
+def test_evaluate_is_invariant_to_input_order() -> None:
+    """Check canonical sorting before all preregistered calculations (K10)."""
+    replicates, pairs, summary = _complete_tables()
+    metric_mask = (
+        (replicates["scenario"] == "nominal")
+        & (replicates["variant"] == "next_generation")
+        & (replicates["metric"] == "noise_shrink")
+        & (replicates["space"] == "fixed4")
+        & (replicates["target"] == "s")
+    )
+    replicates.loc[metric_mask, "estimate"] += (
+        replicates.loc[metric_mask, "replicate"].to_numpy(dtype=np.float64) / 10
+    )
+    first = prereg.evaluate(
+        replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    second = prereg.evaluate(
+        replicates.sample(frac=1, random_state=1),
+        pairs.sample(frac=1, random_state=2),
+        summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    for name in first:
+        pd.testing.assert_frame_equal(first[name], second[name])
+
+
+def test_missing_keys_are_insufficient_not_exceptions() -> None:
+    """Check missing references, pair rows, and empty finite offset strata (K15)."""
+    replicates, pairs, summary = _complete_tables()
+    missing_reference = replicates.drop(
+        replicates.loc[
+            (replicates["scenario"] == "nominal")
+            & (replicates["variant"] == "within")
+            & (replicates["metric"] == "noise_shrink")
+            & (replicates["space"] == "fixed4")
+            & (replicates["target"] == "s")
+            & (replicates["replicate"] == 0)
+        ].index[0]
+    )
+    result = prereg.evaluate(
+        missing_reference, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    q90 = result["rules"].loc[
+        (result["rules"]["gate"] == "V5")
+        & (result["rules"]["variant"] == "within")
+        & (result["rules"]["unit"] == "nominal")
+    ]
+    assert (q90["state"] == "insufficient").all()
+    missing_pair = pairs.drop(
+        pairs.loc[
+            (pairs["pair"] == "P47_d0") & (pairs["dataset"] == "B") & (pairs["target"] == "s")
+        ].index[0]
+    )
+    result = prereg.evaluate(
+        replicates, missing_pair, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    assert (
+        result["rules"]
+        .loc[(result["rules"]["gate"] == "V1") & (result["rules"]["rule"] == "bias_equivalence")][
+            "state"
+        ]
+        .iloc[0]
+        == "insufficient"
+    )
+
+
+def test_tsv_round_trip_uses_replicate_coverage_counts(tmp_path: Path) -> None:
+    """Check numeric TSV round-trip and row-level coverage counts (K16)."""
+    rows = pd.DataFrame(
+        [
+            _row(
+                "nominal",
+                replicate,
+                8,
+                "s",
+                coverage=(replicate < 7, replicate < 8, replicate < 10),
+            )
+            for replicate in range(60)
+        ],
+        columns=REPLICATE_COLUMNS,
+    )
+    directory = tmp_path / "tables"
+    directory.mkdir()
+    write_tsv(pd.DataFrame(columns=["index"]), directory / "x_scenarios.tsv")
+    write_tsv(rows, directory / "x_replicates.tsv")
+    write_tsv(summarize(rows), directory / "x_summary.tsv")
+    write_tsv(pd.DataFrame(columns=PAIR_COLUMNS), directory / "x_pairs.tsv")
+    tables = prereg.read_tables(directory, "x")
+    result = prereg.evaluate(
+        tables["replicates"],
+        tables["pairs"],
+        tables["summary"],
+        n_rep=60,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    single = (
+        result["single"]
+        .loc[
+            (result["single"]["scenario"] == "nominal")
+            & (result["single"]["variant"] == "within")
+            & (result["single"]["metric"] == "noise_shrink")
+            & (result["single"]["space"] == "fixed4")
+            & (result["single"]["target"] == "s")
+        ]
+        .iloc[0]
+    )
+    assert single["cover_boot_pop_all"] == pytest.approx(7 / 60)
+    assert single["cover_post_pop_all"] == pytest.approx(8 / 60)
+    assert single["cover_prior_pop_all"] == pytest.approx(10 / 60)
+
+
+def test_failure_cause_counts_are_disjoint() -> None:
+    """Check the four preregistered insufficient-bootstrap causes (K17)."""
+    rows = pd.DataFrame(
+        [
+            _row("nominal", 0, 8, "s", boot_ok=49, n_geometry=60, post_reason="insufficient_boot"),
+            _row("nominal", 1, 8, "s", boot_ok=60, n_geometry=49, post_reason="insufficient_boot"),
+            _row("nominal", 2, 8, "s", boot_ok=60, n_geometry=60, post_reason="insufficient_boot"),
+            _row(
+                "nominal",
+                3,
+                8,
+                "s",
+                boot_ok=60,
+                n_geometry=60,
+                post_reason="insufficient_boot",
+                post_finite=False,
+            ),
+        ],
+        columns=REPLICATE_COLUMNS,
+    )
+    result = prereg.evaluate(
+        rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=4,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    failure = result["failures"].iloc[0]
+    assert failure[
+        ["cause_boot_ok", "cause_n_geometry", "cause_prior_only", "cause_other"]
+    ].tolist() == [1, 1, 1, 1]

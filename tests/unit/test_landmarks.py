@@ -968,6 +968,37 @@ def test_s_interval_resampled_full_space_degeneracy_and_underflow_guard() -> Non
         s_interval_resampled([degenerate], start_post, end_post)
     assert error.value.reason == "degenerate_direction"
 
+    prior = tau_prior((0.0, 1.0), (0.0, 1.0), speed_ratio=1.0)
+    prior_post = posterior_summary(prior, prior)
+    midpoint = float(posterior_quantiles(prior_post, (np.arange(99) + 0.5) / 99)[49])
+    padding = np.zeros(6)
+    start_mother = np.r_[0.0, 0.0, 0.0, 0.0, padding]
+    start_daughter = np.r_[1.0, 0.0, 0.0, 0.0, padding]
+    end_mother = np.r_[midpoint, -midpoint, 0.0, 0.0, padding]
+    end_daughter = np.r_[midpoint, 1.0 - midpoint, 0.0, 0.0, padding]
+    gemini = SegmentGeometry(
+        np.r_[0.25, 0.25, 0.0, 0.0, padding],
+        Junction(
+            0.0,
+            start_mother,
+            start_mother,
+            start_mother,
+            start_daughter,
+            "within",
+        ),
+        Junction(
+            0.0,
+            end_mother,
+            end_mother,
+            end_mother,
+            end_daughter,
+            "within",
+        ),
+    )
+    with pytest.raises(EstimationError) as error:
+        s_interval_resampled([gemini] * 3, prior_post, prior_post)
+    assert error.value.reason == "degenerate_direction"
+
     zero_prior = tau_prior((0.0, 1.0), (0.0, 1.0), speed_ratio=1.0)
     zero_post = posterior_summary(zero_prior, zero_prior)
     tiny = np.r_[np.zeros(9), 1e-170]
