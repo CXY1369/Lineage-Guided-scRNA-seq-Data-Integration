@@ -638,7 +638,11 @@ def test_run_replicate_selects_config_ids_and_validates_them(
     assert tuple(rows.loc[::3, "space"]) == (CONFIGS[10][2], CONFIGS[8][2])
     assert seen[0][3] is generators[0]
     assert seen[1][3] is generators[1]
-    for bad_ids, bad_generators in (((10, 10), generators), ((24,), [generators[0]])):
+    for bad_ids, bad_generators in (
+        ((10, 10), generators),
+        ((24,), [generators[0]]),
+        ((10, 8), None),
+    ):
         with pytest.raises(ValueError):
             run_replicate(
                 scenario,
@@ -764,6 +768,12 @@ def test_boot_geometry_calls_resampled_intervals_in_order(
         )
         assert len(calls) == 2
         assert calls[0][1] is calls[0][2]
+        assert calls[1][0] is calls[0][0]
+        for posterior, row in ((calls[1][1], rows.iloc[0]), (calls[1][2], rows.iloc[1])):
+            assert posterior.q025 == pytest.approx(row["post_lo"], abs=1e-12)
+            assert posterior.q975 == pytest.approx(row["post_hi"], abs=1e-12)
+        assert calls[0][1].q025 == pytest.approx(rows.iloc[0]["prior_lo"], abs=1e-12)
+        assert calls[0][1].q975 == pytest.approx(rows.iloc[0]["prior_hi"], abs=1e-12)
         expected_prior = original(*calls[0])
         expected_post = original(*calls[1])
         assert rows.iloc[2]["prior_lo"] == pytest.approx(expected_prior[0], abs=1e-12)
@@ -861,7 +871,8 @@ def test_simulate_pair_shares_trajectory_and_draws_centres_in_order(
 ) -> None:
     """Check paired sampling shares biology but keeps independent datasets (S34/S34b)."""
     scenario = _base(n_genes=20, segment_length=1000.0, n_units=20, window_centre_spread=0.1)
-    pair = PairScenario("pair", scenario, scenario, 0.1)
+    b_scenario = replace(scenario, name="test_b", window_centre_spread=0.05, prior_shift=0.1)
+    pair = PairScenario("pair", scenario, b_scenario, 0.1)
     trajectory_calls: list[Any] = []
     dataset_calls: list[tuple[np.ndarray, Any]] = []
     original_trajectory = simulate.simulate_trajectory
@@ -875,7 +886,7 @@ def test_simulate_pair_shares_trajectory_and_draws_centres_in_order(
 
     def dataset_spy(*args: Any, **kwargs: Any) -> Any:
         """Record centres and the shared trajectory."""
-        dataset_calls.append((args[3].copy(), args[2]))
+        dataset_calls.append((args[3].copy(), args[2], args[0]))
         return original_dataset(*args, **kwargs)
 
     monkeypatch.setattr(simulate, "simulate_trajectory", trajectory_spy)
@@ -885,14 +896,16 @@ def test_simulate_pair_shares_trajectory_and_draws_centres_in_order(
     assert first.lineage is second.lineage
     assert len(dataset_calls) == 2
     assert dataset_calls[0][1] is dataset_calls[1][1]
+    assert dataset_calls[0][2] is scenario
+    assert dataset_calls[1][2] is b_scenario
     assert all(0.4 <= first.calibration[f"centre_g{i}"] <= 0.6 for i in range(4))
-    assert all(0.5 <= second.calibration[f"centre_g{i}"] <= 0.7 for i in range(4))
+    assert all(0.55 <= second.calibration[f"centre_g{i}"] <= 0.65 for i in range(4))
     assert not np.array_equal(first.X, second.X)
 
     rng = np.random.default_rng(13)
     lineage = simulate.binary_lineage([simstudy.CYCLE_MINUTES] * simstudy.N_GENERATIONS)
     centres_a = simstudy._draw_centres(scenario, rng)
-    centres_b = simstudy._draw_centres(scenario, rng) + pair.offset
+    centres_b = simstudy._draw_centres(b_scenario, rng) + pair.offset
     np.testing.assert_array_equal([second.calibration[f"centre_g{i}"] for i in range(4)], centres_b)
     trajectory = simulate.simulate_trajectory(
         lineage,
@@ -906,7 +919,7 @@ def test_simulate_pair_shares_trajectory_and_draws_centres_in_order(
         scenario, lineage, trajectory, centres_a, rng=rng, base_log_expr=None
     )
     expected_b = original_dataset(
-        scenario, lineage, trajectory, centres_b, rng=rng, base_log_expr=None
+        b_scenario, lineage, trajectory, centres_b, rng=rng, base_log_expr=None
     )
     np.testing.assert_array_equal(first.X, expected_a.X)
     np.testing.assert_array_equal(second.X, expected_b.X)
@@ -917,14 +930,24 @@ def test_run_pair_replicate_validates_generators_and_forwards_each_side(
 ) -> None:
     """Check pair configuration streams, validation order, and Cole-base errors (S34c/S35)."""
     scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
-    pair = PairScenario("pair", scenario, scenario, 0.0)
+    b_scenario = replace(scenario, name="test_b", prior_shift=0.1)
+    pair = PairScenario("pair", scenario, b_scenario, 0.0)
     calls: list[Any] = []
+    simulated: list[Any] = []
+    original_simulate_pair = simstudy.simulate_pair
+
+    def simulate_spy(*args: Any, **kwargs: Any) -> Any:
+        """Record the two simulated replicates."""
+        result = original_simulate_pair(*args, **kwargs)
+        simulated.append(result)
+        return result
 
     def fake_analyze(*args: Any, **kwargs: Any) -> pd.DataFrame:
-        """Record configuration generators and return valid-shaped failure rows."""
-        calls.append(kwargs["rng"])
+        """Record replicate, scenario and generator; return valid-shaped failure rows."""
+        calls.append((args[0], args[1], kwargs["rng"]))
         return simstudy._failure_rows(args[0], kwargs["variant"], kwargs["metric"], kwargs["space"])
 
+    monkeypatch.setattr(simstudy, "simulate_pair", simulate_spy)
     monkeypatch.setattr(simstudy, "analyze_replicate", fake_analyze)
     generators_a = [np.random.default_rng(1), np.random.default_rng(2)]
     generators_b = [np.random.default_rng(3), np.random.default_rng(4)]
@@ -938,7 +961,16 @@ def test_run_pair_replicate_validates_generators_and_forwards_each_side(
         n_boot=1,
     )
     assert tuple(result.columns) == PAIR_COLUMNS
-    assert calls == [*generators_a, *generators_b]
+    rep_a, rep_b = simulated[0]
+    assert [call[2] for call in calls] == [*generators_a, *generators_b]
+    assert all(
+        call[0] is rep for call, rep in zip(calls, (rep_a, rep_a, rep_b, rep_b), strict=True)
+    )
+    assert all(
+        call[1] is chosen
+        for call, chosen in zip(calls, (scenario, scenario, b_scenario, b_scenario), strict=True)
+    )
+    assert result["scenario"].tolist() == ["test"] * 6 + ["test_b"] * 6
     assert result["dataset"].tolist()[:6] == ["A"] * 6
     assert result["dataset"].tolist()[6:] == ["B"] * 6
 
@@ -948,6 +980,7 @@ def test_run_pair_replicate_validates_generators_and_forwards_each_side(
         ((True, 8), generators_a, generators_b),
         ((8, 8), generators_a, generators_b),
         ((8, 10), generators_a, [generators_b[0]]),
+        ((8, 10), generators_a, None),
     ):
         with pytest.raises(ValueError):
             simstudy.run_pair_replicate(
@@ -1625,7 +1658,9 @@ def test_stratified_bootstraps_forward_stage_mapping(monkeypatch: pytest.MonkeyP
             original_units = np.asarray(units)
             drawn_units = original_units[selected]
             for stage in set(strata[str(unit)] for unit in original_units):
-                stage_units = [str(unit) for unit in original_units if strata[str(unit)] == stage]
+                stage_units = sorted(
+                    {str(unit) for unit in original_units if strata[str(unit)] == stage}
+                )
                 assert sum(
                     np.count_nonzero(drawn_units == unit) / np.count_nonzero(original_units == unit)
                     for unit in stage_units

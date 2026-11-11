@@ -834,6 +834,21 @@ def test_s_interval_resampled_validates_all_geometry_dimensions() -> None:
         s_interval_resampled([geometries[0], bad_query], start_post, end_post)
     with pytest.raises(ValueError):
         s_interval_resampled([geometries[0], bad_nan], start_post, end_post)
+    degenerate = SegmentGeometry(
+        geometries[0].query.copy(),
+        geometries[0].start,
+        Junction(
+            0.0,
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.mother_centroid.copy(),
+            geometries[0].start.daughter_midpoint.copy(),
+            "within",
+        ),
+    )
+    for bad in (bad_query, bad_nan):
+        with pytest.raises(ValueError):
+            s_interval_resampled([degenerate, bad], start_post, end_post)
 
     def embed(vector: np.ndarray) -> np.ndarray:
         """Embed a two-dimensional vector in three dimensions."""

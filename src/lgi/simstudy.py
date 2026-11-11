@@ -1311,8 +1311,12 @@ def _validate_config_ids(
     if any(config_id < 0 or config_id >= len(CONFIGS) for config_id in ids):
         raise ValueError(f"config_ids must lie in range({len(CONFIGS)})")
     for generators in config_rngs:
-        if len(generators) != len(ids):
-            raise ValueError(f"config_rngs has length {len(generators)}, expected {len(ids)}")
+        try:
+            n_generators = len(generators)
+        except TypeError as error:
+            raise ValueError("config_rngs must be sequences") from error
+        if n_generators != len(ids):
+            raise ValueError(f"config_rngs has length {n_generators}, expected {len(ids)}")
     return tuple(int(config_id) for config_id in ids)
 
 
