@@ -20,7 +20,7 @@ from lgi.simstudy import (
     summarize,
 )
 from lgi.tables import write_tsv
-from lgi.vgate_prereg import STUDY_SEED, study_plan
+from lgi.vgate_prereg import SMOKE_SEED, STUDY_SEED, study_plan
 
 
 def _check_route(seed: int, output_dir: Path) -> None:
@@ -31,7 +31,7 @@ def _check_route(seed: int, output_dir: Path) -> None:
             raise ValueError("the study seed requires data/derived/sim as output_dir")
     elif output_dir.resolve().is_relative_to(DERIVED_DIR.resolve()):
         raise ValueError("a smoke output_dir must be outside data/derived")
-    elif seed != 20261111:
+    elif seed != SMOKE_SEED:
         raise ValueError(f"unsupported seed {seed}")
 
 
@@ -114,7 +114,7 @@ def run(
                     "set": item.set,
                     "pair": "",
                     "dataset": "",
-                    "platform": scenario.platform,
+                    "pair_platform": "",
                     "offset": np.nan,
                     "seed": seed,
                     "n_rep": n_rep,
@@ -168,7 +168,7 @@ def run(
                         "set": item.set,
                         "pair": pair.name,
                         "dataset": dataset,
-                        "platform": scenario.platform,
+                        "pair_platform": item.platform,
                         "offset": item.offset,
                         "seed": seed,
                         "n_rep": n_rep,
@@ -205,7 +205,7 @@ def run(
         "set",
         "pair",
         "dataset",
-        "platform",
+        "pair_platform",
         "offset",
         "seed",
         "n_rep",
