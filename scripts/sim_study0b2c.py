@@ -85,7 +85,7 @@ def run(
     pair_frames: list[pd.DataFrame] = []
     scenario_rows: list[dict[str, object]] = []
     runtime_rows: list[dict[str, object]] = []
-    pair_runtime: dict[int, tuple[float, int]] = {}
+    pair_runtime: dict[str, float] = {}
     for item in plan:
         started = perf_counter()
         if item.kind == "single":
@@ -158,8 +158,7 @@ def run(
                         base_log_expr_b=item.base_log_expr_b,
                     )
                 )
-            elapsed, count = pair_runtime.get(item.index, (0.0, 0))
-            pair_runtime[item.index] = (elapsed + perf_counter() - started, count + 1)
+            pair_runtime[pair.name] = perf_counter() - started
             for dataset, scenario in (("A", pair.a), ("B", pair.b)):
                 scenario_rows.append(
                     {
@@ -178,20 +177,18 @@ def run(
                 )
 
     for item in plan:
-        if item.kind == "pair" and item.index in pair_runtime:
-            elapsed, count = pair_runtime[item.index]
-            if count == 1 or not any(row["index"] == item.index for row in runtime_rows):
-                pair = item.scenario
-                runtime_rows.append(
-                    {
-                        "index": item.index,
-                        "pair": pair.name,
-                        "dataset": "",
-                        "scenario": pair.name,
-                        "n_rep": n_rep,
-                        "seconds": elapsed,
-                    }
-                )
+        if item.kind == "pair":
+            pair = item.scenario
+            runtime_rows.append(
+                {
+                    "index": item.index,
+                    "pair": pair.name,
+                    "dataset": "",
+                    "scenario": pair.name,
+                    "n_rep": n_rep,
+                    "seconds": pair_runtime[pair.name],
+                }
+            )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     scenarios_path = output_dir / f"{prefix}_scenarios.tsv"
