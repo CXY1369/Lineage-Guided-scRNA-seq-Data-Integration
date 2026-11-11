@@ -54,11 +54,7 @@ PAIR_OUTCOME_COLUMNS = (
     "post_scored",
     "prior_scored",
 )
-POOLED_PAIRING_COLUMNS = (
-    "platform",
-    "variant",
-    "metric",
-    "space",
+POOLED_PAIRING_STATS = (
     "n_rows",
     "n_delta_nonfinite",
     "n_near",
@@ -77,6 +73,7 @@ POOLED_PAIRING_COLUMNS = (
     "prior_only",
     "mcnemar_p",
 )
+POOLED_PAIRING_COLUMNS = ("platform", "variant", "metric", "space", *POOLED_PAIRING_STATS)
 
 
 def fisher_lower(rho: float, n: int) -> float:
@@ -397,7 +394,7 @@ def pooled_pairing(outcomes: pd.DataFrame, *, by: Sequence[str]) -> pd.DataFrame
     by_columns = tuple(by)
     output: list[dict[str, object]] = []
     for key, group in outcomes.groupby(list(by_columns), sort=False, dropna=False):
-        if len(by_columns) == 1:
+        if len(by_columns) == 1 and not isinstance(key, tuple):
             key = (key,)
         tail = group["tail"].astype(str).to_numpy()
         delta = group["delta_truth"].to_numpy(dtype=np.float64)
@@ -444,7 +441,7 @@ def pooled_pairing(outcomes: pd.DataFrame, *, by: Sequence[str]) -> pd.DataFrame
                 "mcnemar_p": mcnemar_exact(post_only, prior_only),
             }
         )
-    return pd.DataFrame(output, columns=[*by_columns, *POOLED_PAIRING_COLUMNS[len(by_columns) :]])
+    return pd.DataFrame(output, columns=[*by_columns, *POOLED_PAIRING_STATS])
 
 
 def _bootstrap_count(n_draws: int) -> int:

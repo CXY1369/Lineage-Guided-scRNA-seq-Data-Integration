@@ -867,10 +867,11 @@ def evaluate(
                     except ValueError:
                         pooled = None
                     else:
+                        outcomes["platform"] = platform
                         pooled = (
-                            vgates.pooled_pairing(outcomes, by=("variant", "metric", "space")).iloc[
-                                0
-                            ]
+                            vgates.pooled_pairing(
+                                outcomes, by=("platform", "variant", "metric", "space")
+                            ).iloc[0]
                             if not outcomes.empty
                             else None
                         )

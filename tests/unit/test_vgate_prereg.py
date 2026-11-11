@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 import lgi.vgate_prereg as prereg
+from lgi import vgates
 from lgi.simstudy import CONFIGS, PAIR_COLUMNS, REPLICATE_COLUMNS, Scenario, summarize
 from lgi.tables import write_tsv
 
@@ -692,3 +693,39 @@ def test_failure_cause_counts_are_disjoint() -> None:
     assert failure[
         ["cause_boot_ok", "cause_n_geometry", "cause_prior_only", "cause_other"]
     ].tolist() == [1, 1, 1, 1]
+
+
+def test_pairing_preserves_platform_and_twin_states() -> None:
+    """Check platform-keyed pairing output and generic pooled schemas (K18)."""
+    replicates, pairs, summary = _complete_tables(20)
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=20, seed=7, make_rng=np.random.default_rng
+    )
+    pairing = result["pairing"]
+    assert not pairing.columns.duplicated().any()
+    assert pairing["platform"].notna().all()
+    rules = result["rules"].loc[
+        (result["rules"]["section"] == "5.2")
+        & (result["rules"]["rule"].isin(("near", "far", "clock_baseline")))
+    ]
+    for _, row in result["twin_compare"].iterrows():
+        rule = rules.loc[
+            (rules["variant"] == row["variant"])
+            & (rules["unit"] == row["platform"])
+            & (rules["rule"] == row["rule"])
+        ].iloc[0]
+        assert row["state_correct"] == rule["state"]
+
+    selected = pairs.loc[
+        (pairs["pair"] == "P47_d0")
+        & (pairs["variant"] == "within")
+        & (pairs["metric"] == "noise_shrink")
+        & (pairs["space"] == "fixed4")
+        & (pairs["target"] == "s")
+    ]
+    outcomes = vgates.pair_outcomes(selected, near=prereg.NEAR, far=prereg.FAR)
+    one = vgates.pooled_pairing(outcomes, by=("pair",))
+    three = vgates.pooled_pairing(outcomes, by=("pair", "variant", "metric"))
+    assert list(one.columns) == ["pair", *vgates.POOLED_PAIRING_STATS]
+    assert list(three.columns) == ["pair", "variant", "metric", *vgates.POOLED_PAIRING_STATS]
+    assert not isinstance(one.iloc[0, 0], tuple)
