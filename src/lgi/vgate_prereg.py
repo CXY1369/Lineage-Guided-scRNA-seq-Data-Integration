@@ -230,6 +230,7 @@ def read_tables(input_dir: Path, prefix: str) -> dict[str, pd.DataFrame]:
                 "name",
                 "set",
                 "platform",
+                "pair_platform",
                 "counts_base",
                 "boot_method",
                 "s_interval",
