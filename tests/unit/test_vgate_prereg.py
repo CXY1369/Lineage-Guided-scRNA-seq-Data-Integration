@@ -18,6 +18,78 @@ from lgi.tables import write_tsv
 def test_constants_match_the_approved_preregistration() -> None:
     """Check the frozen sets, indices, and seeds (K1)."""
     assert prereg.SMOKE_SEED == 20261111
+    assert isinstance(prereg.STUDY_SEED, int)
+    assert prereg.STUDY_SEED != prereg.SMOKE_SEED
+    assert prereg.N_REP == 60
+    assert prereg.N_BOOT == 100
+    assert prereg.MIN_BOOT_OK == 50
+    assert prereg.N_DRAWS == 2000
+    assert prereg.SET_M == {
+        "nominal": 0,
+        "tintori_like": 27,
+        "cole_counts_L47": 30,
+        "cole_counts_L70": 31,
+        "cole_counts_L110": 32,
+    }
+    assert prereg.SET_THETA == {
+        "theta_0": 4,
+        "theta_10": 5,
+        "cole_counts_L70_theta10": 33,
+    }
+    assert prereg.SET_C == {"swap_0.5": 20, "shuffle": 21}
+    assert prereg.SET_P == {
+        "prior_shift_0.1": 23,
+        "prior_width_0.5": 24,
+        "prior_width_2": 25,
+        "prior_speed_true": 26,
+    }
+    assert prereg.SET_B == {
+        "L_half": 1,
+        "L_double": 2,
+        "L_200": 3,
+        "theta_60": 6,
+        "units_3": 7,
+        "units_10": 8,
+        "units_20": 9,
+        "curv_0": 10,
+        "curv_0.5": 11,
+        "window_0.1": 12,
+        "window_0.6": 13,
+        "drop_0.2": 14,
+        "nonprop": 15,
+        "counts": 16,
+        "counts_sigma_0.5": 17,
+        "counts_zi_0.2": 18,
+        "state_bias": 19,
+        "contaminate_0.2": 22,
+        "stress_counts_drop_curv": 28,
+        "stress_units3_contaminate": 29,
+    }
+    assert prereg.VARIANT_CONFIG == {"within": 8, "next_generation": 10}
+    assert prereg.V5_CONFIGS == {
+        ("within", "euclid"): 20,
+        ("next_generation", "euclid"): 21,
+        ("within", "zscore"): 22,
+        ("next_generation", "zscore"): 23,
+    }
+    assert prereg.FULL_CONFIGS == (0, 4)
+    assert prereg.PLATFORMS == {
+        "P47": (None, "cole_counts_L47"),
+        "P70": (70.0, "cole_counts_L70"),
+        "P110": (110.0, "cole_counts_L110"),
+    }
+    assert prereg.OFFSETS == (0.0, 0.10, 0.20, 0.25)
+    assert prereg.INFO_MIN == 0.3
+    assert prereg.COVER_MIN == (9, 10)
+    assert prereg.BIAS_MARGIN == 0.10
+    assert prereg.V5_MAX == 0.20
+    assert prereg.NEAR == 0.05
+    assert prereg.FAR == 0.25
+    assert prereg.RATE_NEAR_MIN == (9, 10)
+    assert prereg.RATE_FAR_MAX == (1, 5)
+    assert prereg.ROW_FLOOR == 20
+    assert prereg.SCALE_RATIO_FLAG == 2.0
+    assert prereg.DELTA_BINS == (0.0, 0.025, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40, np.inf)
     all_indices = (
         set(prereg.SET_M.values())
         | set(prereg.SET_THETA.values())
@@ -26,9 +98,11 @@ def test_constants_match_the_approved_preregistration() -> None:
         | set(prereg.SET_B.values())
     )
     assert all_indices == set(range(34))
-    assert prereg.PAIR_INDEX["P47", 0.0] == 34
-    assert prereg.PAIR_INDEX["P70", 0.25] == 41
-    assert prereg.PAIR_INDEX["P110", 0.25] == 45
+    assert prereg.PAIR_INDEX == {
+        (platform, offset): 34 + platform_index * 4 + offset_index
+        for platform_index, platform in enumerate(prereg.PLATFORMS)
+        for offset_index, offset in enumerate(prereg.OFFSETS)
+    }
 
 
 def test_gate_state_prioritizes_failures() -> None:
@@ -90,6 +164,65 @@ def test_finite_information_matches_the_preregistered_bound() -> None:
         .iloc[0]
     )
     assert information["state"] == "fail"
+
+    def evaluate_information(bound: float, *, missing: bool = False) -> pd.Series:
+        """Evaluate one information row with a controlled finite-row count."""
+        rows = []
+        for replicate in range(60):
+            estimate = float(replicate + 0.01)
+            if replicate == 0:
+                estimate = 1.01
+            elif replicate == 1:
+                estimate = 0.01
+            rows.append(
+                _row(
+                    "nominal",
+                    replicate,
+                    8,
+                    "s",
+                    estimate=estimate,
+                )
+            )
+        if missing:
+            rows.pop()
+        summary = pd.DataFrame(
+            [
+                {
+                    "scenario": "nominal",
+                    "variant": "within",
+                    "metric": "noise_shrink",
+                    "space": "fixed4",
+                    "target": "s",
+                    "info_lower_pop": bound,
+                }
+            ]
+        )
+        result = prereg.evaluate(
+            pd.DataFrame(rows, columns=REPLICATE_COLUMNS),
+            pd.DataFrame(columns=PAIR_COLUMNS),
+            summary,
+            n_rep=60,
+            seed=7,
+            make_rng=np.random.default_rng,
+        )
+        return (
+            result["rules"]
+            .loc[
+                (result["rules"]["gate"] == "V1")
+                & (result["rules"]["rule"] == "information")
+                & (result["rules"]["unit"] == "nominal")
+                & (result["rules"]["variant"] == "within")
+            ]
+            .iloc[0]
+        )
+
+    assert evaluate_information(0.31)["state"] == "pass"
+    assert evaluate_information(0.30)["state"] == "fail"
+    assert evaluate_information(np.nan)["state"] == "fail"
+    incomplete_information = evaluate_information(0.5, missing=True)
+    assert incomplete_information["state"] == "insufficient"
+    assert incomplete_information["descriptive"]
+    assert np.isfinite(incomplete_information["value"])
 
 
 def _scenario(name: str, *, counts_base: str = "normal") -> Scenario:
@@ -181,12 +314,40 @@ def test_study_plan_assigns_streams_configs_and_cole_bases() -> None:
     assert len(plan) == 55
     singles = [item for item in plan if item.kind == "single"]
     assert len(singles) == 34
+    assert [item.index for item in singles] == list(range(34))
     assert all(item.stream_index == 0 for item in singles if item.index in prereg.SET_P.values())
+    assert all(
+        item.stream_index == item.index
+        for item in singles
+        if item.index not in prereg.SET_P.values()
+    )
+    assert [item.config_ids for item in singles if item.index in prereg.SET_M.values()] == [
+        (0, 4, 8, 10, 20, 21, 22, 23)
+    ] * len(prereg.SET_M)
+    assert all(
+        item.config_ids == (8, 10, 20, 21, 22, 23)
+        for item in singles
+        if item.index not in prereg.SET_M.values()
+    )
     for item in singles:
         expected = cole if item.scenario.counts_base == "cole" else None
         assert item.base_log_expr is expected or np.array_equal(item.base_log_expr, expected)
     pairs = [item for item in plan if item.kind == "pair"]
     assert len(pairs) == 21
+    expected_names = []
+    for offset in prereg.OFFSETS:
+        name = f"P47_d{round(100 * offset):d}"
+        expected_names.append(name)
+        if offset > 0:
+            expected_names.append(f"{name}_twin")
+    for platform in ("P70", "P110"):
+        for offset in prereg.OFFSETS:
+            name = f"{platform}_d{round(100 * offset):d}"
+            expected_names.append(name)
+            if offset > 0:
+                expected_names.append(f"{name}_twin")
+    assert [item.scenario.name for item in pairs] == expected_names
+    assert all(item.stream_index == item.index for item in pairs)
     assert all(item.config_ids == (8, 10) for item in pairs)
     assert all(item.base_log_expr_a is None for item in pairs)
     assert all(item.base_log_expr_b is cole for item in pairs)
@@ -309,6 +470,7 @@ def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
     assert prereg._state_coverage(54, 60) == "pass"
     assert prereg._state_coverage(53, 60) == "fail"
     assert prereg._pairing_state(pd.Series({"n_near": 20, "k_near": 18}), "near", 60) == "pass"
+    assert prereg._pairing_state(pd.Series({"n_near": 20, "k_near": 17}), "near", 60) == "fail"
     assert (
         prereg._pairing_state(
             pd.Series({"n_far": 20, "k_far_post": 4, "k_far_prior": 4}), "far", 60
@@ -321,6 +483,32 @@ def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
         )
         == "fail"
     )
+    assert (
+        prereg._pairing_state(
+            pd.Series({"n_far": 20, "k_far_post": 4, "k_far_prior": 4}),
+            "clock_baseline",
+            60,
+        )
+        == "fail"
+    )
+    replicates, pairs, summary = _complete_tables(20)
+    missing_truth = pairs.loc[
+        (pairs["pair"] == "P47_d0")
+        & (pairs["dataset"] == "B")
+        & (pairs["target"] == "s")
+        & (pairs["replicate"] == 0),
+        "truth_pop",
+    ].index
+    pairs.loc[missing_truth, "truth_pop"] = np.nan
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=20, seed=7, make_rng=np.random.default_rng
+    )
+    pairing_rules = result["rules"].loc[
+        (result["rules"]["section"] == "5.2")
+        & (result["rules"]["unit"] == "P47")
+        & (result["rules"]["variant"] == "within")
+    ]
+    assert pairing_rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
 
 
 def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
@@ -375,6 +563,46 @@ def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
     )
     assert insufficient["state"] == "pass"
     assert insufficient["detail"] == "information"
+
+    rows = []
+    for scenario, covered in (("swap_0.5", 17), ("shuffle", 20), ("nominal", 20)):
+        rows.extend(
+            _row(scenario, replicate, 8, "s", coverage=(replicate < covered, True, True))
+            for replicate in range(20)
+        )
+    summary = pd.DataFrame(
+        [
+            {
+                "scenario": scenario,
+                "variant": "within",
+                "metric": "noise_shrink",
+                "space": "fixed4",
+                "target": "s",
+                "info_lower_pop": 0.5,
+                "cover_boot_pop_all": covered / 20,
+            }
+            for scenario, covered in (("swap_0.5", 17), ("shuffle", 20), ("nominal", 20))
+        ]
+    )
+    result = prereg.evaluate(
+        pd.DataFrame(rows, columns=REPLICATE_COLUMNS),
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        summary,
+        n_rep=20,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    negative = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V7")
+            & (result["rules"]["unit"] == "swap_0.5")
+            & (result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
+    assert negative["state"] == "pass"
+    assert negative["detail"] == "coverage"
 
 
 def test_no_flip_compares_integer_coverage_decisions() -> None:
@@ -438,6 +666,27 @@ def test_no_flip_compares_integer_coverage_decisions() -> None:
     )
     assert second_rule["state"] == "fail"
     assert second_rule["detail"] == "pass→fail"
+    third = prereg.evaluate(
+        build_rows(3, 3),
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=20,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    third_rule = (
+        third["rules"]
+        .loc[
+            (third["rules"]["gate"] == "V8")
+            & (third["rules"]["rule"] == "no_flip")
+            & (third["rules"]["variant"] == "within")
+            & (third["rules"]["unit"] == "prior_shift_0.1")
+            & (third["rules"]["target"] == "s")
+        ]
+        .iloc[0]
+    )
+    assert third_rule["state"] == "pass"
+    assert third_rule["detail"] == "fail→fail"
 
 
 def test_bias_boundary_and_tolerance(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -498,12 +747,88 @@ def test_bias_boundary_and_tolerance(monkeypatch: pytest.MonkeyPatch) -> None:
         make_rng=np.random.default_rng,
     )
     assert (result["tolerance"]["tolerance"] == 0.0).all()
+    states = ("fail", "pass", "pass", "pass")
+    result = prereg.evaluate(
+        rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=1,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    assert (result["tolerance"]["tolerance"] == "none").all()
+    states = ("pass", "insufficient", "pass", "pass")
+    result = prereg.evaluate(
+        rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(),
+        n_rep=1,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    assert (result["tolerance"]["tolerance"] == 0.0).all()
 
 
 def test_bonett_labels_and_prior_stream_comparisons() -> None:
     """Check the descriptive information bound and prior-free stream comparison (K11/K12)."""
     assert prereg._bonett_lower(0.6, 60) == pytest.approx(0.389444894907824, abs=1e-12)
+    assert prereg._bonett_lower(0.52, 60) == pytest.approx(0.291077536538426, abs=1e-12)
     replicates, pairs, summary = _complete_tables()
+    label_replicates, label_pairs, _ = _complete_tables()
+    missing_tau = label_replicates.loc[
+        (label_replicates["scenario"] == "nominal")
+        & (label_replicates["variant"] == "within")
+        & (label_replicates["metric"] == "noise_shrink")
+        & (label_replicates["space"] == "fixed4")
+        & (label_replicates["target"] == "tau_start")
+        & (label_replicates["replicate"] == 0)
+    ].index
+    label_replicates = label_replicates.drop(missing_tau)
+    label_summary = pd.DataFrame(
+        [
+            {
+                "scenario": "nominal",
+                "variant": "within",
+                "metric": "noise_shrink",
+                "space": "fixed4",
+                "target": "tau_start",
+                "info_lower_pop": 0.5,
+            },
+            {
+                "scenario": "nominal",
+                "variant": "within",
+                "metric": "noise_shrink",
+                "space": "fixed4",
+                "target": "tau_end",
+                "info_lower_pop": np.nan,
+            },
+        ]
+    )
+    label_result = prereg.evaluate(
+        label_replicates,
+        label_pairs,
+        label_summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    labels = label_result["labels"]
+    assert labels.loc[labels["scenario"].isin(prereg.SET_THETA), "label"].all()
+    nominal_start = labels.loc[
+        (labels["scenario"] == "nominal")
+        & (labels["variant"] == "within")
+        & (labels["target"] == "tau_start")
+    ].iloc[0]
+    nominal_end = labels.loc[
+        (labels["scenario"] == "nominal")
+        & (labels["variant"] == "within")
+        & (labels["target"] == "tau_end")
+    ].iloc[0]
+    assert nominal_start["n_available"] == 2
+    assert nominal_start["info_lower_pop"] == 0.5
+    assert not nominal_start["label"]
+    assert np.isnan(nominal_end["info_lower_pop"])
+    assert nominal_end["label"]
     changed = replicates.copy()
     mask = (
         (changed["scenario"] == "prior_shift_0.1")
@@ -522,6 +847,34 @@ def test_bonett_labels_and_prior_stream_comparisons() -> None:
         & (result["paired_streams"]["column"] == "boot_lo")
     ]
     assert mismatches["n_mismatch"].tolist() == [1]
+    assert (
+        result["paired_streams"].loc[
+            result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal", "n_rows"
+        ]
+        == 54
+    ).all()
+    equal_nan = replicates.copy()
+    for scenario in ("prior_shift_0.1", "nominal"):
+        equal_nan.loc[
+            (equal_nan["scenario"] == scenario)
+            & (equal_nan["variant"] == "within")
+            & (equal_nan["metric"] == "noise_shrink")
+            & (equal_nan["space"] == "fixed4")
+            & (equal_nan["target"] == "s")
+            & (equal_nan["replicate"] == 0),
+            "boot_lo",
+        ] = np.nan
+    equal_result = prereg.evaluate(
+        equal_nan, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    assert (
+        equal_result["paired_streams"].loc[
+            (equal_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal")
+            & (equal_result["paired_streams"]["column"] == "boot_lo"),
+            "n_mismatch",
+        ]
+        == 0
+    ).all()
 
 
 def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
@@ -613,6 +966,31 @@ def test_missing_keys_are_insufficient_not_exceptions() -> None:
         .iloc[0]
         == "insufficient"
     )
+    pair_rules = result["rules"].loc[
+        (result["rules"]["section"] == "5.2")
+        & (result["rules"]["unit"] == "P47")
+        & (result["rules"]["variant"] == "within")
+    ]
+    assert pair_rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
+    empty_offset = pairs.copy()
+    empty_offset.loc[
+        (empty_offset["pair"] == "P47_d0") & (empty_offset["target"] == "s"), "estimate"
+    ] = np.nan
+    result = prereg.evaluate(
+        replicates, empty_offset, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    bias = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V1")
+            & (result["rules"]["rule"] == "bias_equivalence")
+            & (result["rules"]["unit"] == "P47")
+            & (result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
+    assert bias["state"] == "insufficient"
+    assert np.isnan(bias["value"])
 
 
 def test_tsv_round_trip_uses_replicate_coverage_counts(tmp_path: Path) -> None:
