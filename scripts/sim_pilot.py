@@ -56,6 +56,8 @@ def _scenarios(summary: pd.DataFrame) -> list[Scenario]:
         window_centre_spread=0.0,
         counts_base="normal",
         boot_method="pooled_sd",
+        min_boot_ok=2,
+        s_interval="tau_only",
     )
     changes: list[tuple[str, dict[str, object]]] = [
         ("nominal", {}),
@@ -140,6 +142,7 @@ if __name__ == "__main__":
                 scenario,
                 replicate,
                 data_rng=data_rng,
+                config_ids=range(20),
                 config_rngs=config_rngs,
                 n_boot=N_BOOT,
             )

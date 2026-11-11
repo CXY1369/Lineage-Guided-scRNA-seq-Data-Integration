@@ -10,14 +10,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lgi import landmarks, simstudy, simulate, subspace
+from lgi import landmarks, progress, simstudy, simulate, subspace
 from lgi.errors import EstimationError
 from lgi.landmarks import BootstrapResult, SegmentBootstrap
 from lgi.simstudy import (
     CONFIGS,
     INTERVAL_KINDS,
+    PAIR_COLUMNS,
     REPLICATE_COLUMNS,
     TARGETS,
+    PairScenario,
     Scenario,
     analysis_prior_interval,
     analyze_replicate,
@@ -28,6 +30,7 @@ from lgi.simstudy import (
     windows,
 )
 from lgi.subspace import Basis
+from lgi.vgates import fisher_lower
 
 
 def _base(**changes: Any) -> Scenario:
@@ -58,6 +61,8 @@ def _base(**changes: Any) -> Scenario:
         "window_centre_spread": 0.0,
         "counts_base": "normal",
         "boot_method": "pooled_sd",
+        "min_boot_ok": 2,
+        "s_interval": "tau_only",
     }
     values.update(changes)
     return Scenario(**values)
@@ -219,6 +224,11 @@ def test_summarize_matches_values_and_column_order() -> None:
         "cover_post_pop_mcse",
         "cover_prior_pop",
         "cover_prior_pop_mcse",
+        "info_spearman_pop",
+        "info_lower_pop",
+        "cover_boot_pop_all",
+        "cover_post_pop_all",
+        "cover_prior_pop_all",
     ]
     row = result.iloc[0]
     assert row["n_rep"] == 4
@@ -276,7 +286,12 @@ def test_low_noise_recovery() -> None:
         data_rng = np.random.default_rng(seed)
         config_rngs = [np.random.default_rng(100 + index) for index in range(20)]
         rows, _ = run_replicate(
-            scenario, seed, data_rng=data_rng, config_rngs=config_rngs, n_boot=20
+            scenario,
+            seed,
+            data_rng=data_rng,
+            config_ids=range(20),
+            config_rngs=config_rngs,
+            n_boot=20,
         )
         assert not rows["reason"].astype(bool).any()
         errors = np.abs(rows["estimate"].to_numpy() - rows["truth"].to_numpy())
@@ -290,6 +305,7 @@ def test_run_replicate_is_deterministic_and_configurations_are_independent() -> 
         scenario,
         3,
         data_rng=np.random.default_rng(7),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng(8 + index) for index in range(20)],
         n_boot=10,
     )
@@ -297,6 +313,7 @@ def test_run_replicate_is_deterministic_and_configurations_are_independent() -> 
         scenario,
         3,
         data_rng=np.random.default_rng(7),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng(8 + index) for index in range(20)],
         n_boot=10,
     )
@@ -342,6 +359,7 @@ def test_failed_replicate_is_recorded() -> None:
         _base(drop_prob=1.0),
         0,
         data_rng=np.random.default_rng(7),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng(8 + index) for index in range(20)],
         n_boot=5,
     )
@@ -492,10 +510,499 @@ def test_scenario_validation_covers_every_rule() -> None:
             _base(),
             variant="within",
             metric="euclid",
-            space="fixed4",
+            space="snr5",
             n_boot=1,
             rng=np.random.default_rng(8),
         )
+
+
+def test_scenario_validates_bootstrap_minimum_and_s_interval() -> None:
+    """Check the new bootstrap minimum and s-interval choices (S28)."""
+    for changes in (
+        {"min_boot_ok": 1},
+        {"min_boot_ok": 2.5},
+        {"min_boot_ok": True},
+        {"s_interval": "x"},
+    ):
+        with pytest.raises(ValueError):
+            _base(**changes)
+
+
+def test_bootstrap_values_respects_requested_minimum() -> None:
+    """Check bootstrap statistics are withheld below the requested minimum (S29)."""
+    below = simstudy._bootstrap_values(np.arange(49, dtype=np.float64), {}, 50)
+    assert below[0] == 49
+    assert all(np.isnan(value) for value in below[2:])
+    above = simstudy._bootstrap_values(np.arange(50, dtype=np.float64), {}, 50)
+    assert above[0] == 50
+    assert all(np.isfinite(value) for value in above[2:])
+
+
+def test_boot_geometry_minimum_controls_s_posterior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check s posterior gating uses both bootstrap success and geometry counts (S29b/S37)."""
+    base = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(base, rng=np.random.default_rng(7))
+    counts = {"tau": 49, "s": 49}
+
+    def fake_junction(*args: Any, **kwargs: Any) -> BootstrapResult:
+        """Return a controlled tau bootstrap vector."""
+        return BootstrapResult(np.linspace(0.4, 0.6, counts["tau"]), 0, {})
+
+    def fake_segment(*args: Any, **kwargs: Any) -> SegmentBootstrap:
+        """Return a controlled segment bootstrap vector."""
+        return SegmentBootstrap(
+            np.linspace(0.3, 0.7, counts["s"]),
+            np.linspace(0.4, 0.6, counts["s"]),
+            np.linspace(0.4, 0.6, counts["s"]),
+            0,
+            {},
+        )
+
+    monkeypatch.setattr(landmarks, "bootstrap_junction", fake_junction)
+    monkeypatch.setattr(landmarks, "bootstrap_segment_s", fake_segment)
+    interval_used = 49
+
+    def fake_interval(*args: Any, **kwargs: Any) -> tuple[float, float, int]:
+        """Return a controlled number of usable geometries."""
+        return 0.1, 0.2, interval_used
+
+    scenario = replace(base, min_boot_ok=50, s_interval="boot_geometry")
+    monkeypatch.setattr(landmarks, "s_interval_resampled", fake_interval)
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+    assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].isna().all()
+
+    counts["tau"] = 50
+    counts["s"] = 49
+    interval_used = 50
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert np.isnan(rows.iloc[2]["n_geometry"])
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+    assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].isna().all()
+    counts["s"] = 50
+    interval_used = 50
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2]["n_geometry"] == 50
+    assert rows.iloc[2]["post_reason"] == ""
+    assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].notna().all()
+
+
+def test_run_replicate_selects_config_ids_and_validates_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check selected configuration order, generator pairing, and validation (S30)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    original = simstudy.analyze_replicate
+    seen: list[Any] = []
+
+    def spy(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Record the selected configuration's generator."""
+        seen.append((kwargs["variant"], kwargs["metric"], kwargs["space"], kwargs["rng"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(simstudy, "analyze_replicate", spy)
+    generators = [np.random.default_rng(1), np.random.default_rng(2)]
+    rows, _ = run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng(3),
+        config_ids=(10, 8),
+        config_rngs=generators,
+        n_boot=1,
+    )
+    assert len(rows) == 6
+    assert tuple(rows.loc[::3, "space"]) == (CONFIGS[10][2], CONFIGS[8][2])
+    assert seen[0][3] is generators[0]
+    assert seen[1][3] is generators[1]
+    for bad_ids, bad_generators in (
+        ((10, 10), generators),
+        ((24,), [generators[0]]),
+        ((10, 8), None),
+    ):
+        with pytest.raises(ValueError):
+            run_replicate(
+                scenario,
+                0,
+                data_rng=np.random.default_rng(3),
+                config_ids=bad_ids,
+                config_rngs=bad_generators,
+                n_boot=1,
+            )
+    with pytest.raises(ValueError):
+        run_replicate(
+            scenario,
+            0,
+            data_rng=np.random.default_rng(3),
+            config_ids=(10, 8),
+            config_rngs=[generators[0]],
+            n_boot=1,
+        )
+
+
+def test_s_interval_n_used_controls_geometry_posterior(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check n_geometry is retained and independently gates the s posterior (S37)."""
+    base = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    scenario = replace(base, min_boot_ok=50, s_interval="boot_geometry")
+    rep = simulate_replicate(base, rng=np.random.default_rng(7))
+    values = np.linspace(0.3, 0.7, 100)
+    monkeypatch.setattr(
+        landmarks, "bootstrap_junction", lambda *args, **kwargs: BootstrapResult(values, 0, {})
+    )
+    monkeypatch.setattr(
+        landmarks,
+        "bootstrap_segment_s",
+        lambda *args, **kwargs: SegmentBootstrap(values, values, values, 0, {}),
+    )
+    used = 49
+
+    def fake_interval(*args: Any, **kwargs: Any) -> tuple[float, float, int]:
+        """Return a finite interval with the controlled geometry count."""
+        return 0.1, 0.2, used
+
+    monkeypatch.setattr(landmarks, "s_interval_resampled", fake_interval)
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2]["n_geometry"] == 49
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+    assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].isna().all()
+    used = 50
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2]["n_geometry"] == 50
+    assert rows.iloc[2]["post_reason"] == ""
+    assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].notna().all()
+
+
+def test_analyze_replicate_accepts_only_configured_metric_spaces() -> None:
+    """Check the four V5 configurations and triple validation (S31)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    for config_id in (20, 23):
+        variant, metric, space = CONFIGS[config_id]
+        rows = analyze_replicate(
+            rep,
+            scenario,
+            variant=variant,
+            metric=metric,
+            space=space,
+            n_boot=1,
+            rng=np.random.default_rng(8),
+        )
+        assert len(rows) == 3
+    with pytest.raises(ValueError, match="configuration"):
+        analyze_replicate(
+            rep,
+            scenario,
+            variant="within",
+            metric="euclid",
+            space="snr5",
+            n_boot=1,
+            rng=np.random.default_rng(8),
+        )
+
+
+def test_boot_geometry_calls_resampled_intervals_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check full and subspace geometry calls and the tau-only fallback (S32)."""
+    base = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(base, rng=np.random.default_rng(7))
+    original = landmarks.s_interval_resampled
+    calls: list[tuple[tuple[landmarks.SegmentGeometry, ...], Any, Any]] = []
+
+    def spy(geometries: Any, start_post: Any, end_post: Any) -> tuple[float, float, int]:
+        """Record geometry calls and delegate."""
+        calls.append((geometries, start_post, end_post))
+        return original(geometries, start_post, end_post)
+
+    monkeypatch.setattr(landmarks, "s_interval_resampled", spy)
+    scenario = replace(base, s_interval="boot_geometry")
+    for space in ("full", "fixed4"):
+        calls.clear()
+        rows = analyze_replicate(
+            rep,
+            scenario,
+            variant="within",
+            metric="noise_shrink",
+            space=space,
+            n_boot=3,
+            rng=np.random.default_rng(8),
+        )
+        assert len(calls) == 2
+        assert calls[0][1] is calls[0][2]
+        assert calls[1][0] is calls[0][0]
+        for posterior, row in ((calls[1][1], rows.iloc[0]), (calls[1][2], rows.iloc[1])):
+            assert posterior.q025 == pytest.approx(row["post_lo"], abs=1e-12)
+            assert posterior.q975 == pytest.approx(row["post_hi"], abs=1e-12)
+        assert calls[0][1].q025 == pytest.approx(rows.iloc[0]["prior_lo"], abs=1e-12)
+        assert calls[0][1].q975 == pytest.approx(rows.iloc[0]["prior_hi"], abs=1e-12)
+        expected_prior = original(*calls[0])
+        expected_post = original(*calls[1])
+        assert rows.iloc[2]["prior_lo"] == pytest.approx(expected_prior[0], abs=1e-12)
+        assert rows.iloc[2]["prior_hi"] == pytest.approx(expected_prior[1], abs=1e-12)
+        assert rows.iloc[2]["post_lo"] == pytest.approx(expected_post[0], abs=1e-12)
+        assert rows.iloc[2]["post_hi"] == pytest.approx(expected_post[1], abs=1e-12)
+        assert rows.iloc[2]["n_geometry"] == expected_post[2]
+    calls.clear()
+    tau_only = analyze_replicate(
+        rep,
+        base,
+        variant="within",
+        metric="noise_shrink",
+        space="full",
+        n_boot=3,
+        rng=np.random.default_rng(8),
+    )
+    assert len(calls) == 0
+    assert np.isnan(tau_only.iloc[2]["n_geometry"])
+
+
+def test_subspace_bootstrap_collects_geometry_in_bootstrap_basis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check stored subspace geometry uses the resampled basis and query (S33)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    rep = simulate_replicate(scenario, rng=np.random.default_rng(7))
+    original = landmarks.resample_units
+    captured: list[list[np.ndarray]] = []
+
+    def duplicate_r0(
+        unit_arrays: list[np.ndarray], *, rng: np.random.Generator, strata: object = None
+    ) -> list[np.ndarray]:
+        """Duplicate one local r0 position and drop another."""
+        result = original(unit_arrays, rng=rng, strata=strata)
+        result[1] = result[1].copy()
+        result[1][0] = result[1][1]
+        captured.append([index.copy() for index in result])
+        return result
+
+    monkeypatch.setattr(landmarks, "resample_units", duplicate_r0)
+    analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=1,
+        rng=np.random.default_rng(8),
+    )
+    estimate = progress.metric_variance(rep.X, rep.obs["label"].to_numpy(), "noise", shrink=True)
+    Z = progress.whiten(rep.X, estimate.var)
+    labels = rep.obs["label"].to_numpy()
+    nodes = list(rep.lineage)
+    node_rows = [np.flatnonzero(labels == node) for node in nodes]
+    rows_b = np.concatenate(
+        [node_rows[index][positions] for index, positions in enumerate(captured[0])]
+    )
+    Zb = Z[rows_b]
+    labels_b = labels[rows_b]
+    basis_b = subspace.centroid_basis(Zb, labels_b, nodes, rule="fixed", value=4)
+    expected_query = (Zb[labels_b == "r0"] @ basis_b.V).mean(axis=0)
+    point_basis = subspace.centroid_basis(Z, labels, nodes, rule="fixed", value=4)
+    point_query = (Z[labels == "r0"] @ point_basis.V).mean(axis=0)
+    assert np.linalg.norm(expected_query - point_query) > 1e-6
+
+    # The tau-only path does not expose the interval call, so request geometry mode
+    # only after the point check; the stored geometry is the same bootstrap object.
+    scenario = replace(scenario, s_interval="boot_geometry", min_boot_ok=2)
+    captured_geometry: list[tuple[landmarks.SegmentGeometry, ...]] = []
+
+    def capture_interval(
+        geometries: tuple[landmarks.SegmentGeometry, ...], *args: Any
+    ) -> tuple[float, float, int]:
+        """Capture the stored geometry without changing the interval result."""
+        captured_geometry.append(geometries)
+        return 0.1, 0.2, len(geometries)
+
+    monkeypatch.setattr(landmarks, "s_interval_resampled", capture_interval)
+    analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_shrink",
+        space="fixed4",
+        n_boot=2,
+        rng=np.random.default_rng(8),
+    )
+    assert len(captured_geometry) == 2
+    np.testing.assert_allclose(captured_geometry[0][0].query, expected_query, rtol=1e-12, atol=0)
+
+
+def test_simulate_pair_shares_trajectory_and_draws_centres_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check paired sampling shares biology but keeps independent datasets (S34/S34b)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20, window_centre_spread=0.1)
+    b_scenario = replace(scenario, name="test_b", window_centre_spread=0.05, prior_shift=0.1)
+    pair = PairScenario("pair", scenario, b_scenario, 0.1)
+    trajectory_calls: list[Any] = []
+    dataset_calls: list[tuple[np.ndarray, Any]] = []
+    original_trajectory = simulate.simulate_trajectory
+    original_dataset = simstudy._simulate_dataset
+
+    def trajectory_spy(*args: Any, **kwargs: Any) -> Any:
+        """Record the one trajectory call."""
+        result = original_trajectory(*args, **kwargs)
+        trajectory_calls.append(result)
+        return result
+
+    def dataset_spy(*args: Any, **kwargs: Any) -> Any:
+        """Record centres and the shared trajectory."""
+        dataset_calls.append((args[3].copy(), args[2], args[0]))
+        return original_dataset(*args, **kwargs)
+
+    monkeypatch.setattr(simulate, "simulate_trajectory", trajectory_spy)
+    monkeypatch.setattr(simstudy, "_simulate_dataset", dataset_spy)
+    first, second = simstudy.simulate_pair(pair, rng=np.random.default_rng(13))
+    assert len(trajectory_calls) == 1
+    assert first.lineage is second.lineage
+    assert len(dataset_calls) == 2
+    assert dataset_calls[0][1] is dataset_calls[1][1]
+    assert dataset_calls[0][2] is scenario
+    assert dataset_calls[1][2] is b_scenario
+    assert all(0.4 <= first.calibration[f"centre_g{i}"] <= 0.6 for i in range(4))
+    assert all(0.55 <= second.calibration[f"centre_g{i}"] <= 0.65 for i in range(4))
+    assert not np.array_equal(first.X, second.X)
+
+    rng = np.random.default_rng(13)
+    lineage = simulate.binary_lineage([simstudy.CYCLE_MINUTES] * simstudy.N_GENERATIONS)
+    centres_a = simstudy._draw_centres(scenario, rng)
+    centres_b = simstudy._draw_centres(b_scenario, rng) + pair.offset
+    np.testing.assert_array_equal([second.calibration[f"centre_g{i}"] for i in range(4)], centres_b)
+    trajectory = simulate.simulate_trajectory(
+        lineage,
+        scenario.n_genes,
+        segment_length=scenario.segment_length,
+        divergence_deg=scenario.divergence_deg,
+        curvature=scenario.curvature,
+        rng=rng,
+    )
+    expected_a = original_dataset(
+        scenario, lineage, trajectory, centres_a, rng=rng, base_log_expr=None
+    )
+    expected_b = original_dataset(
+        b_scenario, lineage, trajectory, centres_b, rng=rng, base_log_expr=None
+    )
+    np.testing.assert_array_equal(first.X, expected_a.X)
+    np.testing.assert_array_equal(second.X, expected_b.X)
+
+
+def test_run_pair_replicate_validates_generators_and_forwards_each_side(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check pair configuration streams, validation order, and Cole-base errors (S34c/S35)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    b_scenario = replace(scenario, name="test_b", prior_shift=0.1)
+    pair = PairScenario("pair", scenario, b_scenario, 0.0)
+    calls: list[Any] = []
+    simulated: list[Any] = []
+    original_simulate_pair = simstudy.simulate_pair
+
+    def simulate_spy(*args: Any, **kwargs: Any) -> Any:
+        """Record the two simulated replicates."""
+        result = original_simulate_pair(*args, **kwargs)
+        simulated.append(result)
+        return result
+
+    def fake_analyze(*args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Record replicate, scenario and generator; return valid-shaped failure rows."""
+        calls.append((args[0], args[1], kwargs["rng"]))
+        return simstudy._failure_rows(args[0], kwargs["variant"], kwargs["metric"], kwargs["space"])
+
+    monkeypatch.setattr(simstudy, "simulate_pair", simulate_spy)
+    monkeypatch.setattr(simstudy, "analyze_replicate", fake_analyze)
+    generators_a = [np.random.default_rng(1), np.random.default_rng(2)]
+    generators_b = [np.random.default_rng(3), np.random.default_rng(4)]
+    result = simstudy.run_pair_replicate(
+        pair,
+        0,
+        data_rng=np.random.default_rng(5),
+        config_ids=(10, 8),
+        config_rngs_a=generators_a,
+        config_rngs_b=generators_b,
+        n_boot=1,
+    )
+    assert tuple(result.columns) == PAIR_COLUMNS
+    rep_a, rep_b = simulated[0]
+    assert [call[2] for call in calls] == [*generators_a, *generators_b]
+    assert all(
+        call[0] is rep for call, rep in zip(calls, (rep_a, rep_a, rep_b, rep_b), strict=True)
+    )
+    assert all(
+        call[1] is chosen
+        for call, chosen in zip(calls, (scenario, scenario, b_scenario, b_scenario), strict=True)
+    )
+    assert result["scenario"].tolist() == ["test"] * 6 + ["test_b"] * 6
+    assert result["dataset"].tolist()[:6] == ["A"] * 6
+    assert result["dataset"].tolist()[6:] == ["B"] * 6
+
+    original_pair = simstudy.simulate_pair
+    monkeypatch.setattr(simstudy, "simulate_pair", lambda *args, **kwargs: pytest.fail("simulated"))
+    for bad_ids, a_generators, b_generators in (
+        ((True, 8), generators_a, generators_b),
+        ((8, 8), generators_a, generators_b),
+        ((8, 10), generators_a, [generators_b[0]]),
+        ((8, 10), generators_a, None),
+    ):
+        with pytest.raises(ValueError):
+            simstudy.run_pair_replicate(
+                pair,
+                0,
+                data_rng=np.random.default_rng(5),
+                config_ids=bad_ids,
+                config_rngs_a=a_generators,
+                config_rngs_b=b_generators,
+                n_boot=1,
+            )
+    monkeypatch.setattr(simstudy, "simulate_pair", original_pair)
+    cole = _base(n_genes=20, segment_length=1000.0, platform="counts", counts_base="cole")
+    cole_pair = PairScenario("cole", scenario, cole, 0.0)
+    with pytest.raises(ValueError, match="base_log_expr"):
+        simstudy.simulate_pair(cole_pair, rng=np.random.default_rng(5))
+    with pytest.raises(ValueError):
+        PairScenario("bad", scenario, replace(scenario, segment_length=31.0), 0.0)
+    with pytest.raises(ValueError):
+        PairScenario("bad", scenario, scenario, np.inf)
+    with pytest.raises(ValueError):
+        PairScenario("bad", scenario, scenario, 0.5)
 
 
 def test_constant_bootstrap_is_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -721,7 +1228,7 @@ def test_summary_information_is_exact_for_small_nonconstant_values() -> None:
 
 def test_bootstrap_values_reports_sd_and_mad_scale() -> None:
     """Check the standard deviation and 1.4826-MAD bootstrap summaries (S22)."""
-    result = simstudy._bootstrap_values(np.array([0.1, 0.2, 0.2, 0.4, 1.0]), {})
+    result = simstudy._bootstrap_values(np.array([0.1, 0.2, 0.2, 0.4, 1.0]), {}, 2)
     assert result[0] == 5
     assert result[2] == pytest.approx(0.363318042491699, abs=1e-15)
     assert result[3] == pytest.approx(0.14826, abs=1e-15)
@@ -830,7 +1337,8 @@ def test_summary_scale_ratio_and_population_coverage() -> None:
         assert covered[f"cover_{kind}"] == pytest.approx(1.0, abs=1e-12)
         assert covered[f"cover_{kind}_pop"] == pytest.approx(0.2, abs=1e-12)
         assert covered[f"cover_{kind}_pop_mcse"] == pytest.approx(0.1788854381999832, abs=1e-12)
-    assert list(summarize(rows).columns[-6:]) == [
+    columns = list(summarize(rows).columns)
+    assert columns[-11:-5] == [
         "cover_boot_pop",
         "cover_boot_pop_mcse",
         "cover_post_pop",
@@ -838,6 +1346,36 @@ def test_summary_scale_ratio_and_population_coverage() -> None:
         "cover_prior_pop",
         "cover_prior_pop_mcse",
     ]
+    assert columns[-5:] == [
+        "info_spearman_pop",
+        "info_lower_pop",
+        "cover_boot_pop_all",
+        "cover_post_pop_all",
+        "cover_prior_pop_all",
+    ]
+
+
+def test_summary_population_information_and_all_coverage() -> None:
+    """Check population information and coverage with failures included (S36)."""
+    rows = _summary_rows([0.3, 0.4, 0.5, 0.6, 0.8], [0.3, 0.4, 0.5, 0.6, 0.8])
+    rows["truth_pop"] = [0.3, 0.35, 0.5, 0.5, 0.1]
+    for kind, (lo, hi) in {
+        "boot": ([0.1, 0.2, np.nan, 0.4, 0.0], [0.5, 0.3, np.nan, 0.9, 0.2]),
+        "post": ([0.1, 0.2, np.nan, 0.4, 0.0], [0.5, 0.3, np.nan, 0.9, 0.2]),
+        "prior": ([0.1, 0.2, np.nan, 0.4, 0.0], [0.5, 0.3, np.nan, 0.9, 0.2]),
+    }.items():
+        rows[f"{kind}_lo"] = lo
+        rows[f"{kind}_hi"] = hi
+    result = summarize(rows).iloc[0]
+    for kind in INTERVAL_KINDS:
+        assert result[f"cover_{kind}_pop_all"] == pytest.approx(0.6, abs=1e-12)
+        assert result[f"cover_{kind}_pop"] == pytest.approx(0.75, abs=1e-12)
+    assert result["info_lower_pop"] == pytest.approx(
+        fisher_lower(result["info_spearman_pop"], 5), abs=1e-12
+    )
+    small = _summary_rows([0.1, 0.2, 0.4], [0.1, 0.3, 0.2])
+    small["truth_pop"] = [0.1, 0.3, 0.2]
+    assert np.isnan(summarize(small).iloc[0]["info_lower_pop"])
 
 
 def test_varying_windows_and_analysis_prior_match_golden_values() -> None:
@@ -880,6 +1418,7 @@ def test_subspace_low_noise_recovery() -> None:
             scenario,
             seed,
             data_rng=np.random.default_rng(seed),
+            config_ids=range(20),
             config_rngs=[np.random.default_rng(100 + index) for index in range(20)],
             n_boot=20,
         )
@@ -1119,9 +1658,13 @@ def test_stratified_bootstraps_forward_stage_mapping(monkeypatch: pytest.MonkeyP
             original_units = np.asarray(units)
             drawn_units = original_units[selected]
             for stage in set(strata[str(unit)] for unit in original_units):
-                assert np.count_nonzero(
-                    [strata[str(unit)] == stage for unit in drawn_units]
-                ) == np.count_nonzero([strata[str(unit)] == stage for unit in original_units])
+                stage_units = sorted(
+                    {str(unit) for unit in original_units if strata[str(unit)] == stage}
+                )
+                assert sum(
+                    np.count_nonzero(drawn_units == unit) / np.count_nonzero(original_units == unit)
+                    for unit in stage_units
+                ) == len(stage_units)
 
     calls.clear()
     pooled = replace(scenario, boot_method="pooled_sd")
@@ -1310,6 +1853,7 @@ def test_cole_base_is_forwarded_and_validated(monkeypatch: pytest.MonkeyPatch) -
         scenario,
         0,
         data_rng=np.random.default_rng([0, 0, 0, 20261108]),
+        config_ids=range(20),
         config_rngs=[np.random.default_rng([0, 0, 1 + c, 20261108]) for c in range(20)],
         n_boot=2,
         base_log_expr=vector,
