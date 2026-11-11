@@ -891,7 +891,7 @@ def evaluate(
                             name: _pairing_state(pooled, name, n_rep)
                             for name in ("near", "far", "clock_baseline")
                         }
-                        if pooled["n_delta_nonfinite"] > 0:
+                        if pooled["n_delta_nonfinite"] > 0 or pooled["n_rows"] != 4 * n_rep:
                             states = dict.fromkeys(states, "insufficient")
                         pairing_value = pooled.to_dict()
                         pairing_value.update({"set": set_name, "scope": scope})
@@ -926,7 +926,7 @@ def evaluate(
                             name: _pairing_state(pooled, name, n_rep)
                             for name in ("near", "far", "clock_baseline")
                         }
-                        if pooled["n_delta_nonfinite"] > 0:
+                        if pooled["n_delta_nonfinite"] > 0 or pooled["n_rows"] != 4 * n_rep:
                             rule_states = dict.fromkeys(rule_states, "insufficient")
                         for pairing_rule in ("near", "far", "clock_baseline"):
                             rules.append(

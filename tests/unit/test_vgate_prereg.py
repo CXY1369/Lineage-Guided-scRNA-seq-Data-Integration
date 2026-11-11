@@ -1107,3 +1107,24 @@ def test_pairing_preserves_platform_and_twin_states() -> None:
     assert list(one.columns) == ["pair", *vgates.POOLED_PAIRING_STATS]
     assert list(three.columns) == ["pair", "variant", "metric", *vgates.POOLED_PAIRING_STATS]
     assert not isinstance(one.iloc[0, 0], tuple)
+
+
+def test_pairing_requires_all_offset_rows() -> None:
+    """Require four complete offset grids before deciding §5.2 (K19)."""
+    replicates, pairs, summary = _complete_tables(20)
+    missing = (
+        (pairs["pair"] == "P47_d10")
+        & (pairs["replicate"] == 0)
+        & (pairs["dataset"].isin(("A", "B")))
+        & (pairs["target"] == "s")
+    )
+    incomplete = pairs.loc[~missing].copy()
+    result = prereg.evaluate(
+        replicates, incomplete, summary, n_rep=20, seed=7, make_rng=np.random.default_rng
+    )
+    rules = result["rules"].loc[
+        (result["rules"]["section"] == "5.2")
+        & (result["rules"]["unit"] == "P47")
+        & (result["rules"]["variant"] == "within")
+    ]
+    assert rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
