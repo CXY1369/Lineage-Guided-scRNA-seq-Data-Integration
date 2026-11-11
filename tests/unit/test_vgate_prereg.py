@@ -1128,3 +1128,45 @@ def test_pairing_requires_all_offset_rows() -> None:
         & (result["rules"]["variant"] == "within")
     ]
     assert rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
+
+
+def test_paired_streams_counts_missing_keys_and_twin_columns() -> None:
+    """Compare the full expected key union and twin A columns (K20)."""
+    replicates, pairs, summary = _complete_tables(3)
+    missing = replicates.loc[
+        (replicates["scenario"] == "prior_shift_0.1")
+        & (replicates["replicate"] == 0)
+        & (replicates["target"] == "s")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "noise_shrink")
+        & (replicates["space"] == "fixed4")
+    ].index
+    missing_result = prereg.evaluate(
+        replicates.drop(missing), pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    missing_stream = missing_result["paired_streams"].loc[
+        missing_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal"
+    ]
+    assert (missing_stream["n_mismatch"] == 1).all()
+
+    changed = pairs.copy()
+    twin_a = changed.loc[
+        (changed["pair"] == "P47_d10_twin")
+        & (changed["dataset"] == "A")
+        & (changed["replicate"] == 0)
+        & (changed["target"] == "s")
+        & (changed["variant"] == "within")
+    ].index
+    changed.loc[twin_a, "post_lo"] += 1.0
+    changed.loc[twin_a, "scenario"] = "changed_scenario"
+    twin_result = prereg.evaluate(
+        replicates, changed, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    twin_stream = twin_result["paired_streams"].loc[
+        (twin_result["paired_streams"]["comparison"] == "P47_d10_twin_vs_P47_d10")
+        & (twin_result["paired_streams"]["dataset"] == "A")
+    ]
+    post_lo = twin_stream.loc[twin_stream["column"] == "post_lo", "n_mismatch"]
+    scenario = twin_stream.loc[twin_stream["column"] == "scenario"]
+    assert post_lo.tolist() == [1]
+    assert scenario.empty

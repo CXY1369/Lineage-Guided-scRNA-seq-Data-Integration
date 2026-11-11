@@ -1217,31 +1217,26 @@ def evaluate(
         comparison: str,
         dataset: str,
         keys: Sequence[str],
+        columns: Sequence[str],
     ) -> list[dict[str, object]]:
-        """Compare the preregistered prior-free columns on an inner key join."""
-        columns = (
-            "truth",
-            "truth_pop",
-            "oracle",
-            "estimate",
-            "reason",
-            "k",
-            "boot_ok",
-            "boot_failures",
-            "boot_sd",
-            "boot_scale",
-            "boot_lo",
-            "boot_hi",
-        )
+        """Compare expected keys and requested columns, treating missing keys as mismatches."""
         left_indexed = left.set_index(list(keys))
         right_indexed = right.set_index(list(keys))
-        common = left_indexed.index.intersection(right_indexed.index)
+        expected_configurations = {key[1:] for key in left_indexed.index}
+        expected = [
+            key
+            for key in left_indexed.index.union(right_indexed.index, sort=False)
+            if key[1:] in expected_configurations
+        ]
         output = []
         for column in columns:
             mismatches = 0
-            for value_left, value_right in zip(
-                left_indexed.loc[common, column], right_indexed.loc[common, column], strict=True
-            ):
+            for key in expected:
+                if key not in left_indexed.index or key not in right_indexed.index:
+                    mismatches += 1
+                    continue
+                value_left = left_indexed.loc[key, column]
+                value_right = right_indexed.loc[key, column]
                 if isinstance(value_left, str) or isinstance(value_right, str):
                     equal = value_left == value_right
                 else:
@@ -1254,7 +1249,7 @@ def evaluate(
                     "comparison": comparison,
                     "dataset": dataset,
                     "column": column,
-                    "n_rows": len(common),
+                    "n_rows": len(expected),
                     "n_mismatch": mismatches,
                 }
             )
@@ -1262,11 +1257,32 @@ def evaluate(
 
     paired_streams: list[dict[str, object]] = []
     compare_columns = ["replicate", "variant", "metric", "space", "target"]
+    prior_free_columns = (
+        "truth",
+        "truth_pop",
+        "oracle",
+        "estimate",
+        "reason",
+        "k",
+        "boot_ok",
+        "boot_failures",
+        "boot_sd",
+        "boot_scale",
+        "boot_lo",
+        "boot_hi",
+    )
     for scenario in SET_P:
         left = reps.loc[reps["scenario"] == scenario]
         right = reps.loc[reps["scenario"] == "nominal"]
         paired_streams.extend(
-            compare_streams(left, right, f"{scenario}_vs_nominal", "", compare_columns)
+            compare_streams(
+                left,
+                right,
+                f"{scenario}_vs_nominal",
+                "",
+                compare_columns,
+                prior_free_columns,
+            )
         )
     for platform in PLATFORMS:
         for offset in OFFSETS[1:]:
@@ -1286,6 +1302,11 @@ def evaluate(
                         f"{twin_name}_vs_{pair_name}",
                         dataset,
                         compare_columns,
+                        [
+                            column
+                            for column in left.columns
+                            if column not in {"pair", "scenario", *compare_columns}
+                        ],
                     )
                 )
 
