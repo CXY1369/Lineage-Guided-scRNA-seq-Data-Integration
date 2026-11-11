@@ -1318,11 +1318,15 @@ def evaluate(
                         f"{twin_name}_vs_{pair_name}",
                         dataset,
                         compare_columns,
-                        [
-                            column
-                            for column in left.columns
-                            if column not in {"pair", "scenario", *compare_columns}
-                        ],
+                        (
+                            [
+                                column
+                                for column in left.columns
+                                if column not in {"pair", "scenario", *compare_columns}
+                            ]
+                            if dataset == "A"
+                            else prior_free_columns
+                        ),
                     )
                 )
 
