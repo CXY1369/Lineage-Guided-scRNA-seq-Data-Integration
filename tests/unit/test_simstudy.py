@@ -711,6 +711,59 @@ def test_s_interval_n_used_controls_geometry_posterior(monkeypatch: pytest.Monke
     assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].notna().all()
 
 
+def test_s_interval_geometry_counts_are_tracked_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check distinct prior and posterior geometry counts (S38, R2)."""
+    base = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    scenario = replace(base, min_boot_ok=50, s_interval="boot_geometry")
+    rep = simulate_replicate(base, rng=np.random.default_rng(7))
+    values = np.linspace(0.3, 0.7, 100)
+    monkeypatch.setattr(
+        landmarks,
+        "bootstrap_junction",
+        lambda *args, **kwargs: BootstrapResult(values, 0, {}),
+    )
+    monkeypatch.setattr(
+        landmarks,
+        "bootstrap_segment_s",
+        lambda *args, **kwargs: SegmentBootstrap(values, values, values, 0, {}),
+    )
+    counts = iter((50, 49))
+
+    def fake_interval(*args: Any, **kwargs: Any) -> tuple[float, float, int]:
+        """Return a different geometry count for each s interval call."""
+        return 0.1, 0.2, next(counts)
+
+    monkeypatch.setattr(landmarks, "s_interval_resampled", fake_interval)
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2][["prior_lo", "prior_hi"]].notna().all()
+    assert rows.iloc[2][["post_lo", "post_hi"]].isna().all()
+    assert rows.iloc[2]["n_geometry"] == 49
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+
+    counts = iter((49, 50))
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2][["prior_lo", "prior_hi"]].isna().all()
+    assert rows.iloc[2][["post_lo", "post_hi"]].notna().all()
+    assert rows.iloc[2]["n_geometry"] == 50
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+
+
 def test_analyze_replicate_accepts_only_configured_metric_spaces() -> None:
     """Check the four V5 configurations and triple validation (S31)."""
     scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
