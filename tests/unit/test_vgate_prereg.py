@@ -1346,9 +1346,19 @@ def test_failure_cause_counts_are_disjoint() -> None:
     rows.loc[1, "reason"] = "too_few_cells"
     rows.loc[5] = _row("nominal", 5, 8, "s", post_reason="")
     rows.loc[6] = _row("nominal", 6, 8, "s", post_reason="estimate_failed")
+    pair_row = _row("nominal", 0, 8, "s")
+    pair_row.update(
+        {
+            "pair": "P47_d0",
+            "dataset": "A",
+            "reason": "pair_reason",
+            "post_reason": "pair_post_reason",
+        }
+    )
+    pairs = pd.DataFrame([pair_row], columns=PAIR_COLUMNS)
     result = prereg.evaluate(
         rows,
-        pd.DataFrame(columns=PAIR_COLUMNS),
+        pairs,
         pd.DataFrame(),
         n_rep=5,
         seed=7,
@@ -1358,16 +1368,25 @@ def test_failure_cause_counts_are_disjoint() -> None:
     assert failure[
         ["cause_boot_ok", "cause_n_geometry", "cause_prior_only", "cause_other"]
     ].tolist() == [1, 1, 1, 2]
-    count_columns = list(result["failures"].columns[6:11])
+    count_columns = list(
+        result["failures"].columns[6 : result["failures"].columns.get_loc("boot_ok_min")]
+    )
     assert count_columns == [
         "post_reason=estimate_failed",
         "post_reason=insufficient_boot",
         "post_reason=none",
+        "post_reason=pair_post_reason",
         "reason=none",
+        "reason=pair_reason",
         "reason=too_few_cells",
     ]
-    assert failure[count_columns].tolist() == [1, 5, 1, 6, 1]
+    assert failure[count_columns].tolist() == [1, 5, 1, 0, 6, 0, 1]
     assert all(isinstance(value, (int, np.integer)) for value in failure[count_columns])
+    pair_failure = result["failures"].loc[result["failures"]["pair"] == "P47_d0"].iloc[0]
+    assert pair_failure["reason=pair_reason"] == 1
+    assert pair_failure["post_reason=pair_post_reason"] == 1
+    assert failure["reason=pair_reason"] == 0
+    assert failure["post_reason=pair_post_reason"] == 0
 
 
 def test_pairing_preserves_platform_and_twin_states() -> None:
@@ -1386,6 +1405,7 @@ def test_pairing_preserves_platform_and_twin_states() -> None:
         replicates, pairs, summary, n_rep=20, seed=7, make_rng=np.random.default_rng
     )
     pairing = result["pairing"]
+    pairing_bins = result["pairing_bins"]
     assert not pairing.columns.duplicated().any()
     assert pairing["platform"].notna().all()
     rules = result["rules"].loc[
@@ -1399,6 +1419,48 @@ def test_pairing_preserves_platform_and_twin_states() -> None:
             & (rules["rule"] == row["rule"])
         ].iloc[0]
         assert row["state_correct"] == rule["state"]
+        state_column = f"state_{row['rule'].replace('clock_baseline', 'baseline')}"
+        twin_state = pairing.loc[
+            (pairing["platform"] == row["platform"])
+            & (pairing["variant"] == row["variant"])
+            & (pairing["set"] == "twin")
+            & (pairing["scope"] == "pooled"),
+            state_column,
+        ].iloc[0]
+        assert row["state_twin"] == twin_state
+
+    for set_name in ("correct", "twin"):
+        for platform in prereg.PLATFORMS:
+            correct_names = [f"{platform}_d{round(100 * offset):d}" for offset in prereg.OFFSETS]
+            names = (
+                correct_names
+                if set_name == "correct"
+                else [correct_names[0], *(f"{name}_twin" for name in correct_names[1:])]
+            )
+            for variant in ("within", "next_generation"):
+                selected = pairs.loc[
+                    pairs["pair"].isin(names)
+                    & (pairs["variant"] == variant)
+                    & (pairs["metric"] == "noise_shrink")
+                    & (pairs["space"] == "fixed4")
+                    & (pairs["target"] == "s")
+                ]
+                expected = vgates.pooled_pairing(
+                    vgates.pair_outcomes(selected, near=prereg.NEAR, far=prereg.FAR).assign(
+                        platform=platform
+                    ),
+                    by=("platform", "variant", "metric", "space"),
+                ).iloc[0]
+                observed = pairing.loc[
+                    (pairing["platform"] == platform)
+                    & (pairing["variant"] == variant)
+                    & (pairing["set"] == set_name)
+                    & (pairing["scope"] == "pooled")
+                ].iloc[0]
+                for column in vgates.POOLED_PAIRING_STATS:
+                    assert np.isclose(
+                        observed[column], expected[column], rtol=0, atol=0, equal_nan=True
+                    )
 
     for offset in (0.10, 0.20, 0.25):
         scope = f"offset_{offset:.2f}"
@@ -1429,6 +1491,14 @@ def test_pairing_preserves_platform_and_twin_states() -> None:
         for column in ("n_near", "k_near", "n_far", "k_far_post", "k_far_prior"):
             assert twin[column] == twin_pooled[column]
         assert twin["k_far_post"] != correct["k_far_post"]
+
+    zero_bin = pairing_bins.loc[
+        (pairing_bins["set"] == "correct")
+        & (pairing_bins["platform"] == "P47")
+        & (pairing_bins["variant"] == "within")
+        & (pairing_bins["bin"] == "(-0.001, 0.025]")
+    ].iloc[0]
+    assert zero_bin["n"] == 20
 
     selected = pairs.loc[
         (pairs["pair"] == "P47_d0")
