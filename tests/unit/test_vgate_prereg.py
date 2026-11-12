@@ -1004,6 +1004,28 @@ def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
     assert keys == expected
 
 
+def test_g1g2_bootstrap_key_indices_match_targets() -> None:
+    """Tie the g1/g2 bootstrap key index to its target label (K23)."""
+    replicates, pairs, summary = _complete_tables()
+    keys: list[list[int]] = []
+
+    def make_rng(key: list[int]):
+        keys.append(key.copy())
+        return np.random.default_rng(key)
+
+    result = prereg.evaluate(replicates, pairs, summary, n_rep=3, seed=7, make_rng=make_rng)
+    nominal = result["g1g2"].loc[result["g1g2"]["scenario"] == "nominal"]
+    observed = {
+        row.target: key[-1]
+        for row, key in zip(
+            nominal.itertuples(index=False),
+            [key for key in keys if key[0] == 9002 and key[2] == prereg.SET_M["nominal"]],
+            strict=True,
+        )
+    }
+    assert observed == {"s": 0, "tau_start": 1, "tau_end": 2}
+
+
 def test_evaluate_is_invariant_to_input_order() -> None:
     """Check canonical sorting before all preregistered calculations (K10)."""
     replicates, pairs, summary = _complete_tables()
@@ -1030,6 +1052,47 @@ def test_evaluate_is_invariant_to_input_order() -> None:
     )
     for name in first:
         pd.testing.assert_frame_equal(first[name], second[name])
+
+
+def test_v5_q90_boundary_is_inclusive() -> None:
+    """Check the inclusive V5 q90 boundary and its immediate failure (K22)."""
+    replicates, pairs, summary = _complete_tables()
+
+    def evaluate_differences(last: float) -> pd.Series:
+        changed = replicates.copy()
+        for replicate, difference in enumerate((0.0, 0.2, last)):
+            arm = (
+                (changed["scenario"] == "nominal")
+                & (changed["variant"] == "within")
+                & (changed["metric"] == "euclid")
+                & (changed["space"] == "fixed4")
+                & (changed["target"] == "s")
+                & (changed["replicate"] == replicate)
+            )
+            reference = (
+                (changed["scenario"] == "nominal")
+                & (changed["variant"] == "within")
+                & (changed["metric"] == "noise_shrink")
+                & (changed["space"] == "fixed4")
+                & (changed["target"] == "s")
+                & (changed["replicate"] == replicate)
+            )
+            changed.loc[reference, "estimate"] = 0.0
+            changed.loc[arm, "estimate"] = difference
+        result = prereg.evaluate(
+            changed, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+        )
+        return result["rules"].loc[
+            (result["rules"]["gate"] == "V5")
+            & (result["rules"]["unit"] == "nominal")
+            & (result["rules"]["variant"] == "within")
+            & (result["rules"]["metric"] == "euclid")
+        ].iloc[0]
+
+    inclusive = evaluate_differences(0.2)
+    assert inclusive["value"] == pytest.approx(0.2, abs=1e-12)
+    assert inclusive["state"] == "pass"
+    assert evaluate_differences(0.2001)["state"] == "fail"
 
 
 def test_missing_keys_are_insufficient_not_exceptions() -> None:
