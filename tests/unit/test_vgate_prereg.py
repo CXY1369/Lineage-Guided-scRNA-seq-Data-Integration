@@ -1338,3 +1338,47 @@ def test_g1g2_requires_all_replicates_but_keeps_description() -> None:
     assert row["n_available"] == 2
     assert row["state"] == "insufficient"
     assert np.isfinite(row["median_diff"])
+
+
+def test_truth_pop_is_required_for_information_and_metric_rules() -> None:
+    """Require finite population truth in K3 information and K24 metric rows."""
+    replicates, pairs, summary = _complete_tables(3)
+    information_missing = (
+        (replicates["scenario"] == "nominal")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "noise_shrink")
+        & (replicates["space"] == "fixed4")
+        & (replicates["target"] == "s")
+        & (replicates["replicate"] == 0)
+    )
+    metric_missing = (
+        (replicates["scenario"] == "nominal")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "euclid")
+        & (replicates["space"] == "fixed4")
+        & (replicates["target"] == "s")
+        & (replicates["replicate"] == 0)
+    )
+    replicates.loc[information_missing | metric_missing, "truth_pop"] = np.nan
+    result = prereg.evaluate(
+        replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    information = result["rules"].loc[
+        (result["rules"]["gate"] == "V1")
+        & (result["rules"]["rule"] == "information")
+        & (result["rules"]["unit"] == "nominal")
+        & (result["rules"]["variant"] == "within")
+    ].iloc[0]
+    assert information["state"] == "insufficient"
+    assert information["n_available"] == 2
+    metric = result["rules"].loc[
+        (result["rules"]["gate"] == "V5")
+        & (result["rules"]["rule"] == "metric_q90")
+        & (result["rules"]["unit"] == "nominal")
+        & (result["rules"]["variant"] == "within")
+        & (result["rules"]["metric"] == "euclid")
+    ].iloc[0]
+    assert metric["state"] == "insufficient"
+    assert metric["n_available"] == 2
+    assert np.isfinite(metric["value"])
+    assert metric["descriptive"]
