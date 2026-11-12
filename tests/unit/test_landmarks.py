@@ -893,24 +893,56 @@ def _random_geometries_for_a7(
     return geometries
 
 
+def _reference_s_interval_resampled(
+    geometries: list[SegmentGeometry],
+    start_post: landmarks.Posterior,
+    end_post: landmarks.Posterior,
+) -> tuple[float, float, int]:
+    """Reference the current unprojected geometry loop for L7."""
+    probabilities = (np.arange(99, dtype=np.float64) + 0.5) / 99
+    start_tau = posterior_quantiles(start_post, probabilities)
+    end_tau = posterior_quantiles(end_post, probabilities)
+    values = []
+    n_used = 0
+    for geometry in geometries:
+        start_points = geometry.start.mother_centroid + start_tau[:, None] * (
+            geometry.start.daughter_midpoint - geometry.start.mother_centroid
+        )
+        end_points = geometry.end.mother_centroid + end_tau[:, None] * (
+            geometry.end.daughter_midpoint - geometry.end.mother_centroid
+        )
+        directions = end_points[None, :, :] - start_points[:, None, :]
+        denominators = np.sum(directions * directions, axis=2)
+        if np.any(denominators == 0):
+            continue
+        points = geometry.query[None, None, :] - start_points[:, None, :]
+        values.append((np.sum(points * directions, axis=2) / denominators).ravel())
+        n_used += 1
+    quantiles = np.quantile(np.concatenate(values), [0.025, 0.975])
+    return float(quantiles[0]), float(quantiles[1]), n_used
+
+
 def test_s_interval_resampled_projected_golden_values() -> None:
     """Check projected full-space values against the A7 fixtures (L7)."""
     prior = tau_prior((0.35, 0.65), (0.35, 0.65))
     start_post = tau_posterior(prior, 0.45, 0.08)
     end_post = tau_posterior(prior, 0.55, 0.10)
-    expected = {
-        (1, 3, 5): (-0.5752873357702772, -0.40160898072600026, 3),
-        (2, 20, 50): (0.41157640854318256, 0.49731228419561446, 20),
-    }
-    for (seed, n, dimension), values in expected.items():
-        result = s_interval_resampled(
-            _random_geometries_for_a7(np.random.default_rng(seed), n, dimension),
-            start_post,
-            end_post,
-        )
-        assert result[0] == pytest.approx(values[0], rel=1e-12)
-        assert result[1] == pytest.approx(values[1], rel=1e-12)
-        assert result[2] == values[2]
+    cases = (
+        (1, 3, 5, (-0.5752873357702772, -0.40160898072600026, 3)),
+        (2, 20, 50, (0.41157640854318256, 0.49731228419561446, 20)),
+        (3, 10, 300, None),
+    )
+    for seed, n, dimension, expected in cases:
+        geometries = _random_geometries_for_a7(np.random.default_rng(seed), n, dimension)
+        result = s_interval_resampled(geometries, start_post, end_post)
+        reference = _reference_s_interval_resampled(geometries, start_post, end_post)
+        assert result[0] == pytest.approx(reference[0], rel=1e-12)
+        assert result[1] == pytest.approx(reference[1], rel=1e-12)
+        assert result[2] == reference[2]
+        if expected is not None:
+            assert result[0] == pytest.approx(expected[0], rel=1e-12)
+            assert result[1] == pytest.approx(expected[1], rel=1e-12)
+            assert result[2] == expected[2]
 
 
 def test_s_interval_resampled_keeps_low_dimensions_exact() -> None:
@@ -921,25 +953,7 @@ def test_s_interval_resampled_keeps_low_dimensions_exact() -> None:
     for seed, dimension in ((5, 2), (6, 4)):
         geometries = _random_geometries_for_a7(np.random.default_rng(seed), 30, dimension)
         result = s_interval_resampled(geometries, start_post, end_post)
-        reference_values = []
-        for geometry in geometries:
-            start_tau = posterior_quantiles(start_post, (np.arange(99) + 0.5) / 99)
-            end_tau = posterior_quantiles(end_post, (np.arange(99) + 0.5) / 99)
-            start_points = geometry.start.mother_centroid + start_tau[:, None] * (
-                geometry.start.daughter_midpoint - geometry.start.mother_centroid
-            )
-            end_points = geometry.end.mother_centroid + end_tau[:, None] * (
-                geometry.end.daughter_midpoint - geometry.end.mother_centroid
-            )
-            directions = end_points[None, :, :] - start_points[:, None, :]
-            denominators = np.sum(directions * directions, axis=2)
-            if np.any(denominators == 0):
-                continue
-            points = geometry.query[None, None, :] - start_points[:, None, :]
-            values = np.sum(points * directions, axis=2) / denominators
-            reference_values.append(values.ravel())
-        reference_quantiles = np.quantile(np.concatenate(reference_values), [0.025, 0.975])
-        reference = (float(reference_quantiles[0]), float(reference_quantiles[1]), len(geometries))
+        reference = _reference_s_interval_resampled(geometries, start_post, end_post)
         assert result == reference
 
 
