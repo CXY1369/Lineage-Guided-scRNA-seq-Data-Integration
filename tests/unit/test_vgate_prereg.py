@@ -1239,6 +1239,7 @@ def test_missing_keys_are_insufficient_not_exceptions() -> None:
     )
     assert bias["state"] == "insufficient"
     assert np.isnan(bias["value"])
+    assert not bias["descriptive"]
 
 
 def test_tsv_round_trip_uses_replicate_coverage_counts(tmp_path: Path) -> None:
