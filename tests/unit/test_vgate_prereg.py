@@ -1162,6 +1162,9 @@ def test_failure_cause_counts_are_disjoint() -> None:
         ],
         columns=REPLICATE_COLUMNS,
     )
+    rows.loc[1, "reason"] = "too_few_cells"
+    rows.loc[5] = _row("nominal", 5, 8, "s", post_reason="")
+    rows.loc[6] = _row("nominal", 6, 8, "s", post_reason="estimate_failed")
     result = prereg.evaluate(
         rows,
         pd.DataFrame(columns=PAIR_COLUMNS),
@@ -1174,6 +1177,16 @@ def test_failure_cause_counts_are_disjoint() -> None:
     assert failure[
         ["cause_boot_ok", "cause_n_geometry", "cause_prior_only", "cause_other"]
     ].tolist() == [1, 1, 1, 2]
+    count_columns = list(result["failures"].columns[6:11])
+    assert count_columns == [
+        "post_reason=estimate_failed",
+        "post_reason=insufficient_boot",
+        "post_reason=none",
+        "reason=none",
+        "reason=too_few_cells",
+    ]
+    assert failure[count_columns].tolist() == [1, 5, 1, 6, 1]
+    assert all(isinstance(value, (int, np.integer)) for value in failure[count_columns])
 
 
 def test_pairing_preserves_platform_and_twin_states() -> None:
