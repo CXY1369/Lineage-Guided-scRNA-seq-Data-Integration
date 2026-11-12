@@ -404,8 +404,8 @@ def _complete_pair_rows(rows: pd.DataFrame, n_rep: int) -> pd.DataFrame:
     for pair in _pair_names():
         for config_id in PAIR_CONFIGS:
             variant, metric, space = simstudy.CONFIGS[config_id]
-            for target in TARGET_ORDER:
-                for dataset in ("A", "B"):
+            for dataset in ("A", "B"):
+                for target in TARGET_ORDER:
                     for replicate in range(n_rep):
                         expected.append(
                             {
@@ -611,7 +611,7 @@ def _bias_result(
         if available == required and lo > -BIAS_MARGIN and hi < BIAS_MARGIN
         else ("insufficient" if available != required else "fail")
     )
-    return point, lo, hi, available, state, available != required
+    return point, lo, hi, available, state, _descriptive(state, point)
 
 
 def _pairing_state(row: pd.Series, rule: str, n_required: int) -> str:
@@ -832,9 +832,7 @@ def evaluate(
         for scenario in (*SET_M, *SET_THETA):
             group = _group_single(reps, scenario, main_config, "s")
             present = _group_single(raw_reps, scenario, main_config, "s")
-            covered, coverage = _checked_coverage(
-                summary_rows, group, present, "boot", n_rep
-            )
+            covered, coverage = _checked_coverage(summary_rows, group, present, "boot", n_rep)
             rules.append(
                 _rule(
                     "V1",
@@ -952,9 +950,7 @@ def evaluate(
             present = _group_single(raw_reps, scenario, main_config, "s")
             n_available, _, lower = _finite_info(group)
             lower = _summary_value(summary_rows, group, "info_lower_pop", lower)
-            covered, coverage = _checked_coverage(
-                summary_rows, group, present, "boot", n_rep
-            )
+            covered, coverage = _checked_coverage(summary_rows, group, present, "boot", n_rep)
             information_pass = n_available == n_rep and lower > INFO_MIN
             coverage_pass = COVER_MIN[1] * covered >= COVER_MIN[0] * n_rep
             information_passed = information_pass
@@ -990,9 +986,7 @@ def evaluate(
             for target in targets:
                 group = _group_single(reps, scenario, main_config, target)
                 present = _group_single(raw_reps, scenario, main_config, target)
-                covered, coverage = _checked_coverage(
-                    summary_rows, group, present, "post", n_rep
-                )
+                covered, coverage = _checked_coverage(summary_rows, group, present, "post", n_rep)
                 rules.append(
                     _rule(
                         "V8",
@@ -1013,9 +1007,7 @@ def evaluate(
             for target in ("tau_start", "tau_end"):
                 group = _group_single(reps, scenario, main_config, target)
                 present = _group_single(raw_reps, scenario, main_config, target)
-                covered, coverage = _checked_coverage(
-                    summary_rows, group, present, "post", n_rep
-                )
+                covered, coverage = _checked_coverage(summary_rows, group, present, "post", n_rep)
                 rules.append(
                     _rule(
                         "V8",
