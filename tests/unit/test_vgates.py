@@ -406,4 +406,6 @@ def test_bootstrap_statistics_are_stratified_and_keyed() -> None:
             [np.array([np.nan])], [np.array([0.0])], rng=np.random.default_rng(1)
         )
     with pytest.raises(ValueError):
+        bias_difference_bootstrap([np.array([])], [np.array([])], rng=np.random.default_rng(1))
+    with pytest.raises(ValueError):
         median_bootstrap(np.array([np.nan]), rng=np.random.default_rng(1))

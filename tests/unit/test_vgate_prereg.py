@@ -249,12 +249,16 @@ def test_finite_information_matches_the_preregistered_bound() -> None:
         seed=7,
         make_rng=np.random.default_rng,
     )
-    two_information = two_result["rules"].loc[
-        (two_result["rules"]["gate"] == "V1")
-        & (two_result["rules"]["rule"] == "information")
-        & (two_result["rules"]["unit"] == "nominal")
-        & (two_result["rules"]["variant"] == "within")
-    ].iloc[0]
+    two_information = (
+        two_result["rules"]
+        .loc[
+            (two_result["rules"]["gate"] == "V1")
+            & (two_result["rules"]["rule"] == "information")
+            & (two_result["rules"]["unit"] == "nominal")
+            & (two_result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
     assert two_information["n_available"] == 2
     assert np.isnan(two_information["value"])
     assert not two_information["descriptive"]
@@ -494,6 +498,41 @@ def test_complete_synthetic_tables_have_all_rules_and_order() -> None:
     }
     assert result["rules"].iloc[0]["section"] == "2.1"
     assert result["rules"].iloc[-1]["section"] == "5.3"
+    section_order = {
+        section: index
+        for index, section in enumerate(("2.1", "2.2", "2.3", "3", "4", "5.1", "5.2", "5.3"))
+    }
+    unit_order = {
+        unit: index
+        for index, unit in enumerate(
+            [
+                *prereg.SET_M,
+                *prereg.SET_THETA,
+                *prereg.SET_C,
+                *prereg.SET_P,
+                *prereg.SET_B,
+                *prereg.PLATFORMS,
+            ]
+        )
+    }
+    metric_order = {"": 0, "euclid": 1, "zscore": 2, "noise_shrink": 0}
+    target_order = {target: index for index, target in enumerate(("tau_start", "tau_end", "s"))}
+    rule_order = {"near": 0, "far": 1, "clock_baseline": 2}
+    expected_indices = sorted(
+        range(len(result["rules"])),
+        key=lambda index: (
+            section_order[result["rules"].iloc[index]["section"]],
+            0 if result["rules"].iloc[index]["variant"] == "within" else 1,
+            unit_order[result["rules"].iloc[index]["unit"]],
+            metric_order.get(result["rules"].iloc[index]["metric"], 0),
+            target_order.get(result["rules"].iloc[index]["target"], 0),
+            rule_order.get(result["rules"].iloc[index]["rule"], 0),
+        ),
+    )
+    pd.testing.assert_frame_equal(
+        result["rules"].reset_index(drop=True),
+        result["rules"].iloc[expected_indices].reset_index(drop=True),
+    )
 
 
 def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
@@ -554,17 +593,25 @@ def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
         seed=7,
         make_rng=np.random.default_rng,
     )
-    pooled = complete_result["pairing"].loc[
-        (complete_result["pairing"]["platform"] == "P47")
-        & (complete_result["pairing"]["variant"] == "within")
-        & (complete_result["pairing"]["set"] == "correct")
-        & (complete_result["pairing"]["scope"] == "pooled")
-    ].iloc[0]
-    rules = complete_result["rules"].loc[
-        (complete_result["rules"]["section"] == "5.2")
-        & (complete_result["rules"]["unit"] == "P47")
-        & (complete_result["rules"]["variant"] == "within")
-    ].set_index("rule")
+    pooled = (
+        complete_result["pairing"]
+        .loc[
+            (complete_result["pairing"]["platform"] == "P47")
+            & (complete_result["pairing"]["variant"] == "within")
+            & (complete_result["pairing"]["set"] == "correct")
+            & (complete_result["pairing"]["scope"] == "pooled")
+        ]
+        .iloc[0]
+    )
+    rules = (
+        complete_result["rules"]
+        .loc[
+            (complete_result["rules"]["section"] == "5.2")
+            & (complete_result["rules"]["unit"] == "P47")
+            & (complete_result["rules"]["variant"] == "within")
+        ]
+        .set_index("rule")
+    )
     assert rules.loc["near", "ci_lo"] == pytest.approx(pooled["near_cp_lo"])
     assert rules.loc["near", "ci_hi"] == pytest.approx(pooled["near_cp_hi"])
     assert rules.loc["far", "ci_lo"] == pytest.approx(pooled["far_cp_lo"])
@@ -952,7 +999,12 @@ def test_bonett_labels_and_prior_stream_comparisons() -> None:
         & (replicates["space"] == "fixed4")
     ].index
     missing_config_result = prereg.evaluate(
-        replicates.drop(missing_config), pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+        replicates.drop(missing_config),
+        pairs,
+        summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
     )
     missing_config_stream = missing_config_result["paired_streams"].loc[
         missing_config_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal"
@@ -1082,12 +1134,16 @@ def test_v5_q90_boundary_is_inclusive() -> None:
         result = prereg.evaluate(
             changed, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
         )
-        return result["rules"].loc[
-            (result["rules"]["gate"] == "V5")
-            & (result["rules"]["unit"] == "nominal")
-            & (result["rules"]["variant"] == "within")
-            & (result["rules"]["metric"] == "euclid")
-        ].iloc[0]
+        return (
+            result["rules"]
+            .loc[
+                (result["rules"]["gate"] == "V5")
+                & (result["rules"]["unit"] == "nominal")
+                & (result["rules"]["variant"] == "within")
+                & (result["rules"]["metric"] == "euclid")
+            ]
+            .iloc[0]
+        )
 
     inclusive = evaluate_differences(0.2)
     assert inclusive["value"] == pytest.approx(0.2, abs=1e-12)
@@ -1494,21 +1550,29 @@ def test_truth_pop_is_required_for_information_and_metric_rules() -> None:
     result = prereg.evaluate(
         replicates, pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
     )
-    information = result["rules"].loc[
-        (result["rules"]["gate"] == "V1")
-        & (result["rules"]["rule"] == "information")
-        & (result["rules"]["unit"] == "nominal")
-        & (result["rules"]["variant"] == "within")
-    ].iloc[0]
+    information = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V1")
+            & (result["rules"]["rule"] == "information")
+            & (result["rules"]["unit"] == "nominal")
+            & (result["rules"]["variant"] == "within")
+        ]
+        .iloc[0]
+    )
     assert information["state"] == "insufficient"
     assert information["n_available"] == 2
-    metric = result["rules"].loc[
-        (result["rules"]["gate"] == "V5")
-        & (result["rules"]["rule"] == "metric_q90")
-        & (result["rules"]["unit"] == "nominal")
-        & (result["rules"]["variant"] == "within")
-        & (result["rules"]["metric"] == "euclid")
-    ].iloc[0]
+    metric = (
+        result["rules"]
+        .loc[
+            (result["rules"]["gate"] == "V5")
+            & (result["rules"]["rule"] == "metric_q90")
+            & (result["rules"]["unit"] == "nominal")
+            & (result["rules"]["variant"] == "within")
+            & (result["rules"]["metric"] == "euclid")
+        ]
+        .iloc[0]
+    )
     assert metric["state"] == "insufficient"
     assert metric["n_available"] == 2
     assert np.isfinite(metric["value"])
