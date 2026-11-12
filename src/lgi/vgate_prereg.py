@@ -479,13 +479,17 @@ def _coverage(group: pd.DataFrame, kind: str, n_rep: int) -> tuple[int, float]:
 
 
 def _checked_coverage(
-    summary: pd.DataFrame, group: pd.DataFrame, kind: str, n_rep: int
+    summary: pd.DataFrame,
+    group: pd.DataFrame,
+    present: pd.DataFrame,
+    kind: str,
+    n_rep: int,
 ) -> tuple[int, float]:
     """Count row-level coverage and check the corresponding stored summary value."""
     count, coverage = _coverage(group, kind, n_rep)
     summary_value = _summary_value(summary, group, f"cover_{kind}_pop_all")
-    if np.isfinite(summary_value):
-        denominator = len(group)
+    if len(present) and np.isfinite(summary_value):
+        denominator = len(present)
         row_coverage = count / denominator if denominator else np.nan
         if not np.isfinite(row_coverage) or abs(row_coverage - summary_value) > 1e-9:
             raise ValueError(f"summary coverage disagrees for {kind}")
@@ -827,7 +831,10 @@ def evaluate(
             )
         for scenario in (*SET_M, *SET_THETA):
             group = _group_single(reps, scenario, main_config, "s")
-            covered, coverage = _checked_coverage(summary_rows, group, "boot", n_rep)
+            present = _group_single(raw_reps, scenario, main_config, "s")
+            covered, coverage = _checked_coverage(
+                summary_rows, group, present, "boot", n_rep
+            )
             rules.append(
                 _rule(
                     "V1",
@@ -840,7 +847,7 @@ def evaluate(
                     value=coverage,
                     threshold=COVER_MIN[0] / COVER_MIN[1],
                     n_required=n_rep,
-                    n_available=len(group),
+                    n_available=len(present),
                     state=_state_coverage(covered, n_rep),
                 )
             )
@@ -942,9 +949,12 @@ def evaluate(
                 )
         for scenario in SET_C:
             group = _group_single(reps, scenario, main_config, "s")
+            present = _group_single(raw_reps, scenario, main_config, "s")
             n_available, _, lower = _finite_info(group)
             lower = _summary_value(summary_rows, group, "info_lower_pop", lower)
-            covered, coverage = _checked_coverage(summary_rows, group, "boot", n_rep)
+            covered, coverage = _checked_coverage(
+                summary_rows, group, present, "boot", n_rep
+            )
             information_pass = n_available == n_rep and lower > INFO_MIN
             coverage_pass = COVER_MIN[1] * covered >= COVER_MIN[0] * n_rep
             information_passed = information_pass
@@ -979,7 +989,10 @@ def evaluate(
             targets = TARGET_ORDER
             for target in targets:
                 group = _group_single(reps, scenario, main_config, target)
-                covered, coverage = _checked_coverage(summary_rows, group, "post", n_rep)
+                present = _group_single(raw_reps, scenario, main_config, target)
+                covered, coverage = _checked_coverage(
+                    summary_rows, group, present, "post", n_rep
+                )
                 rules.append(
                     _rule(
                         "V8",
@@ -992,14 +1005,17 @@ def evaluate(
                         value=coverage,
                         threshold=COVER_MIN[0] / COVER_MIN[1],
                         n_required=n_rep,
-                        n_available=len(group),
+                        n_available=len(present),
                         state=_state_coverage(covered, n_rep),
                     )
                 )
         for scenario in SET_P:
             for target in ("tau_start", "tau_end"):
                 group = _group_single(reps, scenario, main_config, target)
-                covered, coverage = _checked_coverage(summary_rows, group, "post", n_rep)
+                present = _group_single(raw_reps, scenario, main_config, target)
+                covered, coverage = _checked_coverage(
+                    summary_rows, group, present, "post", n_rep
+                )
                 rules.append(
                     _rule(
                         "V8",
@@ -1012,7 +1028,7 @@ def evaluate(
                         value=coverage,
                         threshold=COVER_MIN[0] / COVER_MIN[1],
                         n_required=n_rep,
-                        n_available=len(group),
+                        n_available=len(present),
                         state=_state_coverage(covered, n_rep),
                     )
                 )
@@ -1150,8 +1166,14 @@ def evaluate(
             for target in TARGET_ORDER:
                 scenario_group = _group_single(reps, scenario, main_config, target)
                 nominal_group = _group_single(reps, "nominal", main_config, target)
-                scenario_covered, _ = _checked_coverage(summary_rows, scenario_group, "post", n_rep)
-                nominal_covered, _ = _checked_coverage(summary_rows, nominal_group, "post", n_rep)
+                scenario_present = _group_single(raw_reps, scenario, main_config, target)
+                nominal_present = _group_single(raw_reps, "nominal", main_config, target)
+                scenario_covered, _ = _checked_coverage(
+                    summary_rows, scenario_group, scenario_present, "post", n_rep
+                )
+                nominal_covered, _ = _checked_coverage(
+                    summary_rows, nominal_group, nominal_present, "post", n_rep
+                )
                 scenario_pass = COVER_MIN[1] * scenario_covered >= COVER_MIN[0] * n_rep
                 nominal_pass = COVER_MIN[1] * nominal_covered >= COVER_MIN[0] * n_rep
                 detail = (
@@ -1170,7 +1192,7 @@ def evaluate(
                         comparator=nominal_covered / n_rep,
                         threshold=COVER_MIN[0] / COVER_MIN[1],
                         n_required=n_rep,
-                        n_available=len(scenario_group),
+                        n_available=len(scenario_present),
                         state="pass" if scenario_pass == nominal_pass else "fail",
                         detail=detail,
                     )
@@ -1351,13 +1373,13 @@ def evaluate(
                             "target": target,
                             "role": role,
                             "cover_boot_pop_all": _checked_coverage(
-                                summary_rows, group, "boot", n_rep
+                                summary_rows, group, group, "boot", n_rep
                             )[1],
                             "cover_post_pop_all": _checked_coverage(
-                                summary_rows, group, "post", n_rep
+                                summary_rows, group, group, "post", n_rep
                             )[1],
                             "cover_prior_pop_all": _checked_coverage(
-                                summary_rows, group, "prior", n_rep
+                                summary_rows, group, group, "prior", n_rep
                             )[1],
                             "info_lower_pop": info,
                             "scale_ratio": scale,

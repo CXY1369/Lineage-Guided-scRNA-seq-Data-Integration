@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 import lgi.vgate_prereg as prereg
-from lgi import vgates
+from lgi import simstudy, vgates
 from lgi.simstudy import CONFIGS, PAIR_COLUMNS, REPLICATE_COLUMNS, Scenario, summarize
 from lgi.tables import write_tsv
 
@@ -1267,6 +1267,53 @@ def test_tsv_round_trip_uses_replicate_coverage_counts(tmp_path: Path) -> None:
     assert single["cover_boot_pop_all"] == pytest.approx(7 / 60)
     assert single["cover_post_pop_all"] == pytest.approx(8 / 60)
     assert single["cover_prior_pop_all"] == pytest.approx(10 / 60)
+
+
+def test_missing_present_row_uses_raw_coverage_denominator(tmp_path: Path) -> None:
+    """Keep raw-row coverage counts when completion fills a missing key (K25)."""
+    replicates, pairs, _ = _complete_tables(3)
+    missing = replicates.loc[
+        (replicates["scenario"] == "nominal")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "noise_shrink")
+        & (replicates["space"] == "fixed4")
+        & (replicates["target"] == "s")
+        & (replicates["replicate"] == 0)
+    ].index
+    replicates = replicates.drop(missing)
+    directory = tmp_path / "missing"
+    directory.mkdir()
+    write_tsv(pd.DataFrame(columns=["index"]), directory / "x_scenarios.tsv")
+    write_tsv(replicates, directory / "x_replicates.tsv")
+    write_tsv(simstudy.summarize(replicates), directory / "x_summary.tsv")
+    write_tsv(pairs, directory / "x_pairs.tsv")
+    tables = prereg.read_tables(directory, "x")
+    result = prereg.evaluate(
+        tables["replicates"],
+        tables["pairs"],
+        tables["summary"],
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    for rule_name in ("boot_coverage", "post_coverage"):
+        row = result["rules"].loc[
+            (result["rules"]["rule"] == rule_name)
+            & (result["rules"]["unit"] == "nominal")
+            & (result["rules"]["variant"] == "within")
+            & (result["rules"]["target"] == "s")
+        ].iloc[0]
+        assert row["n_available"] == 2
+        assert row["n_required"] == 3
+        assert row["value"] == pytest.approx(2 / 3)
+    no_flip = result["rules"].loc[
+        (result["rules"]["rule"] == "no_flip")
+        & (result["rules"]["unit"] == "prior_shift_0.1")
+        & (result["rules"]["variant"] == "within")
+        & (result["rules"]["target"] == "s")
+    ].iloc[0]
+    assert no_flip["n_available"] == 3
+    assert no_flip["comparator"] == pytest.approx(2 / 3)
 
 
 def test_failure_cause_counts_are_disjoint() -> None:
