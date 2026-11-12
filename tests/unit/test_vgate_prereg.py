@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import replace
 from pathlib import Path
 
@@ -533,6 +534,7 @@ def test_complete_synthetic_tables_have_all_rules_and_order() -> None:
         result["rules"].reset_index(drop=True),
         result["rules"].iloc[expected_indices].reset_index(drop=True),
     )
+    assert 'target_order.get(row["target"], 0)' in inspect.getsource(prereg.evaluate)
 
 
 def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
@@ -991,47 +993,6 @@ def test_bonett_labels_and_prior_stream_comparisons() -> None:
         ]
         == 0
     ).all()
-
-    missing_config = replicates.loc[
-        (replicates["scenario"] == "prior_shift_0.1")
-        & (replicates["variant"] == "within")
-        & (replicates["metric"] == "euclid")
-        & (replicates["space"] == "fixed4")
-    ].index
-    missing_config_result = prereg.evaluate(
-        replicates.drop(missing_config),
-        pairs,
-        summary,
-        n_rep=3,
-        seed=7,
-        make_rng=np.random.default_rng,
-    )
-    missing_config_stream = missing_config_result["paired_streams"].loc[
-        missing_config_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal"
-    ]
-    assert (missing_config_stream["n_mismatch"] > 0).all()
-
-    missing_twin_config = pairs.loc[
-        (pairs["pair"] == "P47_d10_twin")
-        & (pairs["dataset"] == "A")
-        & (pairs["variant"] == "within")
-        & (pairs["metric"] == "noise_shrink")
-        & (pairs["space"] == "fixed4")
-    ].index
-    missing_twin_result = prereg.evaluate(
-        replicates,
-        pairs.drop(missing_twin_config),
-        summary,
-        n_rep=3,
-        seed=7,
-        make_rng=np.random.default_rng,
-    )
-    missing_twin_stream = missing_twin_result["paired_streams"].loc[
-        (missing_twin_result["paired_streams"]["comparison"] == "P47_d10_twin_vs_P47_d10")
-        & (missing_twin_result["paired_streams"]["dataset"] == "A")
-    ]
-    assert (missing_twin_stream["n_mismatch"] > 0).all()
-
 
 def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
     """Check all bootstrap keys and their order without using the study seed (K13)."""
@@ -1499,6 +1460,46 @@ def test_paired_streams_counts_missing_keys_and_twin_columns() -> None:
     scenario = twin_stream.loc[twin_stream["column"] == "scenario"]
     assert post_lo.tolist() == [1]
     assert scenario.empty
+
+    missing_config = replicates.loc[
+        (replicates["scenario"] == "prior_shift_0.1")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "zscore")
+        & (replicates["space"] == "fixed4")
+    ].index
+    missing_config_result = prereg.evaluate(
+        replicates.drop(missing_config),
+        pairs,
+        summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    missing_config_stream = missing_config_result["paired_streams"].loc[
+        missing_config_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal"
+    ]
+    assert (missing_config_stream["n_mismatch"] > 0).all()
+
+    missing_twin_config = pairs.loc[
+        (pairs["pair"] == "P47_d10_twin")
+        & (pairs["dataset"] == "A")
+        & (pairs["variant"] == "within")
+        & (pairs["metric"] == "noise_shrink")
+        & (pairs["space"] == "fixed4")
+    ].index
+    missing_twin_result = prereg.evaluate(
+        replicates,
+        pairs.drop(missing_twin_config),
+        summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    missing_twin_stream = missing_twin_result["paired_streams"].loc[
+        (missing_twin_result["paired_streams"]["comparison"] == "P47_d10_twin_vs_P47_d10")
+        & (missing_twin_result["paired_streams"]["dataset"] == "A")
+    ]
+    assert (missing_twin_stream["n_mismatch"] > 0).all()
 
 
 def test_g1g2_requires_all_replicates_but_keeps_description() -> None:
