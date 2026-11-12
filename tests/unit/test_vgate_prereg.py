@@ -223,6 +223,38 @@ def test_finite_information_matches_the_preregistered_bound() -> None:
     assert incomplete_information["state"] == "insufficient"
     assert incomplete_information["descriptive"]
     assert np.isfinite(incomplete_information["value"])
+    two_rows = pd.DataFrame(
+        [_row("nominal", replicate, 8, "s") for replicate in range(2)],
+        columns=REPLICATE_COLUMNS,
+    )
+    two_result = prereg.evaluate(
+        two_rows,
+        pd.DataFrame(columns=PAIR_COLUMNS),
+        pd.DataFrame(
+            [
+                {
+                    "scenario": "nominal",
+                    "variant": "within",
+                    "metric": "noise_shrink",
+                    "space": "fixed4",
+                    "target": "s",
+                    "info_lower_pop": np.nan,
+                }
+            ]
+        ),
+        n_rep=60,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    two_information = two_result["rules"].loc[
+        (two_result["rules"]["gate"] == "V1")
+        & (two_result["rules"]["rule"] == "information")
+        & (two_result["rules"]["unit"] == "nominal")
+        & (two_result["rules"]["variant"] == "within")
+    ].iloc[0]
+    assert two_information["n_available"] == 2
+    assert np.isnan(two_information["value"])
+    assert not two_information["descriptive"]
 
 
 def _scenario(name: str, *, counts_base: str = "normal") -> Scenario:
