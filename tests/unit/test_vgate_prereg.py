@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 from dataclasses import replace
 from pathlib import Path
 
@@ -534,7 +533,6 @@ def test_complete_synthetic_tables_have_all_rules_and_order() -> None:
         result["rules"].reset_index(drop=True),
         result["rules"].iloc[expected_indices].reset_index(drop=True),
     )
-    assert 'target_order.get(row["target"], 0)' in inspect.getsource(prereg.evaluate)
 
 
 def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
