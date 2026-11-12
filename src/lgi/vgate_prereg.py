@@ -1366,13 +1366,16 @@ def evaluate(
                             "role": role,
                             "cover_boot_pop_all": _checked_coverage(
                                 summary_rows, group, group, "boot", n_rep
-                            )[1],
+                            )[0]
+                            / len(group),
                             "cover_post_pop_all": _checked_coverage(
                                 summary_rows, group, group, "post", n_rep
-                            )[1],
+                            )[0]
+                            / len(group),
                             "cover_prior_pop_all": _checked_coverage(
                                 summary_rows, group, group, "prior", n_rep
-                            )[1],
+                            )[0]
+                            / len(group),
                             "info_lower_pop": info,
                             "scale_ratio": scale,
                             "scale_ratio_flag": bool(

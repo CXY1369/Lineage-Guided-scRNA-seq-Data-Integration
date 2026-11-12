@@ -1340,6 +1340,26 @@ def test_missing_present_row_uses_raw_coverage_denominator(tmp_path: Path) -> No
     )
     assert no_flip["n_available"] == 3
     assert no_flip["comparator"] == pytest.approx(2 / 3)
+    single_mask = (
+        (result["single"]["scenario"] == "nominal")
+        & (result["single"]["variant"] == "within")
+        & (result["single"]["metric"] == "noise_shrink")
+        & (result["single"]["space"] == "fixed4")
+        & (result["single"]["target"] == "s")
+    )
+    summary_mask = (
+        (tables["summary"]["scenario"] == "nominal")
+        & (tables["summary"]["variant"] == "within")
+        & (tables["summary"]["metric"] == "noise_shrink")
+        & (tables["summary"]["space"] == "fixed4")
+        & (tables["summary"]["target"] == "s")
+    )
+    assert single_mask.sum() == 1
+    assert summary_mask.sum() == 1
+    single_row = result["single"].loc[single_mask].iloc[0]
+    summary_row = tables["summary"].loc[summary_mask].iloc[0]
+    for column in ("cover_boot_pop_all", "cover_post_pop_all", "cover_prior_pop_all"):
+        assert single_row[column] == pytest.approx(summary_row[column], abs=1e-12)
 
 
 def test_failure_cause_counts_are_disjoint() -> None:
