@@ -1104,6 +1104,23 @@ def test_missing_keys_are_insufficient_not_exceptions() -> None:
         & (result["pairing_bins"]["variant"] == "within")
     ]
     assert p47_bins.groupby("set", sort=False).size().to_dict() == {"correct": 9, "twin": 9}
+    observed_groups = list(
+        dict.fromkeys(
+            zip(
+                result["pairing_bins"]["set"],
+                result["pairing_bins"]["platform"],
+                result["pairing_bins"]["variant"],
+                strict=True,
+            )
+        )
+    )
+    expected_groups = [
+        (set_name, platform, variant)
+        for set_name in ("correct", "twin")
+        for platform in prereg.PLATFORMS
+        for variant in ("within", "next_generation")
+    ]
+    assert observed_groups == expected_groups
     empty_offset = pairs.copy()
     empty_offset.loc[
         (empty_offset["pair"] == "P47_d0") & (empty_offset["target"] == "s"), "estimate"
