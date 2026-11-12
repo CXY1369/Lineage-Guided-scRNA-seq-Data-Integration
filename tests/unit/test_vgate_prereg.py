@@ -1291,14 +1291,28 @@ def test_tsv_round_trip_uses_replicate_coverage_counts(tmp_path: Path) -> None:
 def test_missing_present_row_uses_raw_coverage_denominator(tmp_path: Path) -> None:
     """Keep raw-row coverage counts when completion fills a missing key (K25)."""
     replicates, pairs, _ = _complete_tables(3)
-    missing = replicates.loc[
-        (replicates["scenario"] == "nominal")
-        & (replicates["variant"] == "within")
-        & (replicates["metric"] == "noise_shrink")
-        & (replicates["space"] == "fixed4")
-        & (replicates["target"] == "s")
-        & (replicates["replicate"] == 0)
-    ].index
+    variant, metric, space = CONFIGS[8]
+
+    def missing_index(scenario: str, target: str) -> object:
+        """Select one row by its complete replicate key."""
+        matches = replicates.loc[
+            (replicates["scenario"] == scenario)
+            & (replicates["replicate"] == 0)
+            & (replicates["variant"] == variant)
+            & (replicates["metric"] == metric)
+            & (replicates["space"] == space)
+            & (replicates["target"] == target)
+        ]
+        assert len(matches) == 1
+        return matches.index[0]
+
+    missing = [
+        missing_index("nominal", "s"),
+        missing_index("prior_shift_0.1", "s"),
+        missing_index("prior_shift_0.1", "tau_start"),
+    ]
+    assert len(missing) == 3
+    assert len(set(missing)) == 3
     replicates = replicates.drop(missing)
     directory = tmp_path / "missing"
     directory.mkdir()
@@ -1329,17 +1343,33 @@ def test_missing_present_row_uses_raw_coverage_denominator(tmp_path: Path) -> No
         assert row["n_available"] == 2
         assert row["n_required"] == 3
         assert row["value"] == pytest.approx(2 / 3)
-    no_flip = (
-        result["rules"]
-        .loc[
-            (result["rules"]["rule"] == "no_flip")
-            & (result["rules"]["unit"] == "prior_shift_0.1")
-            & (result["rules"]["variant"] == "within")
-            & (result["rules"]["target"] == "s")
-        ]
-        .iloc[0]
+    post_mask = (
+        (result["rules"]["gate"] == "V8")
+        & (result["rules"]["section"] == "5.1")
+        & (result["rules"]["rule"] == "post_coverage")
+        & (result["rules"]["unit"] == "prior_shift_0.1")
+        & (result["rules"]["variant"] == "within")
+        & (result["rules"]["target"] == "tau_start")
+        & (result["rules"]["metric"] == "noise_shrink")
     )
-    assert no_flip["n_available"] == 3
+    assert post_mask.sum() == 1
+    post_row = result["rules"].loc[post_mask].iloc[0]
+    assert post_row["n_available"] == 2
+    assert post_row["n_required"] == 3
+    assert post_row["value"] == pytest.approx(2 / 3)
+    no_flip_mask = (
+        (result["rules"]["gate"] == "V8")
+        & (result["rules"]["section"] == "5.3")
+        & (result["rules"]["rule"] == "no_flip")
+        & (result["rules"]["unit"] == "prior_shift_0.1")
+        & (result["rules"]["variant"] == "within")
+        & (result["rules"]["target"] == "s")
+        & (result["rules"]["metric"] == "noise_shrink")
+    )
+    assert no_flip_mask.sum() == 1
+    no_flip = result["rules"].loc[no_flip_mask].iloc[0]
+    assert no_flip["n_available"] == 2
+    assert no_flip["value"] == pytest.approx(2 / 3)
     assert no_flip["comparator"] == pytest.approx(2 / 3)
     single_mask = (
         (result["single"]["scenario"] == "nominal")
