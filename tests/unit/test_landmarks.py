@@ -898,7 +898,7 @@ def _reference_s_interval_resampled(
     start_post: landmarks.Posterior,
     end_post: landmarks.Posterior,
 ) -> tuple[float, float, int]:
-    """Reference the current unprojected geometry loop for L7."""
+    """Return the current unprojected geometry-loop reference for L7."""
     probabilities = (np.arange(99, dtype=np.float64) + 0.5) / 99
     start_tau = posterior_quantiles(start_post, probabilities)
     end_tau = posterior_quantiles(end_post, probabilities)
