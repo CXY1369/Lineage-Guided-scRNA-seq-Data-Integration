@@ -994,6 +994,7 @@ def test_bonett_labels_and_prior_stream_comparisons() -> None:
         == 0
     ).all()
 
+
 def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
     """Check all bootstrap keys and their order without using the study seed (K13)."""
     replicates, pairs, summary = _complete_tables()
