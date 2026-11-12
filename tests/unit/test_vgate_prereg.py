@@ -510,6 +510,34 @@ def test_pairing_count_boundaries_and_nonfinite_truth() -> None:
     ]
     assert pairing_rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
 
+    complete_replicates, complete_pairs, complete_summary = _complete_tables(20)
+    complete_result = prereg.evaluate(
+        complete_replicates,
+        complete_pairs,
+        complete_summary,
+        n_rep=20,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    pooled = complete_result["pairing"].loc[
+        (complete_result["pairing"]["platform"] == "P47")
+        & (complete_result["pairing"]["variant"] == "within")
+        & (complete_result["pairing"]["set"] == "correct")
+        & (complete_result["pairing"]["scope"] == "pooled")
+    ].iloc[0]
+    rules = complete_result["rules"].loc[
+        (complete_result["rules"]["section"] == "5.2")
+        & (complete_result["rules"]["unit"] == "P47")
+        & (complete_result["rules"]["variant"] == "within")
+    ].set_index("rule")
+    assert rules.loc["near", "ci_lo"] == pytest.approx(pooled["near_cp_lo"])
+    assert rules.loc["near", "ci_hi"] == pytest.approx(pooled["near_cp_hi"])
+    assert rules.loc["far", "ci_lo"] == pytest.approx(pooled["far_cp_lo"])
+    assert rules.loc["far", "ci_hi"] == pytest.approx(pooled["far_cp_hi"])
+    assert np.isnan(rules.loc["clock_baseline", "ci_lo"])
+    assert np.isnan(rules.loc["clock_baseline", "ci_hi"])
+    assert np.isnan(rules.loc["clock_baseline", "threshold"])
+
 
 def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
     """Check negative-control and no-flip boundary decisions (K6/K7)."""
@@ -539,6 +567,9 @@ def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
     ]
     assert negative["state"].tolist() == ["fail", "fail"]
     assert negative["detail"].tolist() == ["neither", "neither"]
+    assert negative["comparator"].tolist() == [1.0, 1.0]
+    assert negative["ci_lo"].isna().all()
+    assert negative["ci_hi"].isna().all()
     incomplete = replicates.copy()
     incomplete.loc[
         (incomplete["scenario"] == "shuffle")
@@ -603,6 +634,9 @@ def test_negative_control_and_no_flip_rules_use_integer_counts() -> None:
     )
     assert negative["state"] == "pass"
     assert negative["detail"] == "coverage"
+    assert negative["comparator"] == pytest.approx(17 / 20)
+    assert np.isnan(negative["ci_lo"])
+    assert np.isnan(negative["ci_hi"])
 
 
 def test_no_flip_compares_integer_coverage_decisions() -> None:
