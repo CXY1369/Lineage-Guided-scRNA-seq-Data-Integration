@@ -950,9 +950,27 @@ def test_missing_keys_are_insufficient_not_exceptions() -> None:
         & (result["rules"]["unit"] == "nominal")
     ]
     assert (q90["state"] == "insufficient").all()
+    nominal_q90 = q90.loc[q90["metric"] == "euclid"].iloc[0]
+    assert np.isfinite(nominal_q90["value"])
+    assert nominal_q90["n_available"] == 2
+    assert nominal_q90["descriptive"]
+    metric_nominal = (
+        result["metric"]
+        .loc[
+            (result["metric"]["scenario"] == "nominal")
+            & (result["metric"]["variant"] == "within")
+            & (result["metric"]["metric"] == "euclid")
+            & (result["metric"]["target"] == "s")
+        ]
+        .iloc[0]
+    )
+    assert metric_nominal["n"] == 2
     missing_pair = pairs.drop(
         pairs.loc[
-            (pairs["pair"] == "P47_d0") & (pairs["dataset"] == "B") & (pairs["target"] == "s")
+            (pairs["pair"] == "P47_d10")
+            & (pairs["dataset"] == "B")
+            & (pairs["target"] == "s")
+            & (pairs["replicate"] == 0)
         ].index[0]
     )
     result = prereg.evaluate(
@@ -972,6 +990,16 @@ def test_missing_keys_are_insufficient_not_exceptions() -> None:
         & (result["rules"]["variant"] == "within")
     ]
     assert pair_rules["state"].tolist() == ["insufficient", "insufficient", "insufficient"]
+    assert pair_rules["descriptive"].tolist() == [True, True, True]
+    p47_pairing = result["pairing"].loc[
+        (result["pairing"]["platform"] == "P47") & (result["pairing"]["variant"] == "within")
+    ]
+    assert len(p47_pairing) == 10
+    p47_bins = result["pairing_bins"].loc[
+        (result["pairing_bins"]["platform"] == "P47")
+        & (result["pairing_bins"]["variant"] == "within")
+    ]
+    assert p47_bins.groupby("set", sort=False).size().to_dict() == {"correct": 9, "twin": 9}
     empty_offset = pairs.copy()
     empty_offset.loc[
         (empty_offset["pair"] == "P47_d0") & (empty_offset["target"] == "s"), "estimate"
@@ -1085,6 +1113,15 @@ def test_failure_cause_counts_are_disjoint() -> None:
 def test_pairing_preserves_platform_and_twin_states() -> None:
     """Check platform-keyed pairing output and generic pooled schemas (K18)."""
     replicates, pairs, summary = _complete_tables(20)
+    for offset in (0.10, 0.20, 0.25):
+        twin_mask = (
+            (pairs["pair"] == f"P47_d{round(100 * offset):d}_twin")
+            & (pairs["dataset"] == "B")
+            & (pairs["target"] == "s")
+        )
+        pairs.loc[twin_mask, "truth_pop"] = 0.5
+        pairs.loc[twin_mask, "post_lo"] = -1.0
+        pairs.loc[twin_mask, "post_hi"] = 1.0
     result = prereg.evaluate(
         replicates, pairs, summary, n_rep=20, seed=7, make_rng=np.random.default_rng
     )
@@ -1102,6 +1139,36 @@ def test_pairing_preserves_platform_and_twin_states() -> None:
             & (rules["rule"] == row["rule"])
         ].iloc[0]
         assert row["state_correct"] == rule["state"]
+
+    for offset in (0.10, 0.20, 0.25):
+        scope = f"offset_{offset:.2f}"
+        twin = pairing.loc[
+            (pairing["platform"] == "P47")
+            & (pairing["variant"] == "within")
+            & (pairing["set"] == "twin")
+            & (pairing["scope"] == scope)
+        ].iloc[0]
+        correct = pairing.loc[
+            (pairing["platform"] == "P47")
+            & (pairing["variant"] == "within")
+            & (pairing["set"] == "correct")
+            & (pairing["scope"] == scope)
+        ].iloc[0]
+        twin_rows = pairs.loc[
+            (pairs["pair"] == f"P47_d{round(100 * offset):d}_twin")
+            & (pairs["variant"] == "within")
+            & (pairs["metric"] == "noise_shrink")
+            & (pairs["space"] == "fixed4")
+            & (pairs["target"] == "s")
+        ]
+        twin_outcomes = vgates.pair_outcomes(twin_rows, near=prereg.NEAR, far=prereg.FAR)
+        twin_pooled = vgates.pooled_pairing(
+            twin_outcomes.assign(platform="P47"),
+            by=("platform", "variant", "metric", "space"),
+        ).iloc[0]
+        for column in ("n_near", "k_near", "n_far", "k_far_post", "k_far_prior"):
+            assert twin[column] == twin_pooled[column]
+        assert twin["k_far_post"] != correct["k_far_post"]
 
     selected = pairs.loc[
         (pairs["pair"] == "P47_d0")

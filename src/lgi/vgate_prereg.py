@@ -69,6 +69,9 @@ V5_CONFIGS = {
     ("within", "zscore"): 22,
     ("next_generation", "zscore"): 23,
 }
+SINGLE_CONFIGS_M = (0, 4, 8, 10, 20, 21, 22, 23)
+SINGLE_CONFIGS = (8, 10, 20, 21, 22, 23)
+PAIR_CONFIGS = (8, 10)
 FULL_CONFIGS = (0, 4)
 PLATFORMS = {
     "P47": (None, "cole_counts_L47"),
@@ -153,9 +156,7 @@ def study_plan(all_scenarios: Sequence[simstudy.Scenario], cole_base: np.ndarray
     plan: list[RunSpec] = []
     for index, scenario in enumerate(all_scenarios):
         frozen = _frozen(scenario)
-        config_ids = (
-            (0, 4, 8, 10, 20, 21, 22, 23) if index in SET_M.values() else (8, 10, 20, 21, 22, 23)
-        )
+        config_ids = SINGLE_CONFIGS_M if index in SET_M.values() else SINGLE_CONFIGS
         base_value = base if frozen.counts_base == "cole" else None
         plan.append(
             RunSpec(
@@ -189,7 +190,7 @@ def study_plan(all_scenarios: Sequence[simstudy.Scenario], cole_base: np.ndarray
                     pair,
                     platform,
                     offset,
-                    (8, 10),
+                    PAIR_CONFIGS,
                     None,
                     None,
                     base,
@@ -208,7 +209,7 @@ def study_plan(all_scenarios: Sequence[simstudy.Scenario], cole_base: np.ndarray
                         twin,
                         platform,
                         offset,
-                        (8, 10),
+                        PAIR_CONFIGS,
                         None,
                         None,
                         base,
@@ -325,6 +326,105 @@ def _group_single(
     return rows.loc[mask]
 
 
+def _complete_rows(
+    rows: pd.DataFrame, key_columns: Sequence[str], expected: Sequence[dict[str, object]]
+) -> pd.DataFrame:
+    """Complete an expected key grid with typed rows of missing values."""
+    key_columns = tuple(key_columns)
+    indexed = rows.set_index(list(key_columns), drop=False)
+    output: list[dict[str, object]] = []
+    for key_values in expected:
+        key = tuple(key_values[column] for column in key_columns)
+        if key in indexed.index:
+            row = indexed.loc[key]
+            if isinstance(row, pd.DataFrame):
+                raise ValueError(f"duplicate key {key!r}")
+            output.append(row.to_dict())
+            continue
+        row = {column: np.nan for column in rows.columns}
+        for column in key_columns:
+            row[column] = key_values[column]
+        for column in rows.columns:
+            if column in STRING_COLUMNS and column not in key_columns:
+                row[column] = ""
+        output.append(row)
+    completed = pd.DataFrame(output, columns=rows.columns)
+    for column in completed.columns:
+        if column in STRING_COLUMNS:
+            completed[column] = completed[column].astype(object)
+        elif column == "replicate":
+            completed[column] = completed[column].astype(np.int64)
+        else:
+            completed[column] = pd.to_numeric(completed[column]).astype(np.float64)
+    return completed
+
+
+def _complete_single_rows(rows: pd.DataFrame, n_rep: int) -> pd.DataFrame:
+    """Complete all single-run keys used by the preregistered rules."""
+    scenario_order = [*SET_M, *SET_THETA, *SET_C, *SET_P, *SET_B]
+    expected = []
+    for scenario in scenario_order:
+        config_ids = SINGLE_CONFIGS_M if scenario in SET_M else SINGLE_CONFIGS
+        for config_id in config_ids:
+            variant, metric, space = simstudy.CONFIGS[config_id]
+            for target in TARGET_ORDER:
+                for replicate in range(n_rep):
+                    expected.append(
+                        {
+                            "scenario": scenario,
+                            "replicate": replicate,
+                            "variant": variant,
+                            "metric": metric,
+                            "space": space,
+                            "target": target,
+                        }
+                    )
+    return _complete_rows(
+        rows,
+        ("scenario", "replicate", "variant", "metric", "space", "target"),
+        expected,
+    )
+
+
+def _pair_names() -> list[str]:
+    """Return all correct-prior and twin pair names in preregistration order."""
+    names = []
+    for platform in PLATFORMS:
+        for offset in OFFSETS:
+            pair_name = f"{platform}_d{round(100 * offset):d}"
+            names.append(pair_name)
+            if offset > 0:
+                names.append(f"{pair_name}_twin")
+    return names
+
+
+def _complete_pair_rows(rows: pd.DataFrame, n_rep: int) -> pd.DataFrame:
+    """Complete all pair keys used by the preregistered rules."""
+    expected = []
+    for pair in _pair_names():
+        for config_id in PAIR_CONFIGS:
+            variant, metric, space = simstudy.CONFIGS[config_id]
+            for target in TARGET_ORDER:
+                for dataset in ("A", "B"):
+                    for replicate in range(n_rep):
+                        expected.append(
+                            {
+                                "pair": pair,
+                                "dataset": dataset,
+                                "replicate": replicate,
+                                "variant": variant,
+                                "metric": metric,
+                                "space": space,
+                                "target": target,
+                            }
+                        )
+    return _complete_rows(
+        rows,
+        ("pair", "dataset", "replicate", "variant", "metric", "space", "target"),
+        expected,
+    )
+
+
 def _finite_info(group: pd.DataFrame) -> tuple[int, float, float]:
     """Return n, Spearman rho, and its Fisher lower bound for population truth."""
     if group.empty:
@@ -437,6 +537,11 @@ def _rule(
         "descriptive": descriptive,
         "detail": detail,
     }
+
+
+def _descriptive(state: str, value: float) -> bool:
+    """Return whether an insufficient rule has a finite descriptive value."""
+    return state == "insufficient" and bool(np.isfinite(value))
 
 
 def _pair_group(pairs: pd.DataFrame, names: Sequence[str], variant: str) -> pd.DataFrame:
@@ -557,7 +662,14 @@ def _bonett_lower(rho: float, n: int) -> float:
     return float(np.tanh(np.arctanh(rho) - vgates.Z975 * np.sqrt((1 + rho * rho / 2) / (n - 3))))
 
 
-def _failure_row(group: pd.DataFrame, *, pair: str = "", dataset: str = "") -> dict[str, object]:
+def _failure_row(
+    group: pd.DataFrame,
+    *,
+    pair: str = "",
+    dataset: str = "",
+    reason_levels: Sequence[str],
+    post_reason_levels: Sequence[str],
+) -> dict[str, object]:
     """Summarize failure reasons and causes for one canonical key group."""
     first = group.iloc[0]
     reason_values = group["reason"].astype(str)
@@ -572,10 +684,15 @@ def _failure_row(group: pd.DataFrame, *, pair: str = "", dataset: str = "") -> d
         "target": first["target"],
         "n_rows": len(group),
     }
-    for value in sorted(set(reason_values) | set(post_values)):
-        name = "none" if value == "" else value
-        row[f"reason={name}"] = int(np.count_nonzero(reason_values == value))
-        row[f"post_reason={name}"] = int(np.count_nonzero(post_values == value))
+    failure_columns = sorted(
+        [f"reason={'none' if value == '' else value}" for value in reason_levels]
+        + [f"post_reason={'none' if value == '' else value}" for value in post_reason_levels]
+    )
+    for column in failure_columns:
+        prefix, name = column.split("=", 1)
+        value = "" if name == "none" else name
+        values = reason_values if prefix == "reason" else post_values
+        row[column] = int(np.count_nonzero(values == value))
     row.update(
         {
             "boot_ok_min": float(group["boot_ok"].min()),
@@ -615,8 +732,10 @@ def evaluate(
     """Evaluate every rule and reported table of the approved preregistration."""
     if isinstance(n_rep, bool) or not isinstance(n_rep, (int, np.integer)) or n_rep < 1:
         raise ValueError("n_rep must be a positive integer")
-    reps = _canonical_replicates(replicates)
-    pair_rows = _canonical_pairs(pairs) if not pairs.empty else pairs.copy()
+    raw_reps = _canonical_replicates(replicates)
+    raw_pair_rows = _canonical_pairs(pairs) if not pairs.empty else pairs.copy()
+    reps = _complete_single_rows(raw_reps, n_rep)
+    pair_rows = _complete_pair_rows(raw_pair_rows, n_rep)
     summary_rows = summary.copy()
     rules: list[dict[str, object]] = []
     bias_offsets: list[dict[str, object]] = []
@@ -657,8 +776,6 @@ def evaluate(
                 for target in TARGET_ORDER:
                     reference = _group_single(reps, scenario, main_config, target)
                     arm = _group_single(reps, scenario, arm_config, target)
-                    if len(reference) != n_rep or len(arm) != n_rep:
-                        continue
                     metric_frames.append(
                         vgates.metric_differences(
                             pd.concat([reference, arm], ignore_index=True),
@@ -698,7 +815,14 @@ def evaluate(
                         if lower > INFO_MIN
                         else "fail"
                     ),
-                    descriptive=n_available < n_rep,
+                    descriptive=_descriptive(
+                        "insufficient"
+                        if n_available < n_rep
+                        else "pass"
+                        if lower > INFO_MIN
+                        else "fail",
+                        lower,
+                    ),
                 )
             )
         for scenario in (*SET_M, *SET_THETA):
@@ -770,8 +894,29 @@ def evaluate(
                     & (metric_frame["target"] == "s")
                 ]
                 if len(metric) == 1:
-                    n_available = int(metric.iloc[0]["n"])
                     q90 = float(metric.iloc[0]["q90_abs_diff"])
+                    reference = _group_single(
+                        reps,
+                        scenario,
+                        VARIANT_CONFIG[variant],
+                        "s",
+                    ).loc[:, ["replicate", "estimate", "truth_pop"]]
+                    arm = _group_single(
+                        reps,
+                        scenario,
+                        V5_CONFIGS[(variant, metric_name)],
+                        "s",
+                    ).loc[:, ["replicate", "estimate", "truth_pop"]]
+                    joined = reference.merge(arm, on="replicate", suffixes=("_reference", "_arm"))
+                    valid = np.ones(len(joined), dtype=bool)
+                    for column in (
+                        "estimate_reference",
+                        "truth_pop_reference",
+                        "estimate_arm",
+                        "truth_pop_arm",
+                    ):
+                        valid &= np.isfinite(joined[column].to_numpy(dtype=np.float64))
+                    n_available = int(np.count_nonzero(valid))
                 else:
                     n_available = 0
                     q90 = np.nan
@@ -792,7 +937,7 @@ def evaluate(
                         n_required=n_rep,
                         n_available=n_available,
                         state=state,
-                        descriptive=n_available < n_rep,
+                        descriptive=_descriptive(state, q90),
                     )
                 )
         for scenario in SET_C:
@@ -802,13 +947,13 @@ def evaluate(
             covered, coverage = _checked_coverage(summary_rows, group, "boot", n_rep)
             information_pass = n_available == n_rep and lower > INFO_MIN
             coverage_pass = COVER_MIN[1] * covered >= COVER_MIN[0] * n_rep
-            information_detected = information_pass
+            information_passed = information_pass
             coverage_detected = not coverage_pass
             detail = (
                 "both"
-                if not information_detected and coverage_detected
+                if not information_passed and coverage_detected
                 else "information"
-                if not information_detected
+                if not information_passed
                 else "coverage"
                 if coverage_detected
                 else "neither"
@@ -823,7 +968,7 @@ def evaluate(
                     "s",
                     "noise_shrink",
                     value=lower,
-                    ci_hi=coverage,
+                    comparator=coverage,
                     n_required=n_rep,
                     n_available=n_available,
                     state="fail" if information_pass and coverage_pass else "pass",
@@ -879,7 +1024,7 @@ def evaluate(
                     ("pooled", names),
                     *[
                         (f"offset_{offset:.2f}", [name])
-                        for offset, name in zip(OFFSETS, correct_names, strict=True)
+                        for offset, name in zip(OFFSETS, names, strict=True)
                     ],
                 ):
                     selected_rows = _pair_group(pair_rows, selected, variant)
@@ -912,7 +1057,7 @@ def evaluate(
                             name: _pairing_state(pooled, name, n_rep)
                             for name in ("near", "far", "clock_baseline")
                         }
-                        if pooled["n_delta_nonfinite"] > 0 or pooled["n_rows"] != 4 * n_rep:
+                        if pooled["n_delta_nonfinite"] > 0:
                             states = dict.fromkeys(states, "insufficient")
                         pairing_value = pooled.to_dict()
                         pairing_value.update({"set": set_name, "scope": scope})
@@ -935,7 +1080,13 @@ def evaluate(
                                     platform,
                                     "s",
                                     "noise_shrink",
-                                    threshold=(0.9 if pairing_rule == "near" else 0.2),
+                                    threshold=(
+                                        0.9
+                                        if pairing_rule == "near"
+                                        else 0.2
+                                        if pairing_rule == "far"
+                                        else np.nan
+                                    ),
                                     n_required=ROW_FLOOR,
                                     n_available=0,
                                     state="insufficient",
@@ -947,9 +1098,22 @@ def evaluate(
                             name: _pairing_state(pooled, name, n_rep)
                             for name in ("near", "far", "clock_baseline")
                         }
-                        if pooled["n_delta_nonfinite"] > 0 or pooled["n_rows"] != 4 * n_rep:
+                        if pooled["n_delta_nonfinite"] > 0:
                             rule_states = dict.fromkeys(rule_states, "insufficient")
                         for pairing_rule in ("near", "far", "clock_baseline"):
+                            value_column = "rate_near" if pairing_rule == "near" else "rate_far"
+                            interval_prefix = "near_cp" if pairing_rule == "near" else "far_cp"
+                            value = float(pooled[value_column])
+                            ci_lo = (
+                                float(pooled[f"{interval_prefix}_lo"])
+                                if pairing_rule != "clock_baseline"
+                                else np.nan
+                            )
+                            ci_hi = (
+                                float(pooled[f"{interval_prefix}_hi"])
+                                if pairing_rule != "clock_baseline"
+                                else np.nan
+                            )
                             rules.append(
                                 _rule(
                                     "V8",
@@ -959,11 +1123,9 @@ def evaluate(
                                     platform,
                                     "s",
                                     "noise_shrink",
-                                    value=float(
-                                        pooled[
-                                            "rate_near" if pairing_rule == "near" else "rate_far"
-                                        ]
-                                    ),
+                                    value=value,
+                                    ci_lo=ci_lo,
+                                    ci_hi=ci_hi,
                                     comparator=(
                                         pooled["rate_far_prior"]
                                         if pairing_rule == "clock_baseline"
@@ -981,6 +1143,7 @@ def evaluate(
                                         pooled["n_near" if pairing_rule == "near" else "n_far"]
                                     ),
                                     state=rule_states[pairing_rule],
+                                    descriptive=_descriptive(rule_states[pairing_rule], value),
                                 )
                             )
         for scenario in SET_P:
@@ -1153,9 +1316,9 @@ def evaluate(
     scenario_order = list(SET_M) + list(SET_THETA) + list(SET_C) + list(SET_P) + list(SET_B)
     for scenario in scenario_order:
         for config_id, (variant, metric, space) in enumerate(simstudy.CONFIGS):
-            if not _group_single(reps, scenario, config_id).empty:
+            if not _group_single(raw_reps, scenario, config_id).empty:
                 for target in TARGET_ORDER:
-                    group = _group_single(reps, scenario, config_id, target)
+                    group = _group_single(raw_reps, scenario, config_id, target)
                     if group.empty:
                         continue
                     role = "reference_arm" if config_id in FULL_CONFIGS else "reported"
@@ -1207,12 +1370,24 @@ def evaluate(
                         }
                     )
 
+    reason_levels = sorted(
+        set(raw_reps["reason"].astype(str)) | set(raw_pair_rows["reason"].astype(str))
+    )
+    post_reason_levels = sorted(
+        set(raw_reps["post_reason"].astype(str)) | set(raw_pair_rows["post_reason"].astype(str))
+    )
     failures: list[dict[str, object]] = []
-    for (_scenario, _variant, _metric, _space, _target), group in reps.groupby(
+    for (_scenario, _variant, _metric, _space, _target), group in raw_reps.groupby(
         ["scenario", "variant", "metric", "space", "target"], sort=False
     ):
-        failures.append(_failure_row(group))
-    if not pair_rows.empty:
+        failures.append(
+            _failure_row(
+                group,
+                reason_levels=reason_levels,
+                post_reason_levels=post_reason_levels,
+            )
+        )
+    if not raw_pair_rows.empty:
         for (
             pair,
             dataset,
@@ -1221,11 +1396,19 @@ def evaluate(
             _metric,
             _space,
             _target,
-        ), group in pair_rows.groupby(
+        ), group in raw_pair_rows.groupby(
             ["pair", "dataset", "scenario", "variant", "metric", "space", "target"],
             sort=False,
         ):
-            failures.append(_failure_row(group, pair=pair, dataset=dataset))
+            failures.append(
+                _failure_row(
+                    group,
+                    pair=pair,
+                    dataset=dataset,
+                    reason_levels=reason_levels,
+                    post_reason_levels=post_reason_levels,
+                )
+            )
 
     def compare_streams(
         left: pd.DataFrame,
@@ -1234,16 +1417,19 @@ def evaluate(
         dataset: str,
         keys: Sequence[str],
         columns: Sequence[str],
+        expected_config_ids: Sequence[int],
     ) -> list[dict[str, object]]:
         """Compare expected keys and requested columns, treating missing keys as mismatches."""
         left_indexed = left.set_index(list(keys))
         right_indexed = right.set_index(list(keys))
-        expected_configurations = {key[1:] for key in left_indexed.index}
-        expected = [
-            key
-            for key in left_indexed.index.union(right_indexed.index, sort=False)
-            if key[1:] in expected_configurations
-        ]
+        expected = []
+        for config_id in expected_config_ids:
+            variant, metric, space = simstudy.CONFIGS[config_id]
+            expected.extend(
+                (replicate, variant, metric, space, target)
+                for target in TARGET_ORDER
+                for replicate in range(n_rep)
+            )
         output = []
         for column in columns:
             mismatches = 0
@@ -1288,8 +1474,8 @@ def evaluate(
         "boot_hi",
     )
     for scenario in SET_P:
-        left = reps.loc[reps["scenario"] == scenario]
-        right = reps.loc[reps["scenario"] == "nominal"]
+        left = raw_reps.loc[raw_reps["scenario"] == scenario]
+        right = raw_reps.loc[raw_reps["scenario"] == "nominal"]
         paired_streams.extend(
             compare_streams(
                 left,
@@ -1298,6 +1484,7 @@ def evaluate(
                 "",
                 compare_columns,
                 prior_free_columns,
+                SINGLE_CONFIGS,
             )
         )
     for platform in PLATFORMS:
@@ -1305,11 +1492,11 @@ def evaluate(
             pair_name = f"{platform}_d{round(100 * offset):d}"
             twin_name = f"{pair_name}_twin"
             for dataset in ("A", "B"):
-                left = pair_rows.loc[
-                    (pair_rows["pair"] == twin_name) & (pair_rows["dataset"] == dataset)
+                left = raw_pair_rows.loc[
+                    (raw_pair_rows["pair"] == twin_name) & (raw_pair_rows["dataset"] == dataset)
                 ]
-                right = pair_rows.loc[
-                    (pair_rows["pair"] == pair_name) & (pair_rows["dataset"] == dataset)
+                right = raw_pair_rows.loc[
+                    (raw_pair_rows["pair"] == pair_name) & (raw_pair_rows["dataset"] == dataset)
                 ]
                 paired_streams.extend(
                     compare_streams(
@@ -1327,14 +1514,16 @@ def evaluate(
                             if dataset == "A"
                             else prior_free_columns
                         ),
+                        PAIR_CONFIGS,
                     )
                 )
 
     outcomes_by_set: list[dict[str, object]] = []
-    for platform in PLATFORMS:
-        correct_names = [f"{platform}_d{round(100 * offset):d}" for offset in OFFSETS]
-        twin_names = [correct_names[0], *(f"{name}_twin" for name in correct_names[1:])]
-        for set_name, names in (("correct", correct_names), ("twin", twin_names)):
+    for set_name in ("correct", "twin"):
+        for platform in PLATFORMS:
+            correct_names = [f"{platform}_d{round(100 * offset):d}" for offset in OFFSETS]
+            twin_names = [correct_names[0], *(f"{name}_twin" for name in correct_names[1:])]
+            names = correct_names if set_name == "correct" else twin_names
             for variant in ("within", "next_generation"):
                 selected = _pair_group(pair_rows, names, variant)
                 try:
