@@ -72,6 +72,9 @@ def test_constants_match_the_approved_preregistration() -> None:
         ("within", "zscore"): 22,
         ("next_generation", "zscore"): 23,
     }
+    assert prereg.SINGLE_CONFIGS_M == (0, 4, 8, 10, 20, 21, 22, 23)
+    assert prereg.SINGLE_CONFIGS == (8, 10, 20, 21, 22, 23)
+    assert prereg.PAIR_CONFIGS == (8, 10)
     assert prereg.FULL_CONFIGS == (0, 4)
     assert prereg.PLATFORMS == {
         "P47": (None, "cole_counts_L47"),
@@ -363,7 +366,7 @@ def test_study_plan_assigns_streams_configs_and_cole_bases() -> None:
     )
     for item in singles:
         expected = cole if item.scenario.counts_base == "cole" else None
-        assert item.base_log_expr is expected or np.array_equal(item.base_log_expr, expected)
+        assert item.base_log_expr is expected
     pairs = [item for item in plan if item.kind == "pair"]
     assert len(pairs) == 21
     expected_names = []
@@ -941,6 +944,41 @@ def test_bonett_labels_and_prior_stream_comparisons() -> None:
         ]
         == 0
     ).all()
+
+    missing_config = replicates.loc[
+        (replicates["scenario"] == "prior_shift_0.1")
+        & (replicates["variant"] == "within")
+        & (replicates["metric"] == "euclid")
+        & (replicates["space"] == "fixed4")
+    ].index
+    missing_config_result = prereg.evaluate(
+        replicates.drop(missing_config), pairs, summary, n_rep=3, seed=7, make_rng=np.random.default_rng
+    )
+    missing_config_stream = missing_config_result["paired_streams"].loc[
+        missing_config_result["paired_streams"]["comparison"] == "prior_shift_0.1_vs_nominal"
+    ]
+    assert (missing_config_stream["n_mismatch"] > 0).all()
+
+    missing_twin_config = pairs.loc[
+        (pairs["pair"] == "P47_d10_twin")
+        & (pairs["dataset"] == "A")
+        & (pairs["variant"] == "within")
+        & (pairs["metric"] == "noise_shrink")
+        & (pairs["space"] == "fixed4")
+    ].index
+    missing_twin_result = prereg.evaluate(
+        replicates,
+        pairs.drop(missing_twin_config),
+        summary,
+        n_rep=3,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    missing_twin_stream = missing_twin_result["paired_streams"].loc[
+        (missing_twin_result["paired_streams"]["comparison"] == "P47_d10_twin_vs_P47_d10")
+        & (missing_twin_result["paired_streams"]["dataset"] == "A")
+    ]
+    assert (missing_twin_stream["n_mismatch"] > 0).all()
 
 
 def test_evaluate_bootstrap_keys_are_seeded_in_preregistered_order() -> None:
