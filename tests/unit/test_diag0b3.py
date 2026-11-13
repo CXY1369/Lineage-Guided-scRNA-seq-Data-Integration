@@ -569,12 +569,13 @@ def test_ladder_rows_records_oracle_variance_failure_and_slices_images() -> None
         for endpoint in ("start", "end")
     }
     rows = diag.ladder_rows(rep, large, scenario, images)
+    assert len(rows) == 6 * 2 * 3 + 4
     oracle = rows.loc[(rows["arm"] == "log1p") & (rows["step"] == "oracle_sigma")]
     assert set(oracle["reason"]) == {"oracle_var_zero"}
     image_rows = rows.loc[
         (rows["arm"] == "log1p") & (rows["step"] == "large_n_latent_junction_image")
     ]
-    assert len(image_rows) == 2
+    assert len(image_rows) == 1
     assert image_rows["reason"].eq("").all()
     assert image_rows["estimate"].notna().all()
 

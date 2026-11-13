@@ -855,75 +855,92 @@ def ladder_rows(
     for arm in ARMS:
         in_rep = rep.arms[arm]
         large_rep = large.arms[arm]
-        for variant in simstudy.VARIANTS:
-            if in_rep.reason or in_rep.X is None:
-                values = {
-                    step: (np.nan, in_rep.reason) for step in ("in_data", "oracle_sigma", "large_n")
+        if in_rep.reason or in_rep.X is None:
+            variant_values = {
+                variant: {
+                    step: (np.nan, in_rep.reason)
+                    for step in ("in_data", "oracle_sigma", "large_n")
                 }
-                if arm in IMAGE_ARMS:
-                    values["large_n_latent_junction_image"] = (np.nan, in_rep.reason)
+                for variant in simstudy.VARIANTS
+            }
+            image_value = (np.nan, in_rep.reason)
+        else:
+            in_values = {
+                variant: point_s(in_rep.X, labels, units, rep.lineage, variant=variant)
+                for variant in simstudy.VARIANTS
+            }
+            try:
+                oracle_var = progress.metric_variance(
+                    large.x_all[arm][:, rep.keep[arm]],
+                    labels_large,
+                    "noise",
+                    shrink=True,
+                ).var
+            except EstimationError as error:
+                oracle_value = (
+                    np.nan,
+                    "oracle_var_zero"
+                    if error.reason == "nonpositive_variance"
+                    else error.reason,
+                )
+                oracle_var = None
             else:
-                in_value = point_s(in_rep.X, labels, units, rep.lineage, variant=variant)
+                oracle_value = None
+            if large_rep.reason or large_rep.X is None:
+                large_values = {
+                    variant: (np.nan, f"large_{large_rep.reason}")
+                    for variant in simstudy.VARIANTS
+                }
+                image_value = (np.nan, f"large_{large_rep.reason}")
+            else:
                 try:
-                    oracle_var = progress.metric_variance(
-                        large.x_all[arm][:, rep.keep[arm]],
-                        labels_large,
-                        "noise",
-                        shrink=True,
+                    large_var = progress.metric_variance(
+                        large_rep.X, labels_large, "noise", shrink=True
                     ).var
                 except EstimationError as error:
-                    oracle_value = (
-                        np.nan,
-                        "oracle_var_zero"
-                        if error.reason == "nonpositive_variance"
-                        else error.reason,
-                    )
-                    oracle_var = None
+                    large_values = {
+                        variant: (np.nan, f"large_{error.reason}")
+                        for variant in simstudy.VARIANTS
+                    }
+                    image_value = (np.nan, f"large_{error.reason}")
                 else:
-                    oracle_value = point_s(
-                        in_rep.X, labels, units, rep.lineage, variant=variant, var=oracle_var
-                    )
-                if large_rep.reason or large_rep.X is None:
-                    large_value = (np.nan, f"large_{large_rep.reason}")
-                    image_value = (np.nan, f"large_{large_rep.reason}")
-                else:
-                    large_var_result = None
-                    try:
-                        large_var_result = progress.metric_variance(
-                            large_rep.X, labels_large, "noise", shrink=True
-                        )
-                    except EstimationError as error:
-                        large_value = (np.nan, f"large_{error.reason}")
-                        image_value = (np.nan, f"large_{error.reason}")
-                    else:
-                        large_value = point_s(
+                    large_values = {
+                        variant: point_s(
                             large_rep.X,
                             labels_large,
                             units_large,
                             large.lineage,
                             variant=variant,
-                            var=large_var_result.var,
+                            var=large_var,
                         )
-                        if arm in IMAGE_ARMS:
-                            start = images[(arm, "start")][large.keep[arm]]
-                            end = images[(arm, "end")][large.keep[arm]]
-                            image_value = point_s(
-                                large_rep.X,
-                                labels_large,
-                                units_large,
-                                large.lineage,
-                                variant="none",
-                                var=large_var_result.var,
-                                junctions=(start, end),
-                            )
-                values = {
-                    "in_data": in_value,
-                    "oracle_sigma": oracle_value,
-                    "large_n": large_value,
+                        for variant in simstudy.VARIANTS
+                    }
+                    if arm in IMAGE_ARMS:
+                        start = images[(arm, "start")][large.keep[arm]]
+                        end = images[(arm, "end")][large.keep[arm]]
+                        image_value = point_s(
+                            large_rep.X,
+                            labels_large,
+                            units_large,
+                            large.lineage,
+                            variant="none",
+                            var=large_var,
+                            junctions=(start, end),
+                        )
+            variant_values = {
+                variant: {
+                    "in_data": in_values[variant],
+                    "oracle_sigma": (
+                        point_s(in_rep.X, labels, units, rep.lineage, variant=variant, var=oracle_var)
+                        if oracle_var is not None
+                        else oracle_value
+                    ),
+                    "large_n": large_values[variant],
                 }
-                if arm in IMAGE_ARMS:
-                    values["large_n_latent_junction_image"] = image_value
-            for step, (estimate, reason) in values.items():
+                for variant in simstudy.VARIANTS
+            }
+        for variant in simstudy.VARIANTS:
+            for step, (estimate, reason) in variant_values[variant].items():
                 rows.append(
                     _ladder_value(
                         estimate,
@@ -935,6 +952,19 @@ def ladder_rows(
                         step=step,
                     )
                 )
+        if arm in IMAGE_ARMS:
+            estimate, reason = image_value
+            rows.append(
+                _ladder_value(
+                    estimate,
+                    reason,
+                    scenario=scenario,
+                    rep=rep,
+                    arm=arm,
+                    variant="none",
+                    step="large_n_latent_junction_image",
+                )
+            )
     return pd.DataFrame(
         rows,
         columns=[
