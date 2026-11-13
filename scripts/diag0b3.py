@@ -258,7 +258,13 @@ def _selected_plan(
     calibration_summary: pd.DataFrame,
     cole_base: np.ndarray,
     kept_fraction: float,
-) -> tuple[dict[str, simstudy.Scenario], list[simstudy.PairScenario], float, float]:
+) -> tuple[
+    dict[str, simstudy.Scenario],
+    dict[str, int],
+    list[simstudy.PairScenario],
+    float,
+    float,
+]:
     """Build the named 0b3 singles and non-twin pairs with stream assertions."""
     from sim_pilot2 import _scenarios as pilot2_scenarios
 
@@ -272,6 +278,7 @@ def _selected_plan(
         "cole_counts_L110": ("single", "M", 32),
         "cole_counts_L70_theta10": ("single", "Theta", 33),
     }
+    single_streams = {name: stream_index for name, (_, _, stream_index) in expected_singles.items()}
     for name, (kind, set_name, stream_index) in expected_singles.items():
         matches = [item for item in plan if item.kind == kind and item.scenario.name == name]
         if len(matches) != 1:
@@ -283,6 +290,8 @@ def _selected_plan(
             )
         if not isinstance(item.scenario, simstudy.Scenario):
             raise ValueError(f"single item {name!r} is not a Scenario")
+        if not set(CONFIG_IDS).issubset(set(item.config_ids)):
+            raise ValueError(f"single item {name!r} lacks configs {CONFIG_IDS}")
         singles_by_name[name] = item.scenario
     large_row = calibration_summary.loc[calibration_summary["dataset"].astype(str) == "large"]
     cole_row = calibration_summary.loc[calibration_summary["dataset"].astype(str) == "cole"]
@@ -297,6 +306,7 @@ def _selected_plan(
         depth_log_sd=depth_log_sd,
     )
     singles_by_name[large_depth.name] = large_depth
+    single_streams[large_depth.name] = 46
     expected_pairs = {
         **{f"P47_d{offset}": 34 + index for index, offset in enumerate((0, 10, 20, 25))},
         **{f"P70_d{offset}": 38 + index for index, offset in enumerate((0, 10, 20, 25))},
@@ -316,7 +326,7 @@ def _selected_plan(
         ):
             raise ValueError(f"pair plan mismatch for {name!r}")
         pairs.append(item.scenario)
-    return singles_by_name, pairs, depth_median, depth_log_sd
+    return singles_by_name, single_streams, pairs, depth_median, depth_log_sd
 
 
 def run(
@@ -334,7 +344,7 @@ def run(
     calibration_summary = pd.read_csv(calibration_path, sep="\t", keep_default_na=False)
     cole_base = pd.read_csv(cole_path, sep="\t")["base_log_expr"].to_numpy()
     kept_fraction = float(pd.read_csv(cole_summary_path, sep="\t").loc[0, "kept_fraction_median"])
-    singles, pairs, large_depth_median, large_depth_log_sd = _selected_plan(
+    singles, single_streams, pairs, large_depth_median, large_depth_log_sd = _selected_plan(
         calibration_summary, cole_base, kept_fraction
     )
     run_record = start_run(
@@ -371,7 +381,7 @@ def run(
                 single_frames.append(
                     _run_nominal_replicate(
                         scenario,
-                        stream_index=0,
+                        stream_index=single_streams[name],
                         replicate=replicate,
                         seed=seed,
                         n_boot=n_boot,
@@ -380,14 +390,7 @@ def run(
             else:
                 rows, ladder = _run_counts_replicate(
                     scenario,
-                    stream_index=46
-                    if name.endswith("large_depth")
-                    else {
-                        "cole_counts_L47": 30,
-                        "cole_counts_L70": 31,
-                        "cole_counts_L110": 32,
-                        "cole_counts_L70_theta10": 33,
-                    }[name],
+                    stream_index=single_streams[name],
                     replicate=replicate,
                     seed=seed,
                     n_boot=n_boot,
@@ -397,22 +400,8 @@ def run(
                 ladder_frames.append(ladder)
         scenario_rows.append(
             {
-                "index": 0
-                if name == "nominal"
-                else {
-                    "cole_counts_L47": 30,
-                    "cole_counts_L70": 31,
-                    "cole_counts_L110": 32,
-                    "cole_counts_L70_theta10": 33,
-                }.get(name, 46),
-                "stream_index": 0
-                if name == "nominal"
-                else {
-                    "cole_counts_L47": 30,
-                    "cole_counts_L70": 31,
-                    "cole_counts_L110": 32,
-                    "cole_counts_L70_theta10": 33,
-                }.get(name, 46),
+                "index": single_streams[name],
+                "stream_index": single_streams[name],
                 "set": "M" if name != "cole_counts_L70_theta10" else "Theta",
                 "pair": "",
                 "dataset": "",

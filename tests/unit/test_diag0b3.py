@@ -228,7 +228,7 @@ def _raw_screen_tables(
                     for arm in ("log1p", "pearson", "shiftlog"):
                         bias = pair_bias.get(arm, 0.0)
                         truth_pop = 0.36
-                        if near_floor_arm == arm and offset == 25:
+                        if near_floor_arm in {"all", arm} and offset == 25:
                             truth_pop = 0.2
                         estimate = truth_pop + bias
                         post_lo, post_hi = 0.2, 0.7
@@ -778,7 +778,7 @@ def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses(
         ({"finite_failure_arm": "pearson"}, "finite_rows"),
         ({"coverage": False, "coverage_arm": "pearson"}, "coverage"),
         ({"pair_bias": {"pearson": 0.1, "shiftlog": 0.0, "log1p": 0.0}}, "pair_bias"),
-        ({"near_floor_arm": "pearson"}, "near_pairing"),
+        ({"near_floor_arm": "all"}, "near_pairing"),
         ({"near_rate_arm": "pearson"}, "near_pairing"),
         ({"theta10_location_arm": "pearson"}, "location"),
     )
@@ -788,7 +788,8 @@ def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses(
             reps, pairs, pd.DataFrame(), n_rep=6, seed=7, make_rng=np.random.default_rng
         )
         assert_only_false(result, "pearson", criterion)
-        assert result["outcome"].iloc[0]["outcome"] == "advance:shiftlog"
+        expected_outcome = "middle" if changes.get("near_floor_arm") == "all" else "advance:shiftlog"
+        assert result["outcome"].iloc[0]["outcome"] == expected_outcome
 
     balanced_reps, balanced_pairs, _ = _raw_screen_tables(
         n_rep=6, eta_error=0.11, eta_balanced_misses=True
@@ -908,7 +909,7 @@ def test_stream_key_and_script_use_one_bootstrap_key_per_arm(
 def test_check_in_data_rejects_a_relative_mismatch() -> None:
     """Check in-data ladder consistency and its relative tolerance (D14, M14)."""
     row = _full_row(scenario="x", replicate=0, variant="within", estimate=0.5)
-    replicates = pd.DataFrame([{"arm": "log1p", **row}])
+    replicates = pd.DataFrame([{"arm": "log1p", **row}, {"arm": "gaussian", **row}])
     ladder = pd.DataFrame(
         [
             {
@@ -922,6 +923,10 @@ def test_check_in_data_rejects_a_relative_mismatch() -> None:
         ]
     )
     diag.check_in_data(replicates, ladder)
+    with pytest.raises(ValueError, match="missing ladder"):
+        diag.check_in_data(replicates, ladder.iloc[0:0])
+    with pytest.raises(ValueError, match="duplicate keys"):
+        diag.check_in_data(replicates, pd.concat([ladder, ladder], ignore_index=True))
     ladder.loc[0, "estimate"] = 0.5000000005
     with pytest.raises(ValueError):
         diag.check_in_data(replicates, ladder)
@@ -984,3 +989,15 @@ def test_pairs_summary_pairing_counts_match_vgate_evaluate_fixture() -> None:
     )
     assert actual["n_near"] == evaluated["n_near"]
     assert actual["k_near"] == evaluated["k_near"]
+    mismatch = pairs.copy()
+    mismatch.loc[
+        (mismatch["arm"] == "pearson")
+        & (mismatch["pair"] == "P110_d0")
+        & (mismatch["dataset"] == "B")
+        & (mismatch["variant"] == "next_generation"),
+        "truth_pop",
+    ] = 0.2
+    with pytest.raises(ValueError, match="n_near differs"):
+        diag.screen(
+            reps, mismatch, pd.DataFrame(), n_rep=3, seed=7, make_rng=np.random.default_rng
+        )

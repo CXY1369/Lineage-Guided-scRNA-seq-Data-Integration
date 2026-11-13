@@ -1039,15 +1039,23 @@ def check_in_data(replicates: pd.DataFrame, ladder: pd.DataFrame) -> None:
     ``noise_shrink`` and ``fixed4``; no estimator is recomputed here.
     """
     raw = replicates.loc[
-        (replicates["target"] == "s")
+        replicates["arm"].isin(ARMS)
+        & (replicates["target"] == "s")
         & (replicates["metric"] == "noise_shrink")
         & (replicates["space"] == "fixed4")
     ]
     key = ["scenario", "replicate", "arm", "variant"]
+    ladder_key = [*key, "step"]
+    if ladder.duplicated(ladder_key).any():
+        raise ValueError("ladder contains duplicate keys")
     if raw.duplicated(key).any():
         raise ValueError("replicates contain duplicate in-data keys")
     indexed = raw.set_index(key)
     checks = ladder.loc[ladder["step"] == "in_data"]
+    check_keys = set(checks.set_index(key).index)
+    for values in indexed.index:
+        if values not in check_keys:
+            raise ValueError(f"missing ladder in-data row for key {values!r}")
     for _, row in checks.iterrows():
         values = tuple(row[column] for column in key)
         if values not in indexed.index:
@@ -1377,6 +1385,34 @@ def screen(
         if not log_near_row.empty and np.isfinite(log_near_row.iloc[0]["k_near"])
         else 0
     )
+    for platform in PLATFORM_INDEX:
+        for variant in simstudy.VARIANTS:
+            log_rows = pair_summary.loc[
+                (pair_summary["platform"] == platform)
+                & (pair_summary["arm"] == "log1p")
+                & (pair_summary["variant"] == variant)
+            ]
+            if log_rows.empty:
+                continue
+            log_value = log_rows.iloc[0]["n_near"]
+            for candidate in CANDIDATES:
+                candidate_rows = pair_summary.loc[
+                    (pair_summary["platform"] == platform)
+                    & (pair_summary["arm"] == candidate)
+                    & (pair_summary["variant"] == variant)
+                ]
+                if candidate_rows.empty:
+                    continue
+                candidate_value = candidate_rows.iloc[0]["n_near"]
+                if (
+                    np.isfinite(log_value)
+                    and np.isfinite(candidate_value)
+                    and int(log_value) != int(candidate_value)
+                ):
+                    raise ValueError(
+                        f"n_near differs for {platform} {variant}: "
+                        f"log1p={log_value}, {candidate}={candidate_value}"
+                    )
     screen_rows.append(
         _screen_row(
             "log1p",
