@@ -614,6 +614,73 @@ def test_ladder_rows_records_oracle_variance_failure_and_slices_images() -> None
     assert image_rows["estimate"].notna().all()
 
 
+def test_ladder_rows_propagates_in_data_and_large_only_filter_failures() -> None:
+    """Check failed-filter reasons and in-data consistency checks (D10b)."""
+    scenario, rep = _counts_rep()
+    large = diag.large_sample(rep, scenario, n_units=10, rng=np.random.default_rng(9))
+    images = {
+        (arm, endpoint): np.arange(scenario.n_genes, dtype=float)
+        for arm in diag.IMAGE_ARMS
+        for endpoint in ("start", "end")
+    }
+
+    failed_arms = dict(rep.arms)
+    failed_arms["log1p"] = replace(
+        failed_arms["log1p"], X=None, reason="in_data_filter"
+    )
+    failed_rep = replace(rep, arms=failed_arms)
+    failed_rows = diag.ladder_rows(failed_rep, large, scenario, images)
+    failed_log1p = failed_rows.loc[failed_rows["arm"] == "log1p"]
+    assert set(failed_log1p["reason"]) == {"in_data_filter"}
+    raw = pd.DataFrame(
+        [
+            {
+                "arm": row["arm"],
+                **_full_row(
+                    scenario=row["scenario"],
+                    replicate=int(row["replicate"]),
+                    variant=row["variant"],
+                    estimate=float(row["estimate"]),
+                ),
+            }
+            for _, row in failed_rows.loc[failed_rows["step"] == "in_data"].iterrows()
+        ]
+    )
+    diag.check_in_data(raw, failed_rows)
+
+    large_failed_arms = dict(large.arms)
+    large_failed_arms["log1p"] = replace(
+        large_failed_arms["log1p"], X=None, reason="large_filter"
+    )
+    large_failed = replace(large, arms=large_failed_arms)
+    large_failed_rows = diag.ladder_rows(rep, large_failed, scenario, images)
+    large_log1p = large_failed_rows.loc[large_failed_rows["arm"] == "log1p"]
+    oracle = large_log1p.loc[large_log1p["step"] == "oracle_sigma"]
+    assert oracle["reason"].eq("").all()
+    assert np.isfinite(oracle["estimate"].to_numpy(dtype=float)).all()
+    assert large_log1p.loc[large_log1p["step"] == "large_n", "reason"].eq(
+        "large_large_filter"
+    ).all()
+    assert large_log1p.loc[
+        large_log1p["step"] == "large_n_latent_junction_image", "reason"
+    ].eq("large_large_filter").all()
+    raw_large = pd.DataFrame(
+        [
+            {
+                "arm": row["arm"],
+                **_full_row(
+                    scenario=row["scenario"],
+                    replicate=int(row["replicate"]),
+                    variant=row["variant"],
+                    estimate=float(row["estimate"]),
+                ),
+            }
+            for _, row in large_failed_rows.loc[large_failed_rows["step"] == "in_data"].iterrows()
+        ]
+    )
+    diag.check_in_data(raw_large, large_failed_rows)
+
+
 def test_screen_uses_truth_pop_and_respects_persistence_and_candidate_order() -> None:
     """Check screen statistics, all outcome branches, and individual criteria (D11, M9-M12, M16)."""
     reps, pairs, _ = _raw_screen_tables(n_rep=6, eta_error=0.0, eta_late=False)
