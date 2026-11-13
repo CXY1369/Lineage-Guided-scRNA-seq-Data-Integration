@@ -950,7 +950,7 @@ def ladder_rows(
                         scenario=scenario,
                         rep=rep,
                         arm=arm,
-                        variant=variant if step != "large_n_latent_junction_image" else "none",
+                        variant=variant,
                         step=step,
                     )
                 )
