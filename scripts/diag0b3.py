@@ -402,7 +402,11 @@ def run(
             {
                 "index": single_streams[name],
                 "stream_index": single_streams[name],
-                "set": "M" if name != "cole_counts_L70_theta10" else "Theta",
+                "set": (
+                    "Theta"
+                    if name == "cole_counts_L70_theta10"
+                    else "" if name.endswith("large_depth") else "M"
+                ),
                 "pair": "",
                 "dataset": "",
                 "pair_platform": "",

@@ -846,6 +846,7 @@ def test_pairs_summary_bias_diff_matches_bias_result_and_empty_strata() -> None:
         reps, pairs, pd.DataFrame(), n_rep=3, seed=7, make_rng=recording_rng
     )
     assert [9101, 0, 1, 4, 7] in requested
+    assert "bias_state" not in result["pairs_summary"]
     row = (
         result["pairs_summary"]
         .loc[

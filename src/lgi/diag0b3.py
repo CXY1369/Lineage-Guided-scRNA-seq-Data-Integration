@@ -1201,7 +1201,7 @@ def _pairs_summary(
                     selected["platform"].eq(platform) & selected["variant"].eq(variant)
                 ]
                 errors_a, errors_b, _ = _pair_strata(frame, names, variant)
-                bias_diff, bias_lo, bias_hi, n_bias, bias_state, _ = _bias_result(
+                bias_diff, bias_lo, bias_hi, n_bias, _, _ = _bias_result(
                     errors_a,
                     errors_b,
                     required=4 * n_rep,
@@ -1229,7 +1229,6 @@ def _pairs_summary(
                         "bias_lo": bias_lo,
                         "bias_hi": bias_hi,
                         "n_bias": n_bias,
-                        "bias_state": bias_state,
                         "n_near": n_near,
                         "k_near": k_near,
                     }
@@ -1244,7 +1243,6 @@ def _pairs_summary(
             "bias_lo",
             "bias_hi",
             "n_bias",
-            "bias_state",
             "n_near",
             "k_near",
         ],
