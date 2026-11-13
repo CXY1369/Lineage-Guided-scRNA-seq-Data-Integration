@@ -835,9 +835,16 @@ def test_pairs_summary_bias_diff_matches_bias_result_and_empty_strata() -> None:
     """Check stratified bias bootstrap points and empty-offset behavior (D12)."""
     reps, pairs, _ = _raw_screen_tables(n_rep=3)
     pairs = pairs.loc[(pairs["arm"] == "pearson") | (pairs["arm"] == "gaussian")].copy()
+    requested: list[list[int]] = []
+
+    def recording_rng(key: list[int]) -> np.random.Generator:
+        requested.append(key)
+        return np.random.default_rng(key)
+
     result = diag.screen(
-        reps, pairs, pd.DataFrame(), n_rep=3, seed=7, make_rng=np.random.default_rng
+        reps, pairs, pd.DataFrame(), n_rep=3, seed=7, make_rng=recording_rng
     )
+    assert [9101, 0, 1, 4, 7] in requested
     row = (
         result["pairs_summary"]
         .loc[

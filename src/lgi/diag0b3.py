@@ -1174,7 +1174,8 @@ def _pairs_summary(
 ) -> pd.DataFrame:
     """Build T1.14c summaries for candidates and log1p."""
     rows: list[dict[str, object]] = []
-    for arm_index, arm in enumerate(PAIR_ARMS):
+    for arm in PAIR_ARMS:
+        arm_index = ARMS.index(arm)
         selected = pairs.loc[
             pairs["arm"].isin(("gaussian", arm))
             & pairs["pair"]
