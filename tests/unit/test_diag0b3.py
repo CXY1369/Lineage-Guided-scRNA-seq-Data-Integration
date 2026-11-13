@@ -625,9 +625,7 @@ def test_ladder_rows_propagates_in_data_and_large_only_filter_failures() -> None
     }
 
     failed_arms = dict(rep.arms)
-    failed_arms["log1p"] = replace(
-        failed_arms["log1p"], X=None, reason="in_data_filter"
-    )
+    failed_arms["log1p"] = replace(failed_arms["log1p"], X=None, reason="in_data_filter")
     failed_rep = replace(rep, arms=failed_arms)
     failed_rows = diag.ladder_rows(failed_rep, large, scenario, images)
     failed_log1p = failed_rows.loc[failed_rows["arm"] == "log1p"]
@@ -649,21 +647,21 @@ def test_ladder_rows_propagates_in_data_and_large_only_filter_failures() -> None
     diag.check_in_data(raw, failed_rows)
 
     large_failed_arms = dict(large.arms)
-    large_failed_arms["log1p"] = replace(
-        large_failed_arms["log1p"], X=None, reason="large_filter"
-    )
+    large_failed_arms["log1p"] = replace(large_failed_arms["log1p"], X=None, reason="large_filter")
     large_failed = replace(large, arms=large_failed_arms)
     large_failed_rows = diag.ladder_rows(rep, large_failed, scenario, images)
     large_log1p = large_failed_rows.loc[large_failed_rows["arm"] == "log1p"]
     oracle = large_log1p.loc[large_log1p["step"] == "oracle_sigma"]
     assert oracle["reason"].eq("").all()
     assert np.isfinite(oracle["estimate"].to_numpy(dtype=float)).all()
-    assert large_log1p.loc[large_log1p["step"] == "large_n", "reason"].eq(
-        "large_large_filter"
-    ).all()
-    assert large_log1p.loc[
-        large_log1p["step"] == "large_n_latent_junction_image", "reason"
-    ].eq("large_large_filter").all()
+    assert (
+        large_log1p.loc[large_log1p["step"] == "large_n", "reason"].eq("large_large_filter").all()
+    )
+    assert (
+        large_log1p.loc[large_log1p["step"] == "large_n_latent_junction_image", "reason"]
+        .eq("large_large_filter")
+        .all()
+    )
     raw_large = pd.DataFrame(
         [
             {
@@ -687,6 +685,8 @@ def test_screen_uses_truth_pop_and_respects_persistence_and_candidate_order() ->
     result = diag.screen(
         reps, pairs, pd.DataFrame(), n_rep=6, seed=7, make_rng=np.random.default_rng
     )
+    assert result["screen"]["label"].eq("exploratory").all()
+    assert result["outcome"].iloc[0]["label"] == "exploratory"
     assert result["outcome"].iloc[0]["outcome"] == "advance:pearson,shiftlog"
     assert result["singles_summary"].loc[
         (result["singles_summary"]["arm"] == "eta")
@@ -788,7 +788,9 @@ def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses(
             reps, pairs, pd.DataFrame(), n_rep=6, seed=7, make_rng=np.random.default_rng
         )
         assert_only_false(result, "pearson", criterion)
-        expected_outcome = "middle" if changes.get("near_floor_arm") == "all" else "advance:shiftlog"
+        expected_outcome = (
+            "middle" if changes.get("near_floor_arm") == "all" else "advance:shiftlog"
+        )
         assert result["outcome"].iloc[0]["outcome"] == expected_outcome
 
     balanced_reps, balanced_pairs, _ = _raw_screen_tables(
@@ -802,16 +804,16 @@ def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses(
         seed=7,
         make_rng=np.random.default_rng,
     )
-    persistence = balanced["screen"].loc[
-        balanced["screen"]["criterion"] == "persistence_before_counting"
-    ].iloc[0]
+    persistence = (
+        balanced["screen"]
+        .loc[balanced["screen"]["criterion"] == "persistence_before_counting"]
+        .iloc[0]
+    )
     assert not bool(persistence["met"])
     eta_summary = balanced["singles_summary"].loc[
         (balanced["singles_summary"]["arm"] == "eta")
         & (balanced["singles_summary"]["variant"] == "next_generation")
-        & balanced["singles_summary"]["scenario"].isin(
-            ("cole_counts_L47", "cole_counts_L110")
-        )
+        & balanced["singles_summary"]["scenario"].isin(("cole_counts_L47", "cole_counts_L110"))
     ]
     assert (eta_summary["median_err"] >= 0.10).all()
     assert (eta_summary["late_miss"] == eta_summary["early_miss"]).all()
@@ -826,9 +828,11 @@ def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses(
         seed=7,
         make_rng=np.random.default_rng,
     )
-    no_miss_persistence = no_miss["screen"].loc[
-        no_miss["screen"]["criterion"] == "persistence_before_counting"
-    ].iloc[0]
+    no_miss_persistence = (
+        no_miss["screen"]
+        .loc[no_miss["screen"]["criterion"] == "persistence_before_counting"]
+        .iloc[0]
+    )
     assert not bool(no_miss_persistence["met"])
 
 
@@ -842,9 +846,7 @@ def test_pairs_summary_bias_diff_matches_bias_result_and_empty_strata() -> None:
         requested.append(key)
         return np.random.default_rng(key)
 
-    result = diag.screen(
-        reps, pairs, pd.DataFrame(), n_rep=3, seed=7, make_rng=recording_rng
-    )
+    result = diag.screen(reps, pairs, pd.DataFrame(), n_rep=3, seed=7, make_rng=recording_rng)
     assert [9101, 0, 1, 4, 7] in requested
     assert "bias_state" not in result["pairs_summary"]
     row = (
@@ -999,6 +1001,4 @@ def test_pairs_summary_pairing_counts_match_vgate_evaluate_fixture() -> None:
         "truth_pop",
     ] = 0.2
     with pytest.raises(ValueError, match="n_near differs"):
-        diag.screen(
-            reps, mismatch, pd.DataFrame(), n_rep=3, seed=7, make_rng=np.random.default_rng
-        )
+        diag.screen(reps, mismatch, pd.DataFrame(), n_rep=3, seed=7, make_rng=np.random.default_rng)

@@ -858,8 +858,7 @@ def ladder_rows(
         if in_rep.reason or in_rep.X is None:
             variant_values = {
                 variant: {
-                    step: (np.nan, in_rep.reason)
-                    for step in ("in_data", "oracle_sigma", "large_n")
+                    step: (np.nan, in_rep.reason) for step in ("in_data", "oracle_sigma", "large_n")
                 }
                 for variant in simstudy.VARIANTS
             }
@@ -879,17 +878,14 @@ def ladder_rows(
             except EstimationError as error:
                 oracle_value = (
                     np.nan,
-                    "oracle_var_zero"
-                    if error.reason == "nonpositive_variance"
-                    else error.reason,
+                    "oracle_var_zero" if error.reason == "nonpositive_variance" else error.reason,
                 )
                 oracle_var = None
             else:
                 oracle_value = None
             if large_rep.reason or large_rep.X is None:
                 large_values = {
-                    variant: (np.nan, f"large_{large_rep.reason}")
-                    for variant in simstudy.VARIANTS
+                    variant: (np.nan, f"large_{large_rep.reason}") for variant in simstudy.VARIANTS
                 }
                 image_value = (np.nan, f"large_{large_rep.reason}")
             else:
@@ -899,8 +895,7 @@ def ladder_rows(
                     ).var
                 except EstimationError as error:
                     large_values = {
-                        variant: (np.nan, f"large_{error.reason}")
-                        for variant in simstudy.VARIANTS
+                        variant: (np.nan, f"large_{error.reason}") for variant in simstudy.VARIANTS
                     }
                     image_value = (np.nan, f"large_{error.reason}")
                 else:
@@ -931,7 +926,14 @@ def ladder_rows(
                 variant: {
                     "in_data": in_values[variant],
                     "oracle_sigma": (
-                        point_s(in_rep.X, labels, units, rep.lineage, variant=variant, var=oracle_var)
+                        point_s(
+                            in_rep.X,
+                            labels,
+                            units,
+                            rep.lineage,
+                            variant=variant,
+                            var=oracle_var,
+                        )
                         if oracle_var is not None
                         else oracle_value
                     ),
@@ -1277,6 +1279,7 @@ def _screen_row(
         "margin": margin,
         "met": bool(met),
         "detail": detail,
+        "label": "exploratory",
     }
 
 
@@ -1433,8 +1436,9 @@ def screen(
             for row in rows
         )
         finite_values = [int(row["n_finite"]) / int(n_rep) for row in rows if row is not None]
-        median_values = [float(row["median_err"]) for row in rows if row is not None]
-        location_pass = len(median_values) == len(cole_like) and all(
+        location_rows = rows
+        median_values = [float(row["median_err"]) for row in location_rows if row is not None]
+        location_pass = len(median_values) == len(location_rows) and all(
             np.isfinite(value) and abs(value) < LOCATION_MARGIN for value in median_values
         )
         coverage_row = _summary_lookup(
@@ -1530,7 +1534,8 @@ def screen(
         "ladder_summary": ladder_summary,
         "pairs_summary": pair_summary,
         "screen": pd.DataFrame(
-            screen_rows, columns=["candidate", "criterion", "value", "margin", "met", "detail"]
+            screen_rows,
+            columns=["candidate", "criterion", "value", "margin", "met", "detail", "label"],
         ),
         "outcome": pd.DataFrame(
             [
@@ -1538,6 +1543,7 @@ def screen(
                     "outcome": outcome,
                     "persistence": persistence,
                     "passing_candidates": ",".join(passing),
+                    "label": "exploratory",
                 }
             ]
         ),
