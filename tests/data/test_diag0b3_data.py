@@ -89,21 +89,16 @@ def test_diag0b3_reproduces_0b2c_log1p_rows() -> None:
     )
     generated_replicates: list[pd.DataFrame] = []
     for replicate in (0, 1):
-        data_rng = np.random.default_rng([31, replicate, 0, STUDY_SEED])
-        rep = script.simulate_counts_replicate(
+        _, rows = script._run_counts_analysis(
             l70.scenario,
-            rng=data_rng,
+            stream_index=31,
+            replicate=replicate,
+            seed=STUDY_SEED,
+            n_boot=100,
             base_log_expr=cole_base,
         )
         generated_replicates.append(
-            script._analyze_counts_replicate(
-                rep,
-                l70.scenario,
-                stream_index=31,
-                replicate=replicate,
-                seed=STUDY_SEED,
-                n_boot=100,
-            ).loc[lambda frame: frame["arm"] == "log1p", simstudy.REPLICATE_COLUMNS]
+            rows.loc[lambda frame: frame["arm"] == "log1p", simstudy.REPLICATE_COLUMNS]
         )
     actual_replicates = pd.concat(generated_replicates, ignore_index=True)
     expected_replicates = expected_replicates.loc[

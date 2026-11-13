@@ -133,6 +133,34 @@ def _analyze_counts_replicate(
     return pd.concat(frames, ignore_index=True)
 
 
+def _run_counts_analysis(
+    scenario: simstudy.Scenario,
+    *,
+    stream_index: int,
+    replicate: int,
+    seed: int,
+    n_boot: int,
+    base_log_expr: np.ndarray,
+) -> tuple[diag0b3.DiagReplicate, pd.DataFrame]:
+    """Simulate and analyze one counts replicate without ladder work.
+
+    The data generator uses stream 0, and ``_analyze_counts_replicate`` then creates
+    the shared per-configuration bootstrap generators for all six arms. This helper
+    is the no-ladder path used by the fidelity test and by ``_run_counts_replicate``.
+    """
+    data_rng = np.random.default_rng(stream_key(stream_index, replicate, 0, seed))
+    rep = simulate_counts_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
+    rows = _analyze_counts_replicate(
+        rep,
+        scenario,
+        stream_index=stream_index,
+        replicate=replicate,
+        seed=seed,
+        n_boot=n_boot,
+    )
+    return rep, rows
+
+
 def _run_counts_replicate(
     scenario: simstudy.Scenario,
     *,
@@ -150,15 +178,13 @@ def _run_counts_replicate(
     unit test D13 to verify that each arm receives a fresh generator from the same
     configuration key.
     """
-    data_rng = np.random.default_rng(stream_key(stream_index, replicate, 0, seed))
-    rep = simulate_counts_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
-    rows = _analyze_counts_replicate(
-        rep,
+    rep, rows = _run_counts_analysis(
         scenario,
         stream_index=stream_index,
         replicate=replicate,
         seed=seed,
         n_boot=n_boot,
+        base_log_expr=base_log_expr,
     )
     ladder_started = perf_counter()
     large_rng = np.random.default_rng(stream_key(stream_index, replicate, 5000, seed))
