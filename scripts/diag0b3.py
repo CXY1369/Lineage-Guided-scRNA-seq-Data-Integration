@@ -141,7 +141,7 @@ def _run_counts_replicate(
     seed: int,
     n_boot: int,
     base_log_expr: np.ndarray,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, float]:
     """Run one counts replicate, its large sample, images, and ladder.
 
     Notes
@@ -160,6 +160,7 @@ def _run_counts_replicate(
         seed=seed,
         n_boot=n_boot,
     )
+    ladder_started = perf_counter()
     large_rng = np.random.default_rng(stream_key(stream_index, replicate, 5000, seed))
     large = large_sample(rep, scenario, n_units=N_UNITS_LARGE, rng=large_rng)
     start, end = true_junction_points(
@@ -185,7 +186,7 @@ def _run_counts_replicate(
             )
     ladder = ladder_rows(rep, large, scenario, images)
     ladder["replicate"] = int(replicate)
-    return rows, ladder
+    return rows, ladder, perf_counter() - ladder_started
 
 
 def _run_nominal_replicate(
@@ -373,6 +374,7 @@ def run(
     ladder_frames: list[pd.DataFrame] = []
     scenario_rows: list[dict[str, object]] = []
     runtime_rows: list[dict[str, object]] = []
+    ladder_seconds = 0.0
     stage_started = perf_counter()
     for name, scenario in singles.items():
         started = perf_counter()
@@ -388,7 +390,7 @@ def run(
                     )
                 )
             else:
-                rows, ladder = _run_counts_replicate(
+                rows, ladder, replicate_ladder_seconds = _run_counts_replicate(
                     scenario,
                     stream_index=single_streams[name],
                     replicate=replicate,
@@ -398,6 +400,7 @@ def run(
                 )
                 single_frames.append(rows)
                 ladder_frames.append(ladder)
+                ladder_seconds += replicate_ladder_seconds
         scenario_rows.append(
             {
                 "index": single_streams[name],
@@ -405,7 +408,9 @@ def run(
                 "set": (
                     "Theta"
                     if name == "cole_counts_L70_theta10"
-                    else "" if name.endswith("large_depth") else "M"
+                    else ""
+                    if name.endswith("large_depth")
+                    else "M"
                 ),
                 "pair": "",
                 "dataset": "",
@@ -429,9 +434,7 @@ def run(
                 "seconds": perf_counter() - started,
             }
         )
-    singles_seconds = perf_counter() - stage_started
-    stage_ladder_started = perf_counter()
-    ladder_seconds = perf_counter() - stage_ladder_started
+    singles_seconds = perf_counter() - stage_started - ladder_seconds
     stage_pairs_started = perf_counter()
     for pair in pairs:
         started = perf_counter()
