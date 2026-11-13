@@ -100,6 +100,39 @@ def _analyze_arm(
     return frames
 
 
+def _analyze_counts_replicate(
+    rep: diag0b3.DiagReplicate,
+    scenario: simstudy.Scenario,
+    *,
+    stream_index: int,
+    replicate: int,
+    seed: int,
+    n_boot: int,
+) -> pd.DataFrame:
+    """Analyze one simulated counts replicate without drawing ladder inputs.
+
+    The function calls ``simstudy.analyze_replicate`` through ``_analyze_arm`` with
+    the same per-configuration generators used by ``_run_counts_replicate``. The
+    fidelity test calls this split-out function directly so it shares the run path
+    without drawing a large sample or any junction images.
+    """
+    frames: list[pd.DataFrame] = []
+    for arm in ARMS:
+        config_rngs = [
+            np.random.default_rng(stream_key(stream_index, replicate, 1 + config_id, seed))
+            for config_id in CONFIG_IDS
+        ]
+        frames.append(
+            _format_arm_rows(
+                _analyze_arm(rep.arms[arm], scenario, config_rngs=config_rngs, n_boot=n_boot),
+                scenario=scenario.name,
+                replicate=replicate,
+                arm=arm,
+            )
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
 def _run_counts_replicate(
     scenario: simstudy.Scenario,
     *,
@@ -119,20 +152,14 @@ def _run_counts_replicate(
     """
     data_rng = np.random.default_rng(stream_key(stream_index, replicate, 0, seed))
     rep = simulate_counts_replicate(scenario, rng=data_rng, base_log_expr=base_log_expr)
-    frames: list[pd.DataFrame] = []
-    for arm in ARMS:
-        config_rngs = [
-            np.random.default_rng(stream_key(stream_index, replicate, 1 + config_id, seed))
-            for config_id in CONFIG_IDS
-        ]
-        frames.append(
-            _format_arm_rows(
-                _analyze_arm(rep.arms[arm], scenario, config_rngs=config_rngs, n_boot=n_boot),
-                scenario=scenario.name,
-                replicate=replicate,
-                arm=arm,
-            )
-        )
+    rows = _analyze_counts_replicate(
+        rep,
+        scenario,
+        stream_index=stream_index,
+        replicate=replicate,
+        seed=seed,
+        n_boot=n_boot,
+    )
     large_rng = np.random.default_rng(stream_key(stream_index, replicate, 5000, seed))
     large = large_sample(rep, scenario, n_units=N_UNITS_LARGE, rng=large_rng)
     start, end = true_junction_points(
@@ -158,7 +185,7 @@ def _run_counts_replicate(
             )
     ladder = ladder_rows(rep, large, scenario, images)
     ladder["replicate"] = int(replicate)
-    return pd.concat(frames, ignore_index=True), ladder
+    return rows, ladder
 
 
 def _run_nominal_replicate(

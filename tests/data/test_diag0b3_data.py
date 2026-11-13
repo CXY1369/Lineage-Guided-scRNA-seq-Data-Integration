@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lgi import diag0b3, simstudy
+from lgi import simstudy
 from lgi.paths import DERIVED_DIR
 from lgi.vgate_prereg import STUDY_SEED, study_plan
 
@@ -67,6 +67,8 @@ def _study_inputs() -> tuple[list[simstudy.Scenario], np.ndarray]:
 def test_diag0b3_reproduces_0b2c_log1p_rows() -> None:
     """Reproduce the specified L70 and P110 rows from the 0b2c study (T3.2)."""
     scenarios, cole_base = _study_inputs()
+    import diag0b3 as script
+
     plan = study_plan(scenarios, cole_base)
     l70 = next(
         item for item in plan if item.kind == "single" and item.scenario.name == "cole_counts_L70"
@@ -88,31 +90,20 @@ def test_diag0b3_reproduces_0b2c_log1p_rows() -> None:
     generated_replicates: list[pd.DataFrame] = []
     for replicate in (0, 1):
         data_rng = np.random.default_rng([31, replicate, 0, STUDY_SEED])
-        rep = diag0b3.simulate_counts_replicate(
+        rep = script.simulate_counts_replicate(
             l70.scenario,
             rng=data_rng,
             base_log_expr=cole_base,
         )
-        frames = []
-        for config_id in (8, 10):
-            variant, metric, space = simstudy.CONFIGS[config_id]
-            frames.append(
-                simstudy.analyze_replicate(
-                    rep.arms["log1p"],
-                    l70.scenario,
-                    variant=variant,
-                    metric=metric,
-                    space=space,
-                    n_boot=100,
-                    rng=np.random.default_rng([31, replicate, 1 + config_id, STUDY_SEED]),
-                )
-            )
         generated_replicates.append(
-            simstudy._format_replicate_rows(
-                frames,
-                scenario="cole_counts_L70",
+            script._analyze_counts_replicate(
+                rep,
+                l70.scenario,
+                stream_index=31,
                 replicate=replicate,
-            )
+                seed=STUDY_SEED,
+                n_boot=100,
+            ).loc[lambda frame: frame["arm"] == "log1p", simstudy.REPLICATE_COLUMNS]
         )
     actual_replicates = pd.concat(generated_replicates, ignore_index=True)
     expected_replicates = expected_replicates.loc[
@@ -130,43 +121,17 @@ def test_diag0b3_reproduces_0b2c_log1p_rows() -> None:
         keep_default_na=False,
     )
     pair = p110.scenario
-    data_rng = np.random.default_rng([42, 0, 0, STUDY_SEED])
-    expected_a, expected_b = simstudy.simulate_pair(
+    actual_pairs = script._run_pair_replicate(
         pair,
-        rng=np.random.default_rng([42, 0, 0, STUDY_SEED]),
-        base_log_expr_b=cole_base,
+        stream_index=42,
+        replicate=0,
+        seed=STUDY_SEED,
+        n_boot=100,
+        base_log_expr=cole_base,
     )
-    actual_a, actual_b = diag0b3.simulate_counts_pair(
-        pair,
-        rng=data_rng,
-        base_log_expr_b=cole_base,
-    )
-    assert actual_a.obs.equals(expected_a.obs)
-    assert actual_b.obs.equals(expected_b.obs)
-    pair_frames = []
-    for dataset, scenario, rep, offset in (
-        ("A", pair.a, actual_a, 1),
-        ("B", pair.b, actual_b.arms["log1p"], 1001),
-    ):
-        frames = []
-        for config_id in (8, 10):
-            variant, metric, space = simstudy.CONFIGS[config_id]
-            frames.append(
-                simstudy.analyze_replicate(
-                    rep,
-                    scenario,
-                    variant=variant,
-                    metric=metric,
-                    space=space,
-                    n_boot=100,
-                    rng=np.random.default_rng([42, 0, offset + config_id, STUDY_SEED]),
-                )
-            )
-        result = simstudy._format_replicate_rows(frames, scenario=scenario.name, replicate=0)
-        result.insert(0, "dataset", dataset)
-        result.insert(0, "pair", "P110_d0")
-        pair_frames.append(result)
-    actual_pairs = pd.concat(pair_frames, ignore_index=True)
+    actual_pairs = actual_pairs.loc[
+        actual_pairs["arm"].eq("gaussian") | actual_pairs["arm"].eq("log1p")
+    ].drop(columns=["arm"])
     expected_pairs = expected_pairs.loc[
         (expected_pairs["pair"] == "P110_d0")
         & (expected_pairs["replicate"] == 0)
