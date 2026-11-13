@@ -136,8 +136,14 @@ def _raw_screen_tables(
     candidate_errors: dict[str, float] | None = None,
     eta_error: float = 0.0,
     eta_late: bool = False,
+    eta_balanced_misses: bool = False,
     coverage: bool = True,
+    coverage_arm: str | None = None,
+    finite_failure_arm: str | None = None,
+    theta10_location_arm: str | None = None,
     pair_bias: dict[str, float] | None = None,
+    near_floor_arm: str | None = None,
+    near_rate_arm: str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Build compact raw tables for screen branch tests."""
     candidate_errors = candidate_errors or {"pearson": 0.01, "shiftlog": 0.01}
@@ -155,15 +161,34 @@ def _raw_screen_tables(
             for variant in ("within", "next_generation"):
                 for replicate in range(n_rep):
                     error = eta_error if arm == "eta" else candidate_errors.get(arm, 0.01)
-                    if scenario == "cole_counts_L70_theta10" and arm == "pearson":
-                        error = candidate_errors.get(arm, 0.01)
+                    if scenario == "cole_counts_L70_theta10" and arm == theta10_location_arm:
+                        error = 0.1
+                    estimate = 0.4 + error
+                    if arm == finite_failure_arm and replicate == 0:
+                        estimate = np.nan
                     late = (
                         eta_late
                         and arm == "eta"
                         and scenario in {"cole_counts_L47", "cole_counts_L110"}
                     )
-                    post_lo = 0.55 if late and variant == "next_generation" else 0.2
-                    post_hi = 0.3 if not coverage and scenario == "cole_counts_L110" else 0.7
+                    balanced = (
+                        eta_balanced_misses
+                        and arm == "eta"
+                        and scenario in {"cole_counts_L47", "cole_counts_L110"}
+                        and variant == "next_generation"
+                    )
+                    if balanced and replicate % 2 == 0:
+                        post_lo, post_hi = 0.55, 0.7
+                    elif balanced:
+                        post_lo, post_hi = 0.2, 0.3
+                    else:
+                        post_lo = 0.55 if late and variant == "next_generation" else 0.2
+                        coverage_failure = (
+                            not coverage
+                            and scenario == "cole_counts_L110"
+                            and (coverage_arm is None or arm == coverage_arm)
+                        )
+                        post_hi = 0.3 if coverage_failure else 0.7
                     replicate_rows.append(
                         {
                             "arm": arm,
@@ -171,7 +196,7 @@ def _raw_screen_tables(
                                 scenario=scenario,
                                 replicate=replicate,
                                 variant=variant,
-                                estimate=0.4 + error,
+                                estimate=estimate,
                                 truth=0.35,
                                 truth_pop=0.4,
                                 post_lo=post_lo,
@@ -202,6 +227,13 @@ def _raw_screen_tables(
                     )
                     for arm in ("log1p", "pearson", "shiftlog"):
                         bias = pair_bias.get(arm, 0.0)
+                        truth_pop = 0.36
+                        if near_floor_arm == arm and offset == 25:
+                            truth_pop = 0.2
+                        estimate = truth_pop + bias
+                        post_lo, post_hi = 0.2, 0.7
+                        if near_rate_arm == arm and offset in (0, 10):
+                            post_lo, post_hi = 0.8, 0.9
                         pair_rows.append(
                             {
                                 "arm": arm,
@@ -211,9 +243,11 @@ def _raw_screen_tables(
                                     scenario="cole_counts_L70",
                                     replicate=replicate,
                                     variant=variant,
-                                    estimate=0.36 + bias,
+                                    estimate=estimate,
                                     truth=0.35,
-                                    truth_pop=0.36,
+                                    truth_pop=truth_pop,
+                                    post_lo=post_lo,
+                                    post_hi=post_hi,
                                 ),
                             }
                         )
@@ -662,6 +696,72 @@ def test_screen_uses_truth_pop_and_respects_persistence_and_candidate_order() ->
         )["outcome"].iloc[0]["outcome"]
         == "advance:shiftlog"
     )
+
+
+def test_screen_each_criterion_fails_alone_and_persistence_requires_late_misses() -> None:
+    """Check each candidate criterion and each persistence failure mode independently (D11)."""
+
+    def assert_only_false(result: dict[str, pd.DataFrame], candidate: str, criterion: str) -> None:
+        rows = result["screen"].loc[result["screen"]["candidate"] == candidate]
+        assert not bool(rows.loc[rows["criterion"] == criterion, "met"].iloc[0])
+        other = rows.loc[~rows["criterion"].eq(criterion), "met"]
+        assert other.all()
+
+    cases = (
+        ({"finite_failure_arm": "pearson"}, "finite_rows"),
+        ({"coverage": False, "coverage_arm": "pearson"}, "coverage"),
+        ({"pair_bias": {"pearson": 0.1, "shiftlog": 0.0, "log1p": 0.0}}, "pair_bias"),
+        ({"near_floor_arm": "pearson"}, "near_pairing"),
+        ({"near_rate_arm": "pearson"}, "near_pairing"),
+        ({"theta10_location_arm": "pearson"}, "location"),
+    )
+    for changes, criterion in cases:
+        reps, pairs, _ = _raw_screen_tables(n_rep=6, **changes)
+        result = diag.screen(
+            reps, pairs, pd.DataFrame(), n_rep=6, seed=7, make_rng=np.random.default_rng
+        )
+        assert_only_false(result, "pearson", criterion)
+        assert result["outcome"].iloc[0]["outcome"] == "advance:shiftlog"
+
+    balanced_reps, balanced_pairs, _ = _raw_screen_tables(
+        n_rep=6, eta_error=0.11, eta_balanced_misses=True
+    )
+    balanced = diag.screen(
+        balanced_reps,
+        balanced_pairs,
+        pd.DataFrame(),
+        n_rep=6,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    persistence = balanced["screen"].loc[
+        balanced["screen"]["criterion"] == "persistence_before_counting"
+    ].iloc[0]
+    assert not bool(persistence["met"])
+    eta_summary = balanced["singles_summary"].loc[
+        (balanced["singles_summary"]["arm"] == "eta")
+        & (balanced["singles_summary"]["variant"] == "next_generation")
+        & balanced["singles_summary"]["scenario"].isin(
+            ("cole_counts_L47", "cole_counts_L110")
+        )
+    ]
+    assert (eta_summary["median_err"] >= 0.10).all()
+    assert (eta_summary["late_miss"] == eta_summary["early_miss"]).all()
+    assert (eta_summary["late_miss"] > 0).all()
+
+    no_miss_reps, no_miss_pairs, _ = _raw_screen_tables(n_rep=6, eta_error=0.11)
+    no_miss = diag.screen(
+        no_miss_reps,
+        no_miss_pairs,
+        pd.DataFrame(),
+        n_rep=6,
+        seed=7,
+        make_rng=np.random.default_rng,
+    )
+    no_miss_persistence = no_miss["screen"].loc[
+        no_miss["screen"]["criterion"] == "persistence_before_counting"
+    ].iloc[0]
+    assert not bool(no_miss_persistence["met"])
 
 
 def test_pairs_summary_bias_diff_matches_bias_result_and_empty_strata() -> None:
