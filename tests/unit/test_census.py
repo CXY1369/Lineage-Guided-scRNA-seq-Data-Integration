@@ -606,3 +606,28 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
 
     assert result.loc[result["cell"] == "ABa", "earlier"].item() == "AB"
     assert result.loc[result["cell"] == "ABa", "later"].item() == "ABa"
+
+
+def test_rule_specific_status_uses_its_own_separability_class() -> None:
+    """Keep the (a) and (b) status classes independent in the sensitivity table (T7)."""
+    unit = Unit(
+        "U0001", frozenset({"A", "B"}), frozenset(), frozenset()
+    )
+    window = UnitWindow(unit, "28", "", "primary")
+    row = {
+        "has_cross_lineage": False,
+        "p1_union_equal": True,
+        "p2_disjoint_a": True,
+        "p2_disjoint_b": True,
+        "p3_n_complete_a": 2,
+        "p3_n_complete_b": -1,
+        "c4_pass_a": True,
+        "c4_pass_b": True,
+        "n_batches_a": 2,
+        "n_batches_b": 2,
+        "class_a": "unseparable",
+        "class_b": "singleton",
+    }
+
+    assert window_status(window, row, rule="a") == "sensitivity_only"
+    assert window_status(window, row, rule="b") == "primary"
