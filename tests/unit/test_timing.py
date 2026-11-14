@@ -334,3 +334,27 @@ def test_member_intervals_marks_invalid_large_time_without_using_expression() ->
     row = intervals.iloc[0]
     assert bool(row["empty"])
     assert row["reason"] == "no_valid_time"
+
+
+def test_stage_windows_unions_atomic_members_separately_by_stage() -> None:
+    """Build each stage composition from only its QC-passing observations (T3)."""
+    times = read_lineage_times(FIXTURES / "lineage_tiny.tsv").loc[["A", "B", "C"]]
+    spread = _spread(
+        [
+            (cell, event, 0.0)
+            for cell in ("A", "B", "C")
+            for event in ("birth", "division")
+        ]
+    )
+    obs = pd.DataFrame(
+        {
+            "dataset": ["cole", "cole"],
+            "stage_nominal": ["1", "2"],
+            "label_set": ["A|B", "C"],
+        }
+    )
+
+    windows = stage_windows(obs, times, spread, expected={"1": 2, "2": 1})
+
+    assert windows[["stage", "n_atomic"]].values.tolist() == [["1", 2], ["2", 1]]
+    assert windows.set_index("stage").loc["1", "raw_lo"] == pytest.approx(12.0)
