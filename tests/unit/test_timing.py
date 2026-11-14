@@ -298,6 +298,34 @@ def test_large_time_band_discards_open_quantile_from_isotonic_fit() -> None:
     assert row["u"] == np.inf
 
 
+def test_member_intervals_records_empty_intersection_with_own_lifespan() -> None:
+    """Record an empty clipped interval as outside the member's widened lifespan (T5)."""
+    times = read_lineage_times(FIXTURES / "lineage_tiny.tsv")
+    obs = pd.DataFrame(
+        {
+            "dataset": ["cole"],
+            "obs_id": ["outside"],
+            "embryo_id": ["e1"],
+            "batch": ["b1"],
+            "stage_nominal": ["3"],
+            "large_time": [np.nan],
+            "label_set": ["A"],
+        }
+    )
+    windows = pd.DataFrame({"dataset": ["cole"], "stage": ["3"], "lo": [35.0], "hi": [40.0]})
+
+    intervals = member_intervals(
+        obs,
+        times,
+        _spread([("A", "birth", 0.0), ("A", "division", 0.0)]),
+        rule="stage_window",
+        windows=windows,
+    )
+
+    assert bool(intervals.loc[0, "empty"])
+    assert intervals.loc[0, "reason"] == "outside_own_lifespan"
+
+
 def test_member_intervals_computes_phase_and_keeps_open_germline_rows() -> None:
     """Compute half-open member intervals and NaN phases for open lifespans."""
     times = read_lineage_times(FIXTURES / "lineage_tiny.tsv")
