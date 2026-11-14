@@ -738,19 +738,37 @@ def census_summary(
     return pd.DataFrame(output)
 
 
-def _complete_label_unions(
-    frame: pd.DataFrame, stage: str, expected: int | None
-) -> list[frozenset[str]]:
+def _stage_label_unions(frame: pd.DataFrame, stage: str) -> list[frozenset[str]]:
     selected = frame.loc[frame["stage_nominal"].astype(str).eq(stage)].copy()
-    complete: list[frozenset[str]] = []
+    unions: list[frozenset[str]] = []
     for _, embryo in selected.groupby("embryo_id", sort=True, dropna=False):
         cells = frozenset().union(*(_parse(value) for value in embryo["label_set"]))
-        library_cells = (
-            int(embryo["cells_per_library"].sum()) if "cells_per_library" in embryo else len(cells)
-        )
-        if cells and (expected is None or (len(cells) == expected and library_cells == expected)):
-            complete.append(cells)
-    return complete
+        if cells:
+            unions.append(cells)
+    return unions
+
+
+def _bracket_counts(frame: pd.DataFrame, stage: str, target: frozenset[str]) -> tuple[int, int]:
+    """Count coverage and complete embryos for one bracket target label set."""
+    if not target:
+        return 0, 0
+    selected = frame.loc[frame["stage_nominal"].astype(str).eq(stage)]
+    n_cover = 0
+    n_complete = 0
+    for _, embryo in selected.groupby("embryo_id", sort=True, dropna=False):
+        intersecting = embryo.loc[
+            embryo["label_set"].map(lambda value: bool(_parse(value) & target))
+        ]
+        if intersecting.empty:
+            continue
+        label_union = frozenset().union(*(_parse(value) for value in intersecting["label_set"]))
+        if not target.issubset(label_union):
+            continue
+        n_cover += 1
+        library_cells = int(intersecting["cells_per_library"].sum())
+        if label_union == target and library_cells == len(target):
+            n_complete += 1
+    return n_cover, n_complete
 
 
 def bracket_table(
@@ -780,11 +798,12 @@ def bracket_table(
     Notes
     -----
     Design ref: task spec 0c1 §9 and D13. ``later`` uses only direct children; it never
-    falls through to grandchildren. The counts use complete Cole embryos.
+    falls through to grandchildren. Cole counts retain coverage and separately apply
+    the complete-embryo rule to observations whose labels intersect the target.
     """
-    k24_list = _complete_label_unions(obs_tintori, "16-cell", None)
-    k15_list = _complete_label_unions(obs_cole, "15", None)
-    k28_list = _complete_label_unions(obs_cole, "28", None)
+    k24_list = _stage_label_unions(obs_tintori, "16-cell")
+    k15_list = _stage_label_unions(obs_cole, "15")
+    k28_list = _stage_label_unions(obs_cole, "28")
     k24 = frozenset().union(*k24_list) if k24_list else frozenset()
     k15 = frozenset().union(*k15_list) if k15_list else frozenset()
     k28 = frozenset().union(*k28_list) if k28_list else frozenset()
@@ -807,18 +826,18 @@ def bracket_table(
         else:
             children = [name for name, value in times[parent_column].items() if str(value) == cell]
             later = "|".join(sorted(child for child in children if child in k28))
+        cover15, complete15 = _bracket_counts(obs_cole, "15", _parse(earlier))
+        cover28, complete28 = _bracket_counts(obs_cole, "28", _parse(later))
         rows.append(
             {
                 "cell": cell,
                 "tintori_label": labels.get(cell, ""),
                 "earlier": earlier,
                 "later": later,
-                "n_complete_cole15": sum(_parse(earlier).issubset(embryo) for embryo in k15_list)
-                if earlier
-                else 0,
-                "n_complete_cole28": sum(_parse(later).issubset(embryo) for embryo in k28_list)
-                if later
-                else 0,
+                "n_cover_cole15": cover15,
+                "n_complete_cole15": complete15,
+                "n_cover_cole28": cover28,
+                "n_complete_cole28": complete28,
                 "same_cell_all_three": cell in k15 and cell in k24 and cell in k28,
                 "interpolation_check_unit": cell == "Ea",
             }
@@ -830,7 +849,9 @@ def bracket_table(
             "tintori_label",
             "earlier",
             "later",
+            "n_cover_cole15",
             "n_complete_cole15",
+            "n_cover_cole28",
             "n_complete_cole28",
             "same_cell_all_three",
             "interpolation_check_unit",

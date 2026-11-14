@@ -59,6 +59,43 @@ def test_bracket_table_is_complete_and_marks_only_ea(derived_file) -> None:
     assert int(table["interpolation_check_unit"].map(_bool).sum()) == 1
 
 
+def test_bracket_counts_match_cover_and_complete_contract(derived_file) -> None:
+    """Check D29's bracket columns and hand-written coverage/completeness values."""
+    table = _read(derived_file("census0c1/tintori_bracket.tsv"))
+    assert table.columns.tolist() == [
+        "cell",
+        "tintori_label",
+        "earlier",
+        "later",
+        "n_cover_cole15",
+        "n_complete_cole15",
+        "n_cover_cole28",
+        "n_complete_cole28",
+        "same_cell_all_three",
+        "interpolation_check_unit",
+    ]
+    expected = {
+        "ABplaa": (5, 0, 6, 0),
+        "ABalap": (4, 4, 4, 3),
+        "Ea": (3, 3, 4, 4),
+    }
+    for cell, values in expected.items():
+        row = table.loc[table["cell"].eq(cell)].iloc[0]
+        actual = tuple(int(row[column]) for column in table.columns[4:8])
+        assert actual == values
+    complete = table[
+        ["n_cover_cole15", "n_complete_cole15", "n_cover_cole28", "n_complete_cole28"]
+    ].apply(pd.to_numeric)
+    differs = (complete.iloc[:, 0] != complete.iloc[:, 1]) | (
+        complete.iloc[:, 2] != complete.iloc[:, 3]
+    )
+    assert int(differs.sum()) == 13
+    assert (
+        int(((complete["n_complete_cole15"] == 0) & (complete["n_complete_cole28"] == 0)).sum())
+        == 12
+    )
+
+
 def test_stage_split_and_support_counts_match_spec(derived_file) -> None:
     """Check D24's stage-split effects, support count, and 52-window total."""
     cole_large = _read(derived_file("census0c1/unitwin_cole_large.tsv"))

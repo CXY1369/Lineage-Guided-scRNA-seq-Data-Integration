@@ -1277,6 +1277,88 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
     assert result.loc[result["cell"] == "XY", "later"].item() == ""
 
 
+def test_bracket_table_separates_coverage_from_completeness() -> None:
+    """Check D13's cover-versus-complete bracket counts."""
+    times = pd.DataFrame(
+        {
+            "parent": ["", "P0", "P0", "P0"],
+            "birth": [np.nan, 1.0, 1.0, 1.0],
+            "division": [1.0, 2.0, 2.0, 2.0],
+        },
+        index=pd.Index(["P0", "X", "Y", "Z"], name="name"),
+    )
+    tintori = _obs(
+        [
+            {
+                "obs_id": "t",
+                "embryo_id": "te",
+                "batch": "tb",
+                "stage_nominal": "16-cell",
+                "label_raw": "X",
+                "label_set": "X",
+                "cells_per_library": 1,
+            }
+        ],
+        "tintori",
+    )
+    cole = _obs(
+        [
+            {
+                "obs_id": "c15_alone",
+                "embryo_id": "e_alone",
+                "batch": "b",
+                "stage_nominal": "15",
+                "label_raw": "X",
+                "label_set": "X",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c15_larger",
+                "embryo_id": "e_larger",
+                "batch": "b",
+                "stage_nominal": "15",
+                "label_raw": "X/Y",
+                "label_set": "X|Y",
+                "cells_per_library": 2,
+            },
+            {
+                "obs_id": "c15_duplicate_1",
+                "embryo_id": "e_duplicate",
+                "batch": "b",
+                "stage_nominal": "15",
+                "label_raw": "X",
+                "label_set": "X",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c15_duplicate_2",
+                "embryo_id": "e_duplicate",
+                "batch": "b",
+                "stage_nominal": "15",
+                "label_raw": "X",
+                "label_set": "X",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c28",
+                "embryo_id": "e28",
+                "batch": "b",
+                "stage_nominal": "28",
+                "label_raw": "X",
+                "label_set": "X",
+                "cells_per_library": 1,
+            },
+        ],
+        "cole",
+    )
+
+    result = bracket_table(tintori, cole, times)
+    row = result.loc[result["cell"] == "X"].iloc[0]
+
+    assert int(row["n_cover_cole15"]) == 3
+    assert int(row["n_complete_cole15"]) == 1
+
+
 def test_rule_specific_status_uses_its_own_separability_class() -> None:
     """Keep the (a) and (b) status classes independent in the sensitivity table (T7)."""
     unit = Unit("U0001", frozenset({"A", "B"}), frozenset(), frozenset())
