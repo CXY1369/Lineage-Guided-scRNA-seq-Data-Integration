@@ -1,0 +1,8 @@
+name	parent	birth_time	division_time
+P0			
+A	P0	10	30
+B	P0	12	25
+C	P0	11	18
+X	P0	2	4
+Z2	P0	1	
+Z3	Z2	2	
