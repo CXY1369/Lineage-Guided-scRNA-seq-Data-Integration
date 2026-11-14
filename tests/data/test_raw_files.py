@@ -22,10 +22,10 @@ def test_fixed_raw_sources_have_expected_checksums(raw_file) -> None:
 
 
 def test_tintori_rpkm_and_manifest_have_expected_counts(raw_file) -> None:
-    """Check 219 Tintori RPKM files and 232 manifest rows (T1.5)."""
+    """Check 219 Tintori RPKM files and 249 manifest rows (0c1 T1; T1.5)."""
     raw_file("MANIFEST.tsv")
     rpkm_files = sorted((RAW_DIR / "tintori2016/rpkm").glob("*_RPKM.txt.gz"))
     table = pd.read_csv(RAW_DIR / "MANIFEST.tsv", sep="\t", dtype=str)
 
     assert len(rpkm_files) == 219
-    assert len(table) == 232
+    assert len(table) == 249  # 0c1 T1 adds the 17 CShaper sources.
