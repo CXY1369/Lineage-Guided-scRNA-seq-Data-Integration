@@ -647,19 +647,13 @@ def check_unit_window(
 def _summary_row(
     group: list[Mapping[str, Any]], layer: str, stage_a: str, stage_b: str
 ) -> dict[str, object]:
-    first = group[0]
+    is_large = any("status_a" in item or "c4_pass_a" in item for item in group)
     row: dict[str, object] = {
         "layer": layer,
         "stage_a": stage_a,
         "stage_b": stage_b,
-        "n_atomic_a": first.get(
-            "n_atomic_a",
-            _stage_size("tintori" if layer in {"primary", "bracket"} else "cole", stage_a),
-        ),
-        "n_atomic_b": first.get(
-            "n_atomic_b",
-            _stage_size("cole", stage_b) if stage_b else np.nan,
-        ),
+        "n_atomic_a": _stage_size("cole" if is_large else "tintori", stage_a),
+        "n_atomic_b": np.nan if is_large else _stage_size("cole", stage_b),
         "n_unit_windows": len(group),
         "n_c1_pass": sum(bool(item.get("p1_union_equal", False)) for item in group),
         "n_c2_pass": sum(
@@ -669,8 +663,10 @@ def _summary_row(
         "n_c3_a_ge2": sum(
             int(item.get("p3_n_complete_a", -1)) >= MIN_COMPLETE_EMBRYOS for item in group
         ),
-        "n_c3_b_ge2": sum(
-            int(item.get("p3_n_complete_b", -1)) >= MIN_COMPLETE_EMBRYOS for item in group
+        "n_c3_b_ge2": (
+            np.nan
+            if is_large
+            else sum(int(item.get("p3_n_complete_b", -1)) >= MIN_COMPLETE_EMBRYOS for item in group)
         ),
         "n_c4_pass": sum(bool(item.get("c4_pass_b", item.get("c4_pass", False))) for item in group),
         "n_cross_lineage": sum(bool(item.get("has_cross_lineage", False)) for item in group),
@@ -679,7 +675,6 @@ def _summary_row(
         row[f"n_status_{status}"] = sum(
             item.get("status_b", item.get("status")) == status for item in group
         )
-    is_large = any("status_a" in item or "c4_pass_a" in item for item in group)
     if is_large:
         row["n_c4_pass_a"] = sum(bool(item.get("c4_pass_a", False)) for item in group)
         for status in _STATUSES:
@@ -690,6 +685,12 @@ def _summary_row(
         row["n_obs_large"] = sum(int(item.get("n_obs_large", 0)) for item in group)
         row["n_eligible_a"] = sum(int(item.get("n_eligible_a", 0)) for item in group)
         row["n_eligible_b"] = sum(int(item.get("n_eligible_b", 0)) for item in group)
+        row["n_large_support_a"] = sum(
+            int(item.get("n_batches_a", 0)) >= MIN_LARGE_BATCHES for item in group
+        )
+        row["n_large_support_b"] = sum(
+            int(item.get("n_batches_b", 0)) >= MIN_LARGE_BATCHES for item in group
+        )
     return row
 
 

@@ -10,6 +10,7 @@ from lgi.anchors import Unit
 from lgi.census import (
     UnitWindow,
     bracket_table,
+    census_summary,
     check_unit_window,
     large_eligibility,
     separability,
@@ -898,6 +899,73 @@ def test_cole_large_class_uses_full_cole_and_tintori_frames() -> None:
         obs_tintori=_obs([], "tintori"),
     )
     assert row_large_only["class_b"] == "unseparable"
+
+
+def test_census_summary_uses_stage_compositions_and_large_support() -> None:
+    """Check D28's composition sizes, blanks, and separate Large support counts."""
+    rows = [
+        {
+            "layer": "primary",
+            "stage_a": "28",
+            "stage_b": "",
+            "unit_id": "U0001",
+            "n_atomic_a": 1,
+            "n_atomic_b": 1,
+            "p1_union_equal": True,
+            "p2_disjoint_a": True,
+            "p2_disjoint_b": True,
+            "p3_n_complete_a": 2,
+            "p3_n_complete_b": -1,
+            "c4_pass_b": True,
+            "c4_pass_a": True,
+            "has_cross_lineage": False,
+            "status": "primary",
+            "status_a": "primary",
+            "status_b": "primary",
+            "class_a": "singleton",
+            "class_b": "singleton",
+            "n_batches_a": 2,
+            "n_batches_b": 1,
+            "n_obs_large": 3,
+            "n_eligible_a": 3,
+            "n_eligible_b": 3,
+        },
+        {
+            "layer": "primary",
+            "stage_a": "28",
+            "stage_b": "",
+            "unit_id": "U0002",
+            "n_atomic_a": 2,
+            "n_atomic_b": 2,
+            "p1_union_equal": True,
+            "p2_disjoint_a": True,
+            "p2_disjoint_b": True,
+            "p3_n_complete_a": 2,
+            "p3_n_complete_b": -1,
+            "c4_pass_b": True,
+            "c4_pass_a": True,
+            "has_cross_lineage": False,
+            "status": "primary",
+            "status_a": "primary",
+            "status_b": "primary",
+            "class_a": "singleton",
+            "class_b": "singleton",
+            "n_batches_a": 1,
+            "n_batches_b": 2,
+            "n_obs_large": 2,
+            "n_eligible_a": 2,
+            "n_eligible_b": 2,
+        },
+    ]
+
+    result = census_summary(rows, pair="cole_large")
+    summary = result.iloc[0]
+
+    assert int(summary["n_atomic_a"]) == 28
+    assert summary["n_atomic_b"] != summary["n_atomic_b"]
+    assert summary["n_c3_b_ge2"] != summary["n_c3_b_ge2"]
+    assert int(summary["n_large_support_a"]) == 1
+    assert int(summary["n_large_support_b"]) == 1
 
 
 def test_cole_large_windows_use_cole_stage_when_large_stage_is_blank() -> None:
