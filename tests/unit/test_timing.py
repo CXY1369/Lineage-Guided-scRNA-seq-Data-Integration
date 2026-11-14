@@ -273,6 +273,8 @@ def test_large_time_band_applies_inclusive_pooling_monotonicity_and_open_cap() -
     assert indexed.loc[70.0, "u_raw"] == np.inf
     assert indexed.loc[70.0, "u"] == np.inf
     assert indexed.loc[80.0, "u"] == np.inf
+    assert indexed.loc[0.0, "n_pool"] == 29
+    assert indexed.loc[-1.0, "n_pool"] == 0
     assert bool(indexed.loc[1000.0, "low_n"])
     assert (band.loc[np.isfinite(band["u"]), "u"] < 1000.0).all()
     assert OPEN_CAP == 10000.0
@@ -281,6 +283,19 @@ def test_large_time_band_applies_inclusive_pooling_monotonicity_and_open_cap() -
     assert bool(excluded.set_index("large_time").loc[50.0, "low_n"])
     assert excluded.set_index("large_time").loc[50.0, "n_pool"] == 0
     assert LARGE_BAND_MIN_N == 30
+
+
+def test_large_time_band_discards_open_quantile_from_isotonic_fit() -> None:
+    """Convert an interpolated OPEN_CAP quantile to infinity before fitting (T4)."""
+    rows = [(f"finite_{index}", "b", "A", 100.0) for index in range(29)]
+    rows.append(("open", "b", "Z2", 100.0))
+
+    band = large_time_band(_large_observations(rows), _large_times())
+    row = band.set_index("large_time").loc[100.0]
+
+    assert row["n_pool"] == 30
+    assert row["u_raw"] == np.inf
+    assert row["u"] == np.inf
 
 
 def test_member_intervals_computes_phase_and_keeps_open_germline_rows() -> None:
