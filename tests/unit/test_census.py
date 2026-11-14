@@ -175,6 +175,92 @@ def test_large_eligibility_records_all_failing_members_and_reason_precedence() -
     assert result.loc[0, "failing_cells"] == "A|B"
 
 
+def test_large_eligibility_uses_the_window_stage_and_requires_each_cole_member() -> None:
+    """Check D26's stage-specific Cole intervals and absent-member rule."""
+    unit = Unit(
+        "U0001",
+        frozenset({"A", "B"}),
+        frozenset({frozenset({"A", "B"})}),
+        frozenset({frozenset({"A", "B"})}),
+    )
+    obs_large = _obs(
+        [
+            {
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "large_time": 10.0,
+            }
+        ],
+        "large",
+    )
+    cole = _intervals(
+        [
+            {
+                "dataset": "cole",
+                "obs_id": f"c_{stage}_{cell}",
+                "embryo_id": "e1",
+                "batch": "c1",
+                "stage_nominal": stage,
+                "large_time": np.nan,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 40.0,
+                "time_lo": lo,
+                "time_hi": hi,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+            for stage, lo, hi, cells in (
+                ("28", 0.0, 20.0, ("A", "B")),
+                ("51", 5.0, 15.0, ("A",)),
+            )
+            for cell in cells
+        ]
+    )
+    large = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 40.0,
+                "time_lo": 5.0,
+                "time_hi": 15.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "large_band",
+                "reason": "",
+            }
+            for cell in ("A", "B")
+        ]
+    )
+
+    result_28 = large_eligibility(
+        UnitWindow(unit, "28", "", "primary"), obs_large, cole, large, rule="b"
+    )
+    result_51 = large_eligibility(
+        UnitWindow(unit, "51", "", "primary"), obs_large, cole, large, rule="b"
+    )
+
+    assert bool(result_28.loc[0, "eligible"])
+    assert not bool(result_51.loc[0, "eligible"])
+    assert result_51.loc[0, "reason"] == "no_overlap"
+    assert result_51.loc[0, "failing_cells"] == "B"
+
+
 def test_condition_four_reports_union_lost_without_combining_large_intervals() -> None:
     """Check D10 that an eligible subset cannot be rescued by interval unioning."""
     unit = Unit(

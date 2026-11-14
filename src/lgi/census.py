@@ -183,11 +183,15 @@ def _first_interval(
     return rows.iloc[0].to_dict()
 
 
-def _first_stage_interval(intervals: pd.DataFrame, cell: str) -> Mapping[str, Any] | None:
+def _first_stage_interval(
+    intervals: pd.DataFrame, cell: str, stage: str
+) -> Mapping[str, Any] | None:
     if intervals.empty:
         return None
     rows = intervals.loc[
-        intervals["cell"].astype(str).eq(cell) & intervals["rule"].astype(str).eq("stage_window")
+        intervals["cell"].astype(str).eq(cell)
+        & intervals["stage_nominal"].astype(str).eq(stage)
+        & intervals["rule"].astype(str).eq("stage_window")
     ]
     if rows.empty:
         return None
@@ -208,6 +212,7 @@ def _eligibility_record(
     cells: frozenset[str],
     intervals_cole: pd.DataFrame,
     intervals_large: pd.DataFrame,
+    stage: str,
     rule: str,
 ) -> dict[str, object]:
     obs_id = str(obs_row["obs_id"])
@@ -217,7 +222,7 @@ def _eligibility_record(
         )
         for cell in cells
     }
-    cole_rows = {cell: _first_stage_interval(intervals_cole, cell) for cell in cells}
+    cole_rows = {cell: _first_stage_interval(intervals_cole, cell, stage) for cell in cells}
     invalid = not _valid_time(obs_row.get("large_time", np.nan))
     outside = {cell for cell, row in large_rows.items() if row is None or _is_empty(row)}
     no_overlap = {
@@ -307,7 +312,12 @@ def large_eligibility(
     selected = _unit_frame(obs_large, window.unit.label_sets_b, None)
     rows = [
         _eligibility_record(
-            row._asdict(), _parse(row.label_set), intervals_cole, intervals_large, rule
+            row._asdict(),
+            _parse(row.label_set),
+            intervals_cole,
+            intervals_large,
+            window.stage_a,
+            rule,
         )
         for row in selected.itertuples(index=False)
     ]
