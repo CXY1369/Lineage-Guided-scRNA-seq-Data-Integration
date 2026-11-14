@@ -175,6 +175,8 @@ def test_large_eligibility_records_all_failing_members_and_reason_precedence() -
     assert not bool(result.loc[0, "eligible"])
     assert result.loc[0, "reason"] == "outside_own_lifespan"
     assert result.loc[0, "failing_cells"] == "A|B"
+    assert "band_l" not in result.columns
+    assert "band_u" not in result.columns
 
 
 def test_large_eligibility_uses_the_window_stage_and_requires_each_cole_member() -> None:

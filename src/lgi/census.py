@@ -247,7 +247,6 @@ def _eligibility_record(
     else:
         reason = ""
         failing = set()
-    band_row = next((row for row in large_rows.values() if row is not None), {})
     return {
         "obs_id": obs_id,
         "batch": str(obs_row.get("batch", "")),
@@ -256,8 +255,6 @@ def _eligibility_record(
         "eligible": not reason,
         "reason": reason,
         "failing_cells": serialize_label_set(frozenset(failing)),
-        "band_l": band_row.get("band_l", band_row.get("time_lo", np.nan)),
-        "band_u": band_row.get("band_u", band_row.get("time_hi", np.nan)),
     }
 
 
@@ -286,8 +283,8 @@ def large_eligibility(
     Returns
     -------
     pandas.DataFrame
-        One row per Large observation with eligibility, reason, failing cells, and band
-        endpoints.
+        One row per Large observation with eligibility, reason, and failing cells. The
+        census script adds the timing-band endpoints when it writes its TSV.
 
     Raises
     ------
@@ -331,8 +328,6 @@ def large_eligibility(
             "eligible",
             "reason",
             "failing_cells",
-            "band_l",
-            "band_u",
         ],
     )
 
