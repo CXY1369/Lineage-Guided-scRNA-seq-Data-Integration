@@ -181,10 +181,24 @@ def test_cshaper_spread_uses_measured_neighbour_and_global_fallbacks() -> None:
             {"embryo": "00", "cell": "C", "event": "birth", "frame": 130, "s6_time": 130.0},
             {"embryo": "00", "cell": "D", "event": "birth", "frame": 1000, "s6_time": 1000.0},
         ]
+        + [
+            {
+                "embryo": f"{index:02d}",
+                "cell": "E",
+                "event": "birth",
+                "frame": 2000 + index,
+                "s6_time": 2000.0,
+            }
+            for index in range(10)
+        ]
     )
     times = pd.DataFrame(
-        {"parent": "P0", "birth": [100.0, 125.0, 130.0, 1000.0], "division": np.nan},
-        index=pd.Index(["A", "B", "C", "D"], name="name"),
+        {
+            "parent": "P0",
+            "birth": [100.0, 125.0, 130.0, 1000.0, 2000.0],
+            "division": np.nan,
+        },
+        index=pd.Index(["A", "B", "C", "D", "E"], name="name"),
     )
 
     spread = cshaper_spread(events, fits, times)
@@ -196,7 +210,7 @@ def test_cshaper_spread_uses_measured_neighbour_and_global_fallbacks() -> None:
     assert rows.loc[("C", "birth"), "source"] == "neighbour"
     assert rows.loc[("C", "birth"), "spread"] == pytest.approx(9.0)
     assert rows.loc[("D", "birth"), "source"] == "global"
-    assert rows.loc[("D", "birth"), "spread"] == pytest.approx(9.0)
+    assert rows.loc[("D", "birth"), "spread"] == pytest.approx(18.0)
 
 
 def test_stage_windows_reports_raw_and_widened_bounds_and_rejects_size() -> None:
@@ -273,6 +287,7 @@ def test_large_time_band_applies_inclusive_pooling_monotonicity_and_open_cap() -
     assert indexed.loc[70.0, "u_raw"] == np.inf
     assert indexed.loc[70.0, "u"] == np.inf
     assert indexed.loc[80.0, "u"] == np.inf
+    assert np.isfinite(indexed.loc[20.0, "u"])
     assert indexed.loc[0.0, "n_pool"] == 29
     assert indexed.loc[-1.0, "n_pool"] == 0
     assert bool(indexed.loc[1000.0, "low_n"])
@@ -383,11 +398,7 @@ def test_stage_windows_unions_atomic_members_separately_by_stage() -> None:
     """Build each stage composition from only its QC-passing observations (T3)."""
     times = read_lineage_times(FIXTURES / "lineage_tiny.tsv").loc[["A", "B", "C"]]
     spread = _spread(
-        [
-            (cell, event, 0.0)
-            for cell in ("A", "B", "C")
-            for event in ("birth", "division")
-        ]
+        [(cell, event, 0.0) for cell in ("A", "B", "C") for event in ("birth", "division")]
     )
     obs = pd.DataFrame(
         {

@@ -9,6 +9,7 @@ from lgi.anchors import Unit
 from lgi.census import (
     UnitWindow,
     bracket_table,
+    check_unit_window,
     large_eligibility,
     separability,
     unit_windows,
@@ -78,7 +79,7 @@ def test_large_eligibility_records_all_failing_members_and_reason_precedence() -
                 "obs_id": "l1",
                 "embryo_id": "e1",
                 "batch": "b1",
-                "stage_nominal": "",
+                "stage_nominal": "28",
                 "label_raw": "A/B",
                 "label_set": "A|B",
                 "large_time": 10.0,
@@ -329,6 +330,125 @@ def test_condition_four_reports_union_lost_without_combining_large_intervals() -
     assert eligibility.loc[1, "reason"] == "no_overlap"
 
 
+def test_check_unit_window_evaluates_both_large_rules() -> None:
+    """Check that the Large checker can select lifespan and calibrated intervals."""
+    unit = Unit(
+        "U0001",
+        frozenset({"A"}),
+        frozenset({frozenset({"A"})}),
+        frozenset({frozenset({"A"})}),
+    )
+    cole = _obs(
+        [
+            {
+                "obs_id": "c1",
+                "embryo_id": "e1",
+                "batch": "c1",
+                "stage_nominal": "28",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c_multi",
+                "embryo_id": "e_multi",
+                "batch": "b_multi",
+                "stage_nominal": "28",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "cells_per_library": 2,
+            },
+        ],
+        "cole",
+    )
+    large = _obs(
+        [
+            {
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "label_raw": "A",
+                "label_set": "A",
+                "large_time": 10.0,
+            }
+        ],
+        "large",
+    )
+    cole_intervals = _intervals(
+        [
+            {
+                "dataset": "cole",
+                "obs_id": "c1",
+                "embryo_id": "e1",
+                "batch": "c1",
+                "stage_nominal": "28",
+                "large_time": np.nan,
+                "cell": "A",
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 5.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+        ]
+    )
+    large_intervals = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": "A",
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "large_lifespan",
+                "reason": "",
+            },
+            {
+                "dataset": "large",
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": "A",
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 10.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "large_band",
+                "reason": "",
+            },
+        ]
+    )
+    row = check_unit_window(
+        UnitWindow(unit, "28", "", "primary"),
+        cole,
+        large,
+        cole_intervals,
+        large_intervals,
+    )
+
+    assert row["n_eligible_a"] == 1
+    assert row["n_eligible_b"] == 0
+
+
 def test_unit_windows_split_cole_stages() -> None:
     """Check D15 that Cole stages become independent windows."""
     unit = Unit(
@@ -379,6 +499,175 @@ def test_unit_windows_split_cole_stages() -> None:
     ]
 
 
+def test_large_rule_classes_use_each_rule_eligible_set() -> None:
+    """Check that the (a) class is not borrowed from the calibrated-band set."""
+    unit = Unit(
+        "U0001",
+        frozenset({"A", "B"}),
+        frozenset({frozenset({"A"}), frozenset({"B"})}),
+        frozenset({frozenset({"A", "B"}), frozenset({"A"})}),
+    )
+    window = UnitWindow(unit, "28", "", "primary")
+    cole = _obs(
+        [
+            {
+                "obs_id": "cA",
+                "embryo_id": "eA",
+                "batch": "cA",
+                "stage_nominal": "28",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "cB",
+                "embryo_id": "eB",
+                "batch": "cB",
+                "stage_nominal": "28",
+                "label_raw": "B",
+                "label_set": "B",
+                "cells_per_library": 1,
+            },
+        ],
+        "cole",
+    )
+    large = _obs(
+        [
+            {
+                "obs_id": "l_multi",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "28",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "large_time": 10.0,
+            },
+            {
+                "obs_id": "l_single",
+                "embryo_id": "e2",
+                "batch": "b2",
+                "stage_nominal": "28",
+                "label_raw": "A",
+                "label_set": "A",
+                "large_time": 10.0,
+            },
+        ],
+        "large",
+    )
+    cole_intervals = _intervals(
+        [
+            {
+                "dataset": "cole",
+                "obs_id": obs_id,
+                "embryo_id": obs_id,
+                "batch": obs_id,
+                "stage_nominal": "28",
+                "large_time": np.nan,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+            for obs_id, cell in (("cA", "A"), ("cB", "B"))
+        ]
+    )
+    large_intervals = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": obs_id,
+                "embryo_id": obs_id,
+                "batch": "b1" if obs_id == "l_multi" else "b2",
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": rule,
+                "reason": "",
+            }
+            for obs_id, cells in (("l_multi", ("A", "B")), ("l_single", ("A",)))
+            for cell in cells
+            for rule in ("large_lifespan", "large_band")
+        ]
+    )
+    large_intervals.loc[
+        (large_intervals["obs_id"] == "l_multi")
+        & (large_intervals["cell"] == "A")
+        & (large_intervals["rule"] == "large_band"),
+        ["time_lo", "time_hi", "empty"],
+    ] = [30.0, 40.0, True]
+
+    row = check_unit_window(window, cole, large, cole_intervals, large_intervals)
+
+    assert row["class_a"] == "separable"
+    assert row["class_b"] == "singleton"
+    assert row["c4_pass_b"] is False
+
+
+def test_cole_large_windows_use_cole_stage_when_large_stage_is_blank() -> None:
+    """Build Cole–Large windows from Cole stages because Large has no stage label (T6)."""
+    unit = Unit(
+        "U0001", frozenset({"A"}), frozenset({frozenset({"A"})}), frozenset({frozenset({"A"})})
+    )
+    cole = _obs(
+        [
+            {
+                "obs_id": "c1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "28",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c2",
+                "embryo_id": "e2",
+                "batch": "b2",
+                "stage_nominal": "51",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            },
+        ],
+        "cole",
+    )
+    large = _obs(
+        [
+            {
+                "obs_id": "l1",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+                "large_time": 10.0,
+            }
+        ],
+        "large",
+    )
+
+    windows = unit_windows([unit], cole, large, "cole", "large")
+
+    assert [(item.stage_a, item.stage_b, item.layer) for item in windows] == [
+        ("28", "", "primary"),
+        ("51", "", "primary"),
+    ]
+
+
 def test_separability_requires_singleton_labels() -> None:
     """Check D12 singleton, one-member separation, and unseparable classes."""
     assert separability([frozenset({"A"})], _obs([], "cole"), _obs([], "tintori")) == "singleton"
@@ -393,7 +682,16 @@ def test_separability_requires_singleton_labels() -> None:
                 "label_raw": "A",
                 "label_set": "A",
                 "cells_per_library": 1,
-            }
+            },
+            {
+                "obs_id": "c_multi",
+                "embryo_id": "e_multi",
+                "batch": "b_multi",
+                "stage_nominal": "28",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "cells_per_library": 2,
+            },
         ],
         "cole",
     )
@@ -558,11 +856,11 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
     """Check D13 bracket lookup for same-cell, mother, child, and missing-ancestor cases."""
     times = pd.DataFrame(
         {
-            "parent": ["", "P0", "P0", "AB", "AB"],
-            "birth": [np.nan, 1.0, 1.0, 2.0, 2.0],
-            "division": [1.0, 2.0, 2.0, 3.0, 3.0],
+            "parent": ["", "P0", "P0", "AB", "AB", "P0", "XY", "XYa"],
+            "birth": [np.nan, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 3.0],
+            "division": [1.0, 2.0, 2.0, 3.0, 3.0, 2.0, 3.0, 4.0],
         },
-        index=pd.Index(["P0", "AB", "CD", "ABa", "ABp"], name="name"),
+        index=pd.Index(["P0", "AB", "CD", "ABa", "ABp", "XY", "XYa", "XYaa"], name="name"),
     )
     tintori = _obs(
         [
@@ -574,7 +872,16 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
                 "label_raw": "ABa",
                 "label_set": "ABa",
                 "cells_per_library": 1,
-            }
+            },
+            {
+                "obs_id": "t_missing_child",
+                "embryo_id": "te2",
+                "batch": "tb2",
+                "stage_nominal": "16-cell",
+                "label_raw": "XY",
+                "label_set": "XY",
+                "cells_per_library": 1,
+            },
         ],
         "tintori",
     )
@@ -598,6 +905,15 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
                 "label_set": "ABa",
                 "cells_per_library": 1,
             },
+            {
+                "obs_id": "c28_grandchild",
+                "embryo_id": "e28_grandchild",
+                "batch": "b",
+                "stage_nominal": "28",
+                "label_raw": "XYaa",
+                "label_set": "XYaa",
+                "cells_per_library": 1,
+            },
         ],
         "cole",
     )
@@ -606,13 +922,12 @@ def test_bracket_table_uses_parent_and_children_without_grandchildren() -> None:
 
     assert result.loc[result["cell"] == "ABa", "earlier"].item() == "AB"
     assert result.loc[result["cell"] == "ABa", "later"].item() == "ABa"
+    assert result.loc[result["cell"] == "XY", "later"].item() == ""
 
 
 def test_rule_specific_status_uses_its_own_separability_class() -> None:
     """Keep the (a) and (b) status classes independent in the sensitivity table (T7)."""
-    unit = Unit(
-        "U0001", frozenset({"A", "B"}), frozenset(), frozenset()
-    )
+    unit = Unit("U0001", frozenset({"A", "B"}), frozenset(), frozenset())
     window = UnitWindow(unit, "28", "", "primary")
     row = {
         "has_cross_lineage": False,

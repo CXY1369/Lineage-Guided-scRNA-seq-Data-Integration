@@ -158,6 +158,7 @@ if __name__ == "__main__":
     intervals_cole = _read_tsv(timing_paths[3])
     intervals_large_b = _read_tsv(timing_paths[4])
     intervals_large_a = _read_tsv(timing_paths[5])
+    intervals_large = pd.concat([intervals_large_a, intervals_large_b], ignore_index=True)
     del stage_windows
     h5ad_paths = {
         dataset: DERIVED_DIR / f"h5ad/{dataset}.h5ad" for dataset in ("tintori", "cole", "large")
@@ -178,7 +179,7 @@ if __name__ == "__main__":
     eligibility_rows = []
     sensitivity_rows = []
     for window in windows_cl:
-        row = _window_row(window, obs["cole"], obs["large"], intervals_cole, intervals_large_b)
+        row = _window_row(window, obs["cole"], obs["large"], intervals_cole, intervals_large)
         eligibility_rows.append(_eligibility_rows(row, band))
         sensitivity_rows.append(_sensitivity_row(row))
         rows_cl.append(row)

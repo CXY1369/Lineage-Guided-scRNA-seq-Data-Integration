@@ -135,6 +135,10 @@ def unit_windows(
         elif stages_a and stages_b:
             for stage_a in sorted(stages_a, key=lgi.anchors.stage_sort_key):
                 windows.append(UnitWindow(unit, stage_a, "", "primary"))
+        elif stages_a and unit.label_sets_b and not stages_b:
+            for stage_a in sorted(stages_a, key=lgi.anchors.stage_sort_key):
+                if not _unit_frame(obs_b, unit.label_sets_b, None).empty:
+                    windows.append(UnitWindow(unit, stage_a, "", "primary"))
     return windows
 
 

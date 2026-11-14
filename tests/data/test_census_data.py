@@ -64,12 +64,12 @@ def test_stage_split_and_support_counts_match_spec(derived_file) -> None:
     cole_large = _read(derived_file("census0c1/unitwin_cole_large.tsv"))
     for unit_id in ("U0264", "U0286"):
         rows = cole_large.loc[cole_large["unit_id"].eq(unit_id)]
-        assert rows["stage_a"].tolist() == ["28", "51"]
+        assert rows["stage_a"].astype(str).tolist() == ["28", "51"]
         assert rows["p1_union_equal"].map(_bool).all()
         assert rows["p2_disjoint_a"].map(_bool).all()
         assert rows["p2_disjoint_b"].map(_bool).all()
     u0013 = cole_large.loc[
-        cole_large["unit_id"].eq("U0013") & cole_large["stage_a"].isin(["51", "102"])
+        cole_large["unit_id"].eq("U0013") & cole_large["stage_a"].astype(str).isin(["51", "102"])
     ]
     assert (~u0013["p1_union_equal"].map(_bool)).all()
     assert (u0013["status"].eq("excluded_cross_lineage")).all()
@@ -77,8 +77,8 @@ def test_stage_split_and_support_counts_match_spec(derived_file) -> None:
     tintori_cole = _read(derived_file("census0c1/unitwin_tintori_cole.tsv"))
     p3 = tintori_cole.loc[
         tintori_cole["unit_id"].eq("U0100")
-        & tintori_cole["stage_a"].eq("8-cell")
-        & tintori_cole["stage_b"].eq("8")
+        & tintori_cole["stage_a"].astype(str).eq("8-cell")
+        & tintori_cole["stage_b"].astype(str).eq("8")
     ]
     assert len(p3) == 1
     assert int(p3.iloc[0]["p3_n_complete_b"]) == 3
@@ -96,6 +96,14 @@ def test_stage_split_and_support_counts_match_spec(derived_file) -> None:
 def test_large_sensitivity_table_reports_rule_changes(derived_file) -> None:
     """Check the per-observation (a)/(b) sensitivity totals and status changes."""
     table = _read(derived_file("census0c1/c4_sensitivity_cole_large.tsv"))
+    windows = _read(derived_file("census0c1/unitwin_cole_large.tsv"))
+    supported = windows.loc[
+        windows["p1_union_equal"].map(_bool)
+        & windows["p2_disjoint_a"].map(_bool)
+        & windows["p2_disjoint_b"].map(_bool)
+        & ~windows["has_cross_lineage"].map(_bool)
+    ][["unit_id", "stage_a"]]
+    table = table.merge(supported, on=["unit_id", "stage_a"], how="inner")
     assert int(pd.to_numeric(table["n_obs_large"]).sum()) == 1792
     assert int(pd.to_numeric(table["n_eligible_a"]).sum()) >= int(
         pd.to_numeric(table["n_eligible_b"]).sum()
