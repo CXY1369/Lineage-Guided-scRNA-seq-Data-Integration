@@ -129,10 +129,24 @@ def test_stage_split_and_support_counts_match_spec(derived_file) -> None:
     assert len(eligible) == 52
     assert int(pd.to_numeric(eligible["n_obs_large"]).sum()) == 1792
 
+    u0013 = cole_large.loc[
+        cole_large["unit_id"].eq("U0013") & cole_large["stage_a"].astype(str).isin(["51", "102"])
+    ].set_index("stage_a")
+    assert int(u0013.loc[102, "n_removed_b"]) == 18
+    assert int(u0013.loc[51, "n_removed_b"]) == 92
+
+    u0286_28 = cole_large.loc[
+        cole_large["unit_id"].eq("U0286") & cole_large["stage_a"].astype(str).eq("28")
+    ].iloc[0]
+    assert u0286_28["class_b"] == "separable"
+    assert u0286_28["separating_datasets_b"] == "cole"
+    assert u0286_28["separating_stages_b"] == "51"
+    assert u0286_28["status_b"] == "pending_bias_bound"
+
 
 def test_large_sensitivity_table_reports_rule_changes(derived_file) -> None:
     """Check the per-observation (a)/(b) sensitivity totals and status changes."""
-    table = _read(derived_file("census0c1/c4_sensitivity_cole_large.tsv"))
+    all_table = _read(derived_file("census0c1/c4_sensitivity_cole_large.tsv"))
     windows = _read(derived_file("census0c1/unitwin_cole_large.tsv"))
     supported = windows.loc[
         windows["p1_union_equal"].map(_bool)
@@ -140,12 +154,32 @@ def test_large_sensitivity_table_reports_rule_changes(derived_file) -> None:
         & windows["p2_disjoint_b"].map(_bool)
         & ~windows["has_cross_lineage"].map(_bool)
     ][["unit_id", "stage_a"]]
-    table = table.merge(supported, on=["unit_id", "stage_a"], how="inner")
+    table = all_table.merge(supported, on=["unit_id", "stage_a"], how="inner")
     assert int(pd.to_numeric(table["n_obs_large"]).sum()) == 1792
-    assert int(pd.to_numeric(table["n_eligible_a"]).sum()) >= int(
-        pd.to_numeric(table["n_eligible_b"]).sum()
-    )
-    assert int(table["status_changed"].map(_bool).sum()) >= 0
+    assert int(pd.to_numeric(table["n_eligible_a"]).sum()) == 1792
+    assert int(pd.to_numeric(table["n_eligible_b"]).sum()) == 1742
+    assert int(pd.to_numeric(table["n_removed_b"]).sum()) == 50
+    assert int((pd.to_numeric(table["n_removed_b"]) > 0).sum()) == 15
+    assert int(table["status_changed"].map(_bool).sum()) == 0
+
+    supported_status = table.loc[
+        table["status_b"].isin(["sensitivity_only", "pending_bias_bound", "primary"])
+    ]
+    assert len(supported_status) == 28
+    assert supported_status["class_b"].value_counts().to_dict() == {
+        "unseparable": 17,
+        "separable": 9,
+        "singleton": 2,
+    }
+
+    assert all_table["status_b"].value_counts().to_dict() == {
+        "insufficient_embryos": 23,
+        "sensitivity_only": 17,
+        "pending_bias_bound": 9,
+        "excluded_cross_lineage": 6,
+        "primary": 2,
+        "insufficient_batches": 1,
+    }
 
 
 def test_large_band_upper_end_respects_open_boundary(derived_file) -> None:
