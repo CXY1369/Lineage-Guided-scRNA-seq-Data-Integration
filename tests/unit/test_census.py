@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from lgi.anchors import Unit
 from lgi.census import (
@@ -529,6 +530,7 @@ def test_check_unit_window_evaluates_both_large_rules() -> None:
         large,
         cole_intervals,
         large_intervals,
+        obs_tintori=_obs([], "tintori"),
     )
 
     assert row["n_eligible_a"] == 1
@@ -695,11 +697,207 @@ def test_large_rule_classes_use_each_rule_eligible_set() -> None:
         ["time_lo", "time_hi", "empty"],
     ] = [30.0, 40.0, True]
 
-    row = check_unit_window(window, cole, large, cole_intervals, large_intervals)
+    row = check_unit_window(
+        window,
+        cole,
+        large,
+        cole_intervals,
+        large_intervals,
+        obs_tintori=_obs([], "tintori"),
+    )
 
     assert row["class_a"] == "separable"
     assert row["class_b"] == "singleton"
     assert row["c4_pass_b"] is False
+
+
+def test_cole_large_class_uses_full_cole_and_tintori_frames() -> None:
+    """Check D27's full-frame separator sources and required Tintori input."""
+    unit = Unit(
+        "U0001",
+        frozenset({"A", "B"}),
+        frozenset({frozenset({"A", "B"}), frozenset({"A"})}),
+        frozenset({frozenset({"A", "B"})}),
+    )
+    cole = _obs(
+        [
+            {
+                "obs_id": "c28",
+                "embryo_id": "e28",
+                "batch": "c28",
+                "stage_nominal": "28",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "cells_per_library": 2,
+            },
+            {
+                "obs_id": "c51_a",
+                "embryo_id": "e51",
+                "batch": "c51",
+                "stage_nominal": "51",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            },
+        ],
+        "cole",
+    )
+    tintori = _obs(
+        [
+            {
+                "obs_id": "t16_b",
+                "embryo_id": "t16",
+                "batch": "t16",
+                "stage_nominal": "16-cell",
+                "label_raw": "B",
+                "label_set": "B",
+                "cells_per_library": 1,
+            }
+        ],
+        "tintori",
+    )
+    large = _obs(
+        [
+            {
+                "obs_id": "l_multi",
+                "embryo_id": "el",
+                "batch": "l1",
+                "stage_nominal": "",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "large_time": 10.0,
+            }
+        ],
+        "large",
+    )
+    cole_intervals = _intervals(
+        [
+            {
+                "dataset": "cole",
+                "obs_id": "c28",
+                "embryo_id": "e28",
+                "batch": "c28",
+                "stage_nominal": "28",
+                "large_time": np.nan,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+            for cell in ("A", "B")
+        ]
+    )
+    large_intervals = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": "l_multi",
+                "embryo_id": "el",
+                "batch": "l1",
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": rule,
+                "reason": "",
+            }
+            for cell in ("A", "B")
+            for rule in ("large_lifespan", "large_band")
+        ]
+    )
+
+    row = check_unit_window(
+        UnitWindow(unit, "28", "", "primary"),
+        cole,
+        large,
+        cole_intervals,
+        large_intervals,
+        obs_tintori=tintori,
+    )
+    assert row["class_b"] == "separable"
+    assert row["separating_datasets_b"] == "cole;tintori"
+    assert row["separating_stages_b"] == "16-cell;51"
+    with pytest.raises(ValueError, match="Tintori"):
+        check_unit_window(
+            UnitWindow(unit, "28", "", "primary"),
+            cole,
+            large,
+            cole_intervals,
+            large_intervals,
+        )
+
+    large_only = _obs(
+        [
+            {
+                "obs_id": "l_multi",
+                "embryo_id": "el",
+                "batch": "l1",
+                "stage_nominal": "",
+                "label_raw": "A/B",
+                "label_set": "A|B",
+                "large_time": 10.0,
+            },
+            {
+                "obs_id": "l_a",
+                "embryo_id": "ela",
+                "batch": "l2",
+                "stage_nominal": "",
+                "label_raw": "A",
+                "label_set": "A",
+                "large_time": 10.0,
+            },
+        ],
+        "large",
+    )
+    large_only_intervals = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": obs_id,
+                "embryo_id": obs_id,
+                "batch": batch,
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": rule,
+                "reason": "",
+            }
+            for obs_id, batch, cells in (
+                ("l_multi", "l1", ("A", "B")),
+                ("l_a", "l2", ("A",)),
+            )
+            for cell in cells
+            for rule in ("large_lifespan", "large_band")
+        ]
+    )
+    row_large_only = check_unit_window(
+        UnitWindow(unit, "28", "", "primary"),
+        cole.iloc[[0]],
+        large_only,
+        cole_intervals,
+        large_only_intervals,
+        obs_tintori=_obs([], "tintori"),
+    )
+    assert row_large_only["class_b"] == "unseparable"
 
 
 def test_cole_large_windows_use_cole_stage_when_large_stage_is_blank() -> None:

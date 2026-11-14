@@ -52,9 +52,18 @@ def _window_row(
     obs_b: pd.DataFrame,
     intervals_a: pd.DataFrame,
     intervals_b: pd.DataFrame,
+    *,
+    obs_tintori: pd.DataFrame | None = None,
 ) -> dict[str, object]:
     """Check one window and attach deterministic stage and size fields."""
-    row = census.check_unit_window(window, obs_a, obs_b, intervals_a, intervals_b)
+    row = census.check_unit_window(
+        window,
+        obs_a,
+        obs_b,
+        intervals_a,
+        intervals_b,
+        obs_tintori=obs_tintori,
+    )
     row.update(
         {
             "unit_id": window.unit.unit_id,
@@ -179,7 +188,14 @@ if __name__ == "__main__":
     eligibility_rows = []
     sensitivity_rows = []
     for window in windows_cl:
-        row = _window_row(window, obs["cole"], obs["large"], intervals_cole, intervals_large)
+        row = _window_row(
+            window,
+            obs["cole"],
+            obs["large"],
+            intervals_cole,
+            intervals_large,
+            obs_tintori=obs["tintori"],
+        )
         eligibility_rows.append(_eligibility_rows(row, band))
         sensitivity_rows.append(_sensitivity_row(row))
         rows_cl.append(row)

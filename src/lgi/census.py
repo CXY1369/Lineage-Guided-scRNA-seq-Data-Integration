@@ -528,6 +528,8 @@ def check_unit_window(
     obs_b: pd.DataFrame,
     intervals_a: pd.DataFrame,
     intervals_b: pd.DataFrame,
+    *,
+    obs_tintori: pd.DataFrame | None = None,
 ) -> dict[str, object]:
     """Check conditions 1–4, support, classes, and statuses for one window.
 
@@ -539,6 +541,9 @@ def check_unit_window(
         Metadata-only observation frames for the two datasets.
     intervals_a, intervals_b : pandas.DataFrame
         Member-interval frames produced by ``lgi.timing.member_intervals``.
+    obs_tintori : pandas.DataFrame, optional
+        Full QC-passing Tintori observations used for Cole–Large separability. Required
+        for Cole–Large and unused for Tintori–Cole.
 
     Returns
     -------
@@ -549,7 +554,8 @@ def check_unit_window(
     Raises
     ------
     ValueError
-        If the observation frames do not describe one of the two supported pairs.
+        If the observation frames do not describe one of the two supported pairs, or if
+        Cole–Large is called without ``obs_tintori``.
 
     Notes
     -----
@@ -562,6 +568,8 @@ def check_unit_window(
     side_b = next(iter(datasets_b), "")
     if (side_a, side_b) not in {("tintori", "cole"), ("cole", "large")}:
         raise ValueError(f"Invalid census dataset pair: {side_a!r}, {side_b!r}")
+    if side_b == "large" and obs_tintori is None:
+        raise ValueError("Cole–Large checks require the full Tintori observation frame")
     selected_a = _unit_frame(obs_a, window.unit.label_sets_a, window.stage_a)
     selected_b = _unit_frame(
         obs_b, window.unit.label_sets_b, window.stage_b if side_b == "cole" else None
@@ -612,7 +620,7 @@ def check_unit_window(
             c4_reason = "union_lost"
         batches = int(eligible["batch"].nunique()) if not eligible.empty else 0
         label_sets = [_parse(value) for value in eligible["label_set"]]
-        class_name, datasets, stages = _separability_details(label_sets, selected_a, selected_b)
+        class_name, datasets, stages = _separability_details(label_sets, obs_a, obs_tintori)
         row.update(
             {
                 f"c4_pass_{rule}": c4_pass,
