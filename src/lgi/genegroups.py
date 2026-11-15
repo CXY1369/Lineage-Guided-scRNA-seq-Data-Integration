@@ -293,7 +293,10 @@ def gene_groups(
     no_anchor = no_tc_primary_anchor.reindex(wbgenes).astype("boolean")
     late = late_tc.reindex(wbgenes).astype("boolean")
     tc_rows = sorted(set(wbgenes) & tc)
-    if no_anchor.isna().any() or late.loc[tc_rows].isna().any():
+    outside_tc = sorted(set(wbgenes) - tc)
+    no_anchor.loc[outside_tc] = True
+    late.loc[outside_tc] = pd.NA
+    if no_anchor.loc[tc_rows].isna().any() or late.loc[tc_rows].isna().any():
         raise DataContractError("Gene flags are missing required WBGene values")
     rows: list[dict[str, object]] = []
     v6 = {str(value) for value in v6_wbgenes}
