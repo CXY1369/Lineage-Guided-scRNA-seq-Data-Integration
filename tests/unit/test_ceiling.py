@@ -109,10 +109,11 @@ def test_separating_stage_uses_nearest_stage_and_earlier_tie() -> None:
             "stage_nominal": ["15", "15", "28", "51", "51"],
         }
     )
-    assert separating_stage({"A", "B"}, obs, "28") == "15"
-    assert separating_stage({"A", "B"}, obs, "51") == "51"
+    assert separating_stage({"A", "B"}, obs, "28", ["15", "28", "51"]) == "15"
+    assert separating_stage({"A", "B"}, obs, "51", ["15", "51"]) == "51"
     incomplete = obs.loc[obs["stage_nominal"] != "15"]
-    assert separating_stage({"A", "B"}, incomplete, "28") == "51"
+    assert separating_stage({"A", "B"}, incomplete, "28", ["15", "51"]) == "51"
+    assert separating_stage({"A", "B"}, obs, "28", ["51"]) == "51"
 
 
 def test_bias_rule_uses_estimation_genes_and_excludes_zero_sigma() -> None:

@@ -606,7 +606,12 @@ def _bias_tables(
                 arrays.append(np.zeros((1, len(genes)), dtype=float))
                 continue
             members = sorted(label_set)
-            stage = ceiling.separating_stage(set(members), cole_obs, str(row["stage_a"]))
+            stage = ceiling.separating_stage(
+                set(members),
+                cole_obs,
+                str(row["stage_a"]),
+                _parse_list(row.get("separating_stages_b", "")),
+            )
             separating_stages.append(stage)
             member_values, n_obs, n_embryos = _member_means(
                 cole_obs, cole_adata, members, stage, genes

@@ -260,7 +260,12 @@ def bias_bound_mixture(
     return result
 
 
-def separating_stage(members: Collection[str], cole_obs: pd.DataFrame, window_stage: str) -> str:
+def separating_stage(
+    members: Collection[str],
+    cole_obs: pd.DataFrame,
+    window_stage: str,
+    candidate_stages: Collection[str],
+) -> str:
     """Choose the nearest Cole stage that has a one-member label for every member.
 
     Parameters
@@ -271,6 +276,8 @@ def separating_stage(members: Collection[str], cole_obs: pd.DataFrame, window_st
         All QC-passing Cole observations, with ``label_set`` and ``stage_nominal``.
     window_stage : str
         Cole stage of the pending unit-window.
+    candidate_stages : collection of str
+        Cole stages permitted by the 0c1 window row.
 
     Returns
     -------
@@ -285,7 +292,7 @@ def separating_stage(members: Collection[str], cole_obs: pd.DataFrame, window_st
     Notes
     -----
     Design ref: phase 0c2 §6 and E9/E16. Multi-member labels never count as separators,
-    and the lookup uses all Cole embryos and all Cole stages.
+    and the lookup uses all Cole embryos at the permitted stages.
     """
     stage = str(window_stage)
     if stage not in _STAGE_ORDER:
@@ -293,8 +300,14 @@ def separating_stage(members: Collection[str], cole_obs: pd.DataFrame, window_st
     required_members = {str(value) for value in members}
     if not required_members:
         raise DataContractError("separating_stage needs at least one member")
+    permitted = {str(value) for value in candidate_stages}
+    unknown = sorted(permitted - set(_STAGE_ORDER))
+    if unknown:
+        raise DataContractError(f"Unknown candidate Cole stages: {unknown}")
     qualified: list[str] = []
     for candidate in _STAGE_ORDER:
+        if candidate not in permitted:
+            continue
         selected = cole_obs.loc[cole_obs["stage_nominal"].astype(str).eq(candidate)]
         singletons = {
             next(iter(parse_label_set(str(value))))
