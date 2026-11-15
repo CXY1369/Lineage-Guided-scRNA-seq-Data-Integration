@@ -26,8 +26,8 @@ from lgi.tables import write_tsv
 def test_noise_ceiling_uses_only_windows_with_two_replicates_and_computes_sigma_on() -> None:
     """Check E7's unbiased residual formula, one-replicate skip, and own on mask."""
     windows = [
-        np.asarray([[0.6, 0.0], [0.6, 0.0]]),
-        np.asarray([[0.4, 0.2], [0.4, 0.2]]),
+        np.asarray([[0.5, 0.0], [0.7, 0.0]]),
+        np.asarray([[0.3, 0.1], [0.5, 0.3]]),
         np.asarray([[0.9, 0.9]]),
     ]
 
@@ -37,8 +37,8 @@ def test_noise_ceiling_uses_only_windows_with_two_replicates_and_computes_sigma_
 
     assert n_windows == 2
     assert n_replicates == 4
-    np.testing.assert_allclose(sigma, [0.0, 0.0])
-    np.testing.assert_allclose(sigma_on[0], 0.0)
+    np.testing.assert_allclose(sigma, [0.1, np.sqrt(0.005)])
+    np.testing.assert_allclose(sigma_on[0], 0.1)
     assert np.isnan(sigma_on[1])
     np.testing.assert_array_equal(n_on, [1, 0])
     np.testing.assert_array_equal(n_reps_on, [2, 0])
