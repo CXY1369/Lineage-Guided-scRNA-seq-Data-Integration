@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from lgi import calibrate, landmarks, progress, simulate, subspace
+from lgi import calibrate, landmarks, progress, simulate, subspace, vgates
 from lgi.errors import ESTIMATION_REASONS, EstimationError
 
 CYCLE_MINUTES = 20.0
@@ -1490,8 +1490,6 @@ def summarize(rows: pd.DataFrame) -> pd.DataFrame:
     Design ref: task spec 0b2a2 T3.5. Failure strings follow ``ESTIMATION_REASONS``;
     information statistics use average ranks and ddof-one covariance.
     """
-    from lgi import vgates
-
     group_columns = ["scenario", "variant", "metric", "space", "target"]
     output: list[dict[str, object]] = []
     for keys, group in rows.groupby(group_columns, sort=False, dropna=False):

@@ -259,3 +259,61 @@ def test_pilot3_fixed4_boot_geometry_reuses_point_values(derived_file) -> None:
                     atol=0,
                 )
     assert np.isfinite(new_rows.loc[[2, 5], "n_geometry"]).all()
+
+
+def test_pilot4_nominal_replicate_matches_all_columns(derived_file) -> None:
+    """Check pilot 4 nominal replicate zero across its eight configurations (R7)."""
+    calibration = pd.read_csv(
+        derived_file("sim/calibration_summary.tsv"), sep="\t", keep_default_na=False
+    )
+    cole_summary = pd.read_csv(derived_file("sim/cole_counts_base_summary.tsv"), sep="\t")
+    scripts_dir = str(Path(__file__).parents[2] / "scripts")
+    sys.path.insert(0, scripts_dir)
+    try:
+        from sim_pilot2 import _scenarios
+
+        scenario = _scenarios(calibration, float(cole_summary.loc[0, "kept_fraction_median"]))[0]
+    finally:
+        sys.path.pop(0)
+    scenario = replace(
+        scenario,
+        boot_method="stratified_mad",
+        min_boot_ok=50,
+        s_interval="boot_geometry",
+    )
+    config_ids = (0, 4, 8, 10, 20, 21, 22, 23)
+    rows, _ = run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 20261108]),
+        config_ids=config_ids,
+        config_rngs=[np.random.default_rng([0, 0, 1 + c, 20261108]) for c in config_ids],
+        n_boot=100,
+    )
+    expected = pd.read_csv(
+        derived_file("sim/pilot4_replicates.tsv"), sep="\t", keep_default_na=False
+    )
+    expected = expected.loc[
+        (expected["scenario"] == "nominal") & (expected["replicate"] == 0)
+    ].reset_index(drop=True)
+    actual = rows.reset_index(drop=True)
+    for column in expected.columns:
+        if column in {
+            "scenario",
+            "variant",
+            "metric",
+            "space",
+            "target",
+            "reason",
+            "boot_failures",
+            "post_reason",
+        }:
+            assert expected[column].tolist() == actual[column].tolist()
+        else:
+            np.testing.assert_allclose(
+                pd.to_numeric(expected[column], errors="coerce").to_numpy(),
+                pd.to_numeric(actual[column], errors="coerce").to_numpy(),
+                rtol=1e-9,
+                atol=0,
+                equal_nan=True,
+            )

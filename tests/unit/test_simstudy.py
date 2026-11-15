@@ -24,6 +24,7 @@ from lgi.simstudy import (
     analysis_prior_interval,
     analyze_replicate,
     prior_interval,
+    run_pair_replicate,
     run_replicate,
     simulate_replicate,
     summarize,
@@ -709,6 +710,126 @@ def test_s_interval_n_used_controls_geometry_posterior(monkeypatch: pytest.Monke
     assert rows.iloc[2]["n_geometry"] == 50
     assert rows.iloc[2]["post_reason"] == ""
     assert rows.iloc[2][["prior_lo", "prior_hi", "post_lo", "post_hi"]].notna().all()
+
+
+def test_s_interval_geometry_counts_are_tracked_per_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check distinct prior and posterior geometry counts (S38, R2)."""
+    base = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    scenario = replace(base, min_boot_ok=50, s_interval="boot_geometry")
+    rep = simulate_replicate(base, rng=np.random.default_rng(7))
+    values = np.linspace(0.3, 0.7, 100)
+    monkeypatch.setattr(
+        landmarks,
+        "bootstrap_junction",
+        lambda *args, **kwargs: BootstrapResult(values, 0, {}),
+    )
+    monkeypatch.setattr(
+        landmarks,
+        "bootstrap_segment_s",
+        lambda *args, **kwargs: SegmentBootstrap(values, values, values, 0, {}),
+    )
+    counts = iter((50, 49))
+
+    def fake_interval(*args: Any, **kwargs: Any) -> tuple[float, float, int]:
+        """Return a different geometry count for each s interval call."""
+        return 0.1, 0.2, next(counts)
+
+    monkeypatch.setattr(landmarks, "s_interval_resampled", fake_interval)
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2][["prior_lo", "prior_hi"]].notna().all()
+    assert rows.iloc[2][["post_lo", "post_hi"]].isna().all()
+    assert rows.iloc[2]["n_geometry"] == 49
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+
+    counts = iter((49, 50))
+    rows = analyze_replicate(
+        rep,
+        scenario,
+        variant="within",
+        metric="noise_raw",
+        space="full",
+        n_boot=100,
+        rng=np.random.default_rng(8),
+    )
+    assert rows.iloc[2][["prior_lo", "prior_hi"]].isna().all()
+    assert rows.iloc[2][["post_lo", "post_hi"]].notna().all()
+    assert rows.iloc[2]["n_geometry"] == 50
+    assert rows.iloc[2]["post_reason"] == "insufficient_boot"
+
+
+def test_prior_shift_changes_only_prior_dependent_streams() -> None:
+    """Check paired prior-free columns stay identical under a prior shift (S39, J1)."""
+    scenario = _base(n_genes=20, segment_length=1000.0, n_units=20)
+    shifted = replace(scenario, prior_shift=0.1)
+    config_ids = (8, 10)
+    first, _ = run_replicate(
+        scenario,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 7]),
+        config_ids=config_ids,
+        config_rngs=[np.random.default_rng([0, 0, 1 + c, 7]) for c in config_ids],
+        n_boot=2,
+    )
+    second, _ = run_replicate(
+        shifted,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 7]),
+        config_ids=config_ids,
+        config_rngs=[np.random.default_rng([0, 0, 1 + c, 7]) for c in config_ids],
+        n_boot=2,
+    )
+    prior_free = [
+        "truth",
+        "truth_pop",
+        "oracle",
+        "estimate",
+        "reason",
+        "k",
+        "boot_ok",
+        "boot_failures",
+        "boot_sd",
+        "boot_scale",
+        "boot_lo",
+        "boot_hi",
+    ]
+    _numeric_equal(first[prior_free], second[prior_free])
+
+    pair = PairScenario("pair", scenario, shifted, 0.1)
+    copy = PairScenario("pair", scenario, replace(shifted, prior_shift=0.2), 0.1)
+    first_pair = run_pair_replicate(
+        pair,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 7]),
+        config_ids=config_ids,
+        config_rngs_a=[np.random.default_rng([0, 0, 1 + c, 7]) for c in config_ids],
+        config_rngs_b=[np.random.default_rng([0, 0, 1001 + c, 7]) for c in config_ids],
+        n_boot=2,
+    )
+    second_pair = run_pair_replicate(
+        copy,
+        0,
+        data_rng=np.random.default_rng([0, 0, 0, 7]),
+        config_ids=config_ids,
+        config_rngs_a=[np.random.default_rng([0, 0, 1 + c, 7]) for c in config_ids],
+        config_rngs_b=[np.random.default_rng([0, 0, 1001 + c, 7]) for c in config_ids],
+        n_boot=2,
+    )
+    _numeric_equal(
+        first_pair.loc[first_pair["dataset"] == "A"],
+        second_pair.loc[second_pair["dataset"] == "A"],
+    )
+    _numeric_equal(
+        first_pair.loc[first_pair["dataset"] == "B", prior_free],
+        second_pair.loc[second_pair["dataset"] == "B", prior_free],
+    )
 
 
 def test_analyze_replicate_accepts_only_configured_metric_spaces() -> None:
