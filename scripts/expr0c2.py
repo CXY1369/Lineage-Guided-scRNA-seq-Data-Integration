@@ -50,14 +50,12 @@ def _parse_list(value: object) -> list[str]:
 
 
 def _window_sets(row: Mapping[str, object], side: str) -> frozenset[frozenset[str]]:
-    """Parse the 0c1 label-set list for one window side."""
-    if "cells" in row and str(row.get("cells", "")):
-        return frozenset({parse_label_set(str(row["cells"]))})
-    value = str(row.get(f"labels_{side}", ""))
-    result = frozenset(parse_label_set(item) for item in value.split(";") if item)
-    if not result:
-        raise DataContractError(f"Window {row.get('unit_id', '')!r} has no labels_{side}")
-    return result
+    """Parse the nonempty unit-cell set for one window."""
+    del side
+    cells = parse_label_set(str(row.get("cells", "")))
+    if not cells:
+        raise DataContractError(f"Window {row.get('unit_id', '')!r} has no cells")
+    return frozenset({cells})
 
 
 def _complete_ids(row: Mapping[str, object], side: str) -> frozenset[str]:
@@ -83,12 +81,12 @@ def _gene_positions(adata: anndata.AnnData, genes: Sequence[str]) -> np.ndarray:
 def _rows_in_labels(
     frame: pd.DataFrame, label_sets: Collection[frozenset[str]], stage: str | None = None
 ) -> pd.DataFrame:
-    """Select observations whose exact label set belongs to a window."""
+    """Select observations whose label set meets a window's cells."""
     target_cells = frozenset().union(*label_sets)
     selected = frame.loc[
         frame["label_set"]
         .map(parse_label_set)
-        .map(lambda value: value in label_sets or value.issubset(target_cells))
+        .map(lambda value: bool(value & target_cells))
     ].copy()
     if stage is not None:
         selected = selected.loc[selected["stage_nominal"].astype(str).eq(stage)].copy()

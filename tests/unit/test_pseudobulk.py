@@ -11,6 +11,7 @@ from scipy import sparse
 
 from lgi.errors import DataContractError
 from lgi.pseudobulk import label_weights, log_cp10k, replicate_pseudobulks
+from scripts.expr0c2 import _rows_in_labels
 
 
 def _adata(rows: list[list[int]], obs_ids: list[str]) -> SimpleNamespace:
@@ -93,6 +94,7 @@ def test_replicate_pseudobulks_selects_complete_embryos_and_mean_log_values() ->
         "unit_id": "U1",
         "stage_a": "S1",
         "stage_b": "S1",
+        "cells": "A|B|C",
         "labels_a": "A|B;C",
         "labels_b": "A|B;C",
         "p3_complete_embryos_a": "e1",
@@ -154,6 +156,7 @@ def test_replicate_pseudobulks_uses_eligible_large_cells_once_per_batch() -> Non
         "unit_id": "U1",
         "stage_a": "S1",
         "stage_b": "",
+        "cells": "A",
         "labels_a": "A",
         "labels_b": "A",
     }
@@ -164,3 +167,57 @@ def test_replicate_pseudobulks_uses_eligible_large_cells_once_per_batch() -> Non
     assert frame["n_obs"].tolist() == [1, 1]
     assert frame["weight_sum"].tolist() == [1.0, 1.0]
     np.testing.assert_allclose(values[:, 1:], 0.0)
+
+
+def test_window_membership_selects_a_label_set_that_meets_unit_cells() -> None:
+    """Check E2's meets rule for a label set that straddles the unit boundary."""
+    obs = _obs(
+        [
+            {
+                "obs_id": "o1",
+                "dataset": "tintori",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "S1",
+                "label_set": "B|C",
+                "cells_per_library": 2,
+            },
+            {
+                "obs_id": "o2",
+                "dataset": "tintori",
+                "embryo_id": "e1",
+                "batch": "b1",
+                "stage_nominal": "S1",
+                "label_set": "D",
+                "cells_per_library": 1,
+            },
+        ]
+    )
+    adata = _adata([[1, 2, 0, 1], [4, 0, 2, 0]], ["o1", "o2"])
+    window = {
+        "unit_id": "U1",
+        "stage_a": "S1",
+        "stage_b": "S1",
+        "cells": "A|B",
+        "p3_complete_embryos_a": "e1",
+        "p3_complete_embryos_b": "e1",
+    }
+
+    frame, _values = replicate_pseudobulks(window, "a", obs, adata)
+
+    assert frame["n_obs"].tolist() == [1]
+
+
+def test_rows_in_labels_selects_a_label_set_that_meets_unit_cells() -> None:
+    """Check the script's same-partition selector uses the same meets rule."""
+    frame = pd.DataFrame(
+        {
+            "label_set": ["B|C", "D"],
+            "stage_nominal": ["S1", "S1"],
+            "obs_id": ["o1", "o2"],
+        }
+    )
+
+    selected = _rows_in_labels(frame, {frozenset({"A", "B"})}, "S1")
+
+    assert selected["obs_id"].tolist() == ["o1"]

@@ -123,14 +123,12 @@ def label_weights(obs_of_one_embryo: pd.DataFrame) -> np.ndarray:
 
 
 def _window_label_sets(window_row: Mapping[str, Any], side: str) -> frozenset[frozenset[str]]:
-    """Read the semicolon-separated label sets for one unit-window side."""
-    if "cells" in window_row and str(window_row.get("cells", "")):
-        return frozenset({parse_label_set(str(window_row["cells"]))})
-    raw = str(window_row.get(f"labels_{side}", ""))
-    labels = frozenset(parse_label_set(value) for value in raw.split(";") if value)
-    if not labels:
-        raise DataContractError(f"Window {window_row.get('unit_id', '')!r} has no labels_{side}")
-    return labels
+    """Read the nonempty unit-cell set for one unit-window."""
+    del side
+    cells = parse_label_set(str(window_row.get("cells", "")))
+    if not cells:
+        raise DataContractError(f"Window {window_row.get('unit_id', '')!r} has no cells")
+    return frozenset({cells})
 
 
 def _complete_replicates(window_row: Mapping[str, Any], side: str) -> frozenset[str]:
@@ -232,7 +230,7 @@ def replicate_pseudobulks(
     parsed_labels = obs["label_set"].map(parse_label_set)
     target_cells = frozenset().union(*labels)
     selected = obs.loc[
-        parsed_labels.map(lambda value: value in labels or value.issubset(target_cells))
+        parsed_labels.map(lambda value: bool(value & target_cells))
     ].copy()
     stage = str(window_row.get(f"stage_{side}", ""))
     if dataset != "large":
