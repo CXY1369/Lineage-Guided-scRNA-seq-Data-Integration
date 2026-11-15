@@ -427,6 +427,9 @@ def _noise_tables(
         sigma, n_windows, n_reps, sigma_on, n_on, n_reps_on = ceiling.noise_ceiling(
             arrays, on_threshold=genegroups.EXPR_MIN
         )
+        group_column = "group_tc" if segment == "tc" else "group_cl"
+        expression_column = "expressed_tc" if segment == "tc" else "expressed_cl"
+        segment_groups = groups.set_index("wbgene").reindex(genes)
         cache[(segment, dataset, anchor_set)] = {
             "genes": genes,
             "sigma": sigma,
@@ -434,6 +437,8 @@ def _noise_tables(
             "n_replicates": n_reps,
         }
         for index, gene in enumerate(genes):
+            if not bool(segment_groups.loc[gene, expression_column]):
+                continue
             noise_records.append(
                 {
                     "segment": segment,
@@ -448,9 +453,6 @@ def _noise_tables(
                     "n_replicates_on": n_reps_on[index],
                 }
             )
-        group_column = "group_tc" if segment == "tc" else "group_cl"
-        expression_column = "expressed_tc" if segment == "tc" else "expressed_cl"
-        segment_groups = groups.set_index("wbgene").reindex(genes)
         for group_name in ("all", "estimation", "evaluation"):
             group_mask = segment_groups[expression_column].astype(bool)
             if group_name != "all":

@@ -181,16 +181,20 @@ def test_e27_sigma_on_empty_counts_are_pinned() -> None:
     """Check E27's own-dataset sigma_on empties for candidate and primary ceilings."""
     ceiling = _read("noise_ceiling.tsv")
     groups = _read_groups()
+    assert len(ceiling) == 25920
+    expressed_by_segment = {
+        "tc": set(groups.loc[groups["expressed_tc"], "wbgene"]),
+        "cl": set(groups.loc[groups["expressed_cl"], "wbgene"]),
+    }
+    assert all(
+        row.wbgene in expressed_by_segment[row.segment]
+        for row in ceiling[["segment", "wbgene"]].itertuples(index=False)
+    )
     candidate = ceiling.loc[(ceiling["segment"] == "cl") & (ceiling["anchor_set"] == "candidate")]
     sensitivity = ceiling.loc[
         (ceiling["segment"] == "cl") & (ceiling["anchor_set"] == "with_sensitivity")
     ]
     primary = ceiling.loc[(ceiling["segment"] == "tc") & (ceiling["anchor_set"] == "primary")]
-    expressed = groups.loc[groups["expressed_cl"], "wbgene"]
-    candidate = candidate.loc[candidate["wbgene"].isin(expressed)]
-    sensitivity = sensitivity.loc[sensitivity["wbgene"].isin(expressed)]
-    expressed = groups.loc[groups["expressed_tc"], "wbgene"]
-    primary = primary.loc[primary["wbgene"].isin(expressed)]
     assert candidate.groupby("dataset")["sigma_on"].apply(
         lambda values: values.eq("").sum()
     ).to_dict() == {
