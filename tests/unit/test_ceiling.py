@@ -244,9 +244,7 @@ def test_candidate_ceiling_keeps_a_failed_pending_window_in_the_reference_set() 
     )
 
     np.testing.assert_allclose(sigma, candidate_sigma)
-    assert bias.loc[0, "rms_ceiling"] == pytest.approx(
-        np.sqrt(np.mean(candidate_sigma**2))
-    )
+    assert bias.loc[0, "rms_ceiling"] == pytest.approx(np.sqrt(np.mean(candidate_sigma**2)))
     assert cl_rows.loc[0, "status_0c2"] == "sensitivity_only"
 
 

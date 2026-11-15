@@ -84,9 +84,7 @@ def _rows_in_labels(
     """Select observations whose label set meets a window's cells."""
     target_cells = frozenset().union(*label_sets)
     selected = frame.loc[
-        frame["label_set"]
-        .map(parse_label_set)
-        .map(lambda value: bool(value & target_cells))
+        frame["label_set"].map(parse_label_set).map(lambda value: bool(value & target_cells))
     ].copy()
     if stage is not None:
         selected = selected.loc[selected["stage_nominal"].astype(str).eq(stage)].copy()
@@ -851,7 +849,12 @@ def _summary_table(
                 },
                 {
                     "item": f"{segment}:n_held_out",
-                    "value": int((expressed & (segment_rows["hash_u"].astype(float) < 0.2)).sum()),
+                    "value": int(
+                        (
+                            expressed
+                            & (segment_rows["hash_u"].astype(float) < genegroups.EVAL_FRACTION)
+                        ).sum()
+                    ),
                 },
                 {
                     "item": f"{segment}:n_v6_candidate",

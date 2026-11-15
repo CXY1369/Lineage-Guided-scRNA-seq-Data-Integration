@@ -167,7 +167,9 @@ def _count_rescaled_groups(group: pd.DataFrame, weights: np.ndarray) -> int:
     count = 0
     parsed = group["label_set"].map(parse_label_set)
     for label_set in dict.fromkeys(parsed.tolist()):
-        row_mask = parsed.map(lambda value: value == label_set).to_numpy(dtype=bool)
+        row_mask = parsed.map(lambda value, current=label_set: value == current).to_numpy(
+            dtype=bool
+        )
         label_group = group.loc[row_mask]
         expected = pd.to_numeric(label_group["cells_per_library"], errors="raise").to_numpy(float)
         if np.any(np.abs(weights[row_mask] - expected) > 1e-12):
@@ -229,9 +231,7 @@ def replicate_pseudobulks(
     labels = _window_label_sets(window_row, side)
     parsed_labels = obs["label_set"].map(parse_label_set)
     target_cells = frozenset().union(*labels)
-    selected = obs.loc[
-        parsed_labels.map(lambda value: bool(value & target_cells))
-    ].copy()
+    selected = obs.loc[parsed_labels.map(lambda value: bool(value & target_cells))].copy()
     stage = str(window_row.get(f"stage_{side}", ""))
     if dataset != "large":
         selected = selected.loc[selected["stage_nominal"].astype(str).eq(stage)].copy()
