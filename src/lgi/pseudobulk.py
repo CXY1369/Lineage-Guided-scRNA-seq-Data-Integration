@@ -124,6 +124,8 @@ def label_weights(obs_of_one_embryo: pd.DataFrame) -> np.ndarray:
 
 def _window_label_sets(window_row: Mapping[str, Any], side: str) -> frozenset[frozenset[str]]:
     """Read the semicolon-separated label sets for one unit-window side."""
+    if "cells" in window_row and str(window_row.get("cells", "")):
+        return frozenset({parse_label_set(str(window_row["cells"]))})
     raw = str(window_row.get(f"labels_{side}", ""))
     labels = frozenset(parse_label_set(value) for value in raw.split(";") if value)
     if not labels:
@@ -227,7 +229,11 @@ def replicate_pseudobulks(
             f"Observation metadata has invalid dataset values: {dataset_values}"
         )
     labels = _window_label_sets(window_row, side)
-    selected = obs.loc[obs["label_set"].map(parse_label_set).isin(labels)].copy()
+    parsed_labels = obs["label_set"].map(parse_label_set)
+    target_cells = frozenset().union(*labels)
+    selected = obs.loc[
+        parsed_labels.map(lambda value: value in labels or value.issubset(target_cells))
+    ].copy()
     stage = str(window_row.get(f"stage_{side}", ""))
     if dataset != "large":
         selected = selected.loc[selected["stage_nominal"].astype(str).eq(stage)].copy()
