@@ -37,8 +37,8 @@ def test_noise_ceiling_uses_only_windows_with_two_replicates_and_computes_sigma_
 
     assert n_windows == 2
     assert n_replicates == 4
-    np.testing.assert_allclose(sigma, [0.1, np.sqrt(0.005)])
-    np.testing.assert_allclose(sigma_on[0], 0.1)
+    np.testing.assert_allclose(sigma, [np.sqrt(0.02), 0.1])
+    np.testing.assert_allclose(sigma_on[0], np.sqrt(0.02))
     assert np.isnan(sigma_on[1])
     np.testing.assert_array_equal(n_on, [1, 0])
     np.testing.assert_array_equal(n_reps_on, [2, 0])
