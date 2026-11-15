@@ -1133,7 +1133,7 @@ def test_census_summary_uses_stage_compositions_and_large_support() -> None:
             "status_b": "primary",
             "class_a": "singleton",
             "class_b": "singleton",
-            "n_batches_a": 1,
+            "n_batches_a": 2,
             "n_batches_b": 2,
             "n_obs_large": 2,
             "n_eligible_a": 2,
@@ -1147,7 +1147,7 @@ def test_census_summary_uses_stage_compositions_and_large_support() -> None:
     assert int(summary["n_atomic_a"]) == 28
     assert summary["n_atomic_b"] != summary["n_atomic_b"]
     assert summary["n_c3_b_ge2"] != summary["n_c3_b_ge2"]
-    assert int(summary["n_large_support_a"]) == 1
+    assert int(summary["n_large_support_a"]) == 2
     assert int(summary["n_large_support_b"]) == 1
 
 
