@@ -903,6 +903,187 @@ def test_cole_large_class_uses_full_cole_and_tintori_frames() -> None:
     assert row_large_only["class_b"] == "unseparable"
 
 
+def test_cole_large_separability_ignores_singleton_large_labels() -> None:
+    """Check D30 that only members of multi-member Large labels need separators."""
+    unit = Unit(
+        "U0001",
+        frozenset({"A", "B", "C"}),
+        frozenset({frozenset({"A", "B", "C"})}),
+        frozenset({frozenset({"A"}), frozenset({"B", "C"})}),
+    )
+    cole = _obs(
+        [
+            {
+                "obs_id": "c28",
+                "embryo_id": "e28",
+                "batch": "c28",
+                "stage_nominal": "28",
+                "label_raw": "A/B/C",
+                "label_set": "A|B|C",
+                "cells_per_library": 3,
+            },
+            {
+                "obs_id": "c51_b",
+                "embryo_id": "e51b",
+                "batch": "c51b",
+                "stage_nominal": "51",
+                "label_raw": "B",
+                "label_set": "B",
+                "cells_per_library": 1,
+            },
+            {
+                "obs_id": "c51_c",
+                "embryo_id": "e51c",
+                "batch": "c51c",
+                "stage_nominal": "51",
+                "label_raw": "C",
+                "label_set": "C",
+                "cells_per_library": 1,
+            },
+        ],
+        "cole",
+    )
+    large = _obs(
+        [
+            {
+                "obs_id": "l_a",
+                "embryo_id": "el_a",
+                "batch": "l_a",
+                "stage_nominal": "",
+                "label_raw": "A",
+                "label_set": "A",
+                "large_time": 10.0,
+            },
+            {
+                "obs_id": "l_bc",
+                "embryo_id": "el_bc",
+                "batch": "l_bc",
+                "stage_nominal": "",
+                "label_raw": "B/C",
+                "label_set": "B|C",
+                "large_time": 10.0,
+            },
+        ],
+        "large",
+    )
+    tintori_a_only = _obs(
+        [
+            {
+                "obs_id": "t8_a",
+                "embryo_id": "t8",
+                "batch": "t8",
+                "stage_nominal": "8-cell",
+                "label_raw": "A",
+                "label_set": "A",
+                "cells_per_library": 1,
+            }
+        ],
+        "tintori",
+    )
+    cole_intervals = _intervals(
+        [
+            {
+                "dataset": "cole",
+                "obs_id": "c28",
+                "embryo_id": "e28",
+                "batch": "c28",
+                "stage_nominal": "28",
+                "large_time": np.nan,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+            for cell in ("A", "B", "C")
+        ]
+        + [
+            {
+                "dataset": "cole",
+                "obs_id": obs_id,
+                "embryo_id": embryo_id,
+                "batch": batch,
+                "stage_nominal": "51",
+                "large_time": np.nan,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": "stage_window",
+                "reason": "",
+            }
+            for obs_id, embryo_id, batch, cell in (
+                ("c51_b", "e51b", "c51b", "B"),
+                ("c51_c", "e51c", "c51c", "C"),
+            )
+        ]
+    )
+    large_intervals = _intervals(
+        [
+            {
+                "dataset": "large",
+                "obs_id": obs_id,
+                "embryo_id": obs_id,
+                "batch": obs_id,
+                "stage_nominal": "",
+                "large_time": 10.0,
+                "cell": cell,
+                "life_lo": 0.0,
+                "life_hi": 20.0,
+                "time_lo": 0.0,
+                "time_hi": 20.0,
+                "empty": False,
+                "phase_lo": np.nan,
+                "phase_hi": np.nan,
+                "rule": rule,
+                "reason": "",
+            }
+            for obs_id, cells in (("l_a", ("A",)), ("l_bc", ("B", "C")))
+            for cell in cells
+            for rule in ("large_lifespan", "large_band")
+        ]
+    )
+
+    row_a_only = check_unit_window(
+        UnitWindow(unit, "28", "", "primary"),
+        cole,
+        large,
+        cole_intervals,
+        large_intervals,
+        obs_tintori=tintori_a_only,
+    )
+    assert row_a_only["class_a"] == "separable"
+    assert row_a_only["class_b"] == "separable"
+    assert row_a_only["separating_datasets_a"] == "cole"
+    assert row_a_only["separating_datasets_b"] == "cole"
+    assert row_a_only["separating_stages_a"] == "51"
+    assert row_a_only["separating_stages_b"] == "51"
+
+    row_a_nowhere = check_unit_window(
+        UnitWindow(unit, "28", "", "primary"),
+        cole,
+        large,
+        cole_intervals,
+        large_intervals,
+        obs_tintori=_obs([], "tintori"),
+    )
+    assert row_a_nowhere["class_a"] == "separable"
+    assert row_a_nowhere["class_b"] == "separable"
+    assert row_a_nowhere["separating_datasets_a"] == "cole"
+    assert row_a_nowhere["separating_datasets_b"] == "cole"
+    assert row_a_nowhere["separating_stages_a"] == "51"
+    assert row_a_nowhere["separating_stages_b"] == "51"
+
+
 def test_census_summary_uses_stage_compositions_and_large_support() -> None:
     """Check D28's composition sizes, blanks, and separate Large support counts."""
     rows = [

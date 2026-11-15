@@ -414,7 +414,13 @@ def _separability_details(
     if missing:
         return "unseparable", "", ""
     sources = sorted(
-        {source for label in labels for cell in label for source in singleton_sources[cell]}
+        {
+            source
+            for label in labels
+            if len(label) > 1
+            for cell in label
+            for source in singleton_sources[cell]
+        }
     )
     datasets = ";".join(sorted({dataset for dataset, _ in sources}))
     stages = (
