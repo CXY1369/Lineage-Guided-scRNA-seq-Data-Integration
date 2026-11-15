@@ -165,13 +165,13 @@ def _eligible_ids(
 def _count_rescaled_groups(group: pd.DataFrame, weights: np.ndarray) -> int:
     """Count label groups whose atom-preserving weights differ from library counts."""
     count = 0
-    offset = 0
-    for _, label_group in group.groupby(group["label_set"].astype(str), sort=False):
-        length = len(label_group)
+    parsed = group["label_set"].map(parse_label_set)
+    for label_set in dict.fromkeys(parsed.tolist()):
+        row_mask = parsed.map(lambda value: value == label_set).to_numpy(dtype=bool)
+        label_group = group.loc[row_mask]
         expected = pd.to_numeric(label_group["cells_per_library"], errors="raise").to_numpy(float)
-        if np.any(np.abs(weights[offset : offset + length] - expected) > 1e-12):
+        if np.any(np.abs(weights[row_mask] - expected) > 1e-12):
             count += 1
-        offset += length
     return count
 
 

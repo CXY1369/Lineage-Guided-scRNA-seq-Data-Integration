@@ -10,7 +10,12 @@ import pytest
 from scipy import sparse
 
 from lgi.errors import DataContractError
-from lgi.pseudobulk import label_weights, log_cp10k, replicate_pseudobulks
+from lgi.pseudobulk import (
+    _count_rescaled_groups,
+    label_weights,
+    log_cp10k,
+    replicate_pseudobulks,
+)
 from scripts.expr0c2 import _rows_in_labels
 
 
@@ -221,3 +226,32 @@ def test_rows_in_labels_selects_a_label_set_that_meets_unit_cells() -> None:
     selected = _rows_in_labels(frame, {frozenset({"A", "B"})}, "S1")
 
     assert selected["obs_id"].tolist() == ["o1"]
+
+
+def test_count_rescaled_groups_keeps_interleaved_rows_aligned() -> None:
+    """Check E2's rescaling diagnostic against interleaved label groups."""
+    frame = _obs(
+        [
+            {"label_set": "C|D", "cells_per_library": 1},
+            {"label_set": "A|B", "cells_per_library": 1},
+            {"label_set": "C|D", "cells_per_library": 1},
+            {"label_set": "C|D", "cells_per_library": 1},
+            {"label_set": "A|B", "cells_per_library": 1},
+        ]
+    )
+
+    weights = label_weights(frame)
+
+    assert _count_rescaled_groups(frame, weights) == 1
+
+
+def test_count_rescaled_groups_canonicalizes_label_order() -> None:
+    """Check E2's counter treats A|B and B|A as one label group."""
+    frame = _obs(
+        [
+            {"label_set": "A|B", "cells_per_library": 1},
+            {"label_set": "B|A", "cells_per_library": 1},
+        ]
+    )
+
+    assert _count_rescaled_groups(frame, np.asarray([0.5, 1.5])) == 1
