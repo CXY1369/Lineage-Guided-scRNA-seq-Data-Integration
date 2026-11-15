@@ -112,6 +112,7 @@ def test_e17_v4_counts_and_unassigned_batch_are_pinned() -> None:
 def test_e18_late_and_no_anchor_counts_are_pinned() -> None:
     """Check E18's late-gene and primary-anchor flag counts."""
     groups = _read_groups()
+    summary = _read("summary0c2.tsv").set_index("item")["value"]
     late = groups["late_tc"].eq(True)
     no_anchor = groups["no_tc_primary_anchor"].eq(True)
     cl = groups["in_cl"] & groups["expressed_cl"]
@@ -120,6 +121,9 @@ def test_e18_late_and_no_anchor_counts_are_pinned() -> None:
     assert int((no_anchor & cl).sum()) == 560
     assert int((no_anchor & late & cl).sum()) == 271
     assert int((no_anchor & ~late & cl).sum()) == 289
+    assert int(summary["n_no_tc_primary_anchor_cl_expressed"]) == 560
+    assert int(summary["n_no_anchor_and_late"]) == 271
+    assert int(summary["n_no_anchor_not_late"]) == 289
 
 
 def test_e19_running_the_script_twice_preserves_tsv_hashes() -> None:

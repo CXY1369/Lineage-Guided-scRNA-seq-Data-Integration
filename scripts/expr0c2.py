@@ -865,8 +865,8 @@ def _summary_table(
         )
     indexed_groups = groups.set_index("wbgene")
     cl_expressed = indexed_groups["in_cl"] & indexed_groups["expressed_cl"]
-    late_true = late.eq(True)
-    no_true = no_anchor.eq(True)
+    late_true = indexed_groups["late_tc"].eq(True)
+    no_true = indexed_groups["no_tc_primary_anchor"].eq(True)
     records.extend(
         [
             {"item": "n_rescaled_label_groups", "value": rescaled},
