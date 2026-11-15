@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from itertools import product
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -21,6 +22,7 @@ from lgi.ceiling import (
 )
 from lgi.errors import DataContractError
 from lgi.tables import write_tsv
+from scripts.expr0c2 import _apply_bias_and_update
 
 
 def test_noise_ceiling_uses_only_windows_with_two_replicates_and_computes_sigma_on() -> None:
@@ -160,30 +162,92 @@ def test_v4_statistic_has_the_hand_computed_two_batch_ratio_and_boundaries() -> 
 
 def test_late_genes_and_no_primary_anchor_use_both_primary_datasets() -> None:
     """Check E12/E23's two-dataset primary silence and outside-universe flags."""
-    index = ["g1", "g2", "g3"]
-    primary_a = pd.DataFrame({"w1": [0.0, 0.5, 0.0]}, index=index)
-    primary_b = pd.DataFrame({"w1": [0.0, 0.0, 0.0]}, index=index)
-    bracket_a = pd.DataFrame({"w16": [0.6, 0.0, 0.0]}, index=index)
-    bracket_b = pd.DataFrame({"w16": [0.0, 0.0, 0.0]}, index=index)
-    universe = {"g1", "g2"}
+    index = ["g1", "g2", "g3", "g4", "g5"]
+    primary_a = pd.DataFrame({"w1": [0.0, 0.5, 0.0, 0.0, 0.0]}, index=index)
+    primary_b = pd.DataFrame({"w1": [0.0, 0.0, 0.5, 0.0, 0.0]}, index=index)
+    bracket_a = pd.DataFrame({"w16": [0.6, 0.6, 0.6, 0.0, 0.0]}, index=index)
+    bracket_b = pd.DataFrame({"w16": [0.0, 0.0, 0.0, 0.0, 0.0]}, index=index)
+    universe = {"g1", "g2", "g3", "g4"}
 
     late = late_genes(primary_a, primary_b, bracket_a, bracket_b, universe)
     no_anchor = no_primary_anchor(primary_a, primary_b, universe)
 
     assert bool(late.loc["g1"])
     assert not bool(late.loc["g2"])
-    assert pd.isna(late.loc["g3"])
+    assert not bool(late.loc["g3"])
+    assert not bool(late.loc["g4"])
+    assert pd.isna(late.loc["g5"])
     assert bool(no_anchor.loc["g1"])
     assert not bool(no_anchor.loc["g2"])
-    assert bool(no_anchor.loc["g3"])
+    assert not bool(no_anchor.loc["g3"])
+    assert bool(no_anchor.loc["g4"])
+    assert bool(no_anchor.loc["g5"])
 
 
 def test_candidate_ceiling_keeps_a_failed_pending_window_in_the_reference_set() -> None:
-    """Check E22's frozen candidate-set accounting independently of the bias verdict."""
-    candidate = [np.asarray([[0.0], [1.0]]), np.asarray([[0.0], [2.0]])]
-    sigma, n_windows, _, _, _, _ = noise_ceiling(candidate)
+    """Check E22's candidate ceiling, rule denominator, and failed-window status."""
+    candidate = [
+        np.asarray([[0.0, 0.0], [1.0, 1.0]]),
+        np.asarray([[0.0, 0.0], [2.0, 2.0]]),
+    ]
+    candidate_sigma, n_windows, _, _, _, _ = noise_ceiling(candidate)
     assert n_windows == 2
-    assert sigma[0] > 0
+    cl_rows = pd.DataFrame(
+        {
+            "unit_id": ["U1"],
+            "stage_a": ["28"],
+            "stage_b": [""],
+            "status_b": ["pending_bias_bound"],
+            "status_0c2": ["pending_bias_bound"],
+            "_row_order": [0],
+            "separating_stages_b": ["15"],
+        }
+    )
+    eligibility = pd.DataFrame(
+        {
+            "unit_id": ["U1"],
+            "stage_a": ["28"],
+            "eligible_b": ["true"],
+            "label_set": ["A|B"],
+        }
+    )
+    cole_obs = pd.DataFrame(
+        {
+            "obs_id": ["a1", "b1"],
+            "stage_nominal": ["15", "15"],
+            "label_set": ["A", "B"],
+            "embryo_id": ["e1", "e1"],
+            "cells_per_library": [1, 1],
+        }
+    )
+    cole_adata = SimpleNamespace(
+        X=np.asarray([[100, 1], [1, 100]], dtype=float),
+        obs_names=pd.Index(["a1", "b1"]),
+        var_names=pd.Index(["g1", "g2"]),
+        n_vars=2,
+    )
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["g1", "g2"],
+            "group_cl": ["estimation", "estimation"],
+        }
+    )
+
+    sigma, bias, _bias_genes = _apply_bias_and_update(
+        cl_rows,
+        eligibility,
+        cole_obs,
+        cole_adata,
+        ["g1", "g2"],
+        groups,
+        candidate,
+    )
+
+    np.testing.assert_allclose(sigma, candidate_sigma)
+    assert bias.loc[0, "rms_ceiling"] == pytest.approx(
+        np.sqrt(np.mean(candidate_sigma**2))
+    )
+    assert cl_rows.loc[0, "status_0c2"] == "sensitivity_only"
 
 
 def test_nullable_late_flag_writes_empty_outside_the_tc_universe(tmp_path) -> None:

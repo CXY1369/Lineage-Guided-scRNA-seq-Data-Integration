@@ -431,6 +431,7 @@ def _noise_tables(
         expression_column = "expressed_tc" if segment == "tc" else "expressed_cl"
         segment_groups = groups.set_index("wbgene").reindex(genes)
         cache[(segment, dataset, anchor_set)] = {
+            "arrays": arrays,
             "genes": genes,
             "sigma": sigma,
             "n_windows": n_windows,
@@ -567,6 +568,34 @@ def _member_means(
             obs_count += len(group)
         rows.append(np.mean(embryo_values, axis=0))
     return np.asarray(rows), obs_count, len(embryos)
+
+
+def _apply_bias_and_update(
+    cl_rows: pd.DataFrame,
+    eligibility: pd.DataFrame,
+    cole_obs: pd.DataFrame,
+    cole_adata: anndata.AnnData,
+    genes: Sequence[str],
+    groups: pd.DataFrame,
+    candidate_replicates: Sequence[np.ndarray],
+) -> tuple[np.ndarray, pd.DataFrame, pd.DataFrame]:
+    """Compute the frozen candidate ceiling, apply bias, and update pending statuses."""
+    candidate_sigma = ceiling.noise_ceiling(candidate_replicates)[0]
+    bias, bias_genes, status_updates = _bias_tables(
+        cl_rows,
+        eligibility,
+        cole_obs,
+        cole_adata,
+        genes,
+        groups,
+        candidate_sigma,
+    )
+    for key, status in status_updates.items():
+        cl_rows.loc[
+            cl_rows.apply(lambda row, current_key=key: _window_key(row) == current_key, axis=1),
+            "status_0c2",
+        ] = status
+    return candidate_sigma, bias, bias_genes
 
 
 def _bias_tables(
@@ -1005,21 +1034,16 @@ def _main() -> None:
             adata_by_dataset,
             {"tc": tc_genes, "cl": cl_genes},
         )
-        candidate_sigma = np.asarray(cache[("cl", "large", "candidate")]["sigma"], dtype=float)
-        bias, bias_genes, status_updates = _bias_tables(
+        candidate_replicates = cache[("cl", "large", "candidate")]["arrays"]
+        candidate_sigma, bias, bias_genes = _apply_bias_and_update(
             cl_rows,
             eligibility,
             observations_by_dataset["cole"],
             adata_by_dataset["cole"],
             cl_genes,
             groups,
-            candidate_sigma,
+            candidate_replicates,
         )
-        for key, status in status_updates.items():
-            cl_rows.loc[
-                cl_rows.apply(lambda row, current_key=key: _window_key(row) == current_key, axis=1),
-                "status_0c2",
-            ] = status
         noise_windows["status_0c2"] = noise_windows.apply(
             lambda row: (
                 cl_rows.loc[
