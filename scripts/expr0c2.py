@@ -569,30 +569,6 @@ def _member_means(
     return np.asarray(rows), obs_count, len(embryos)
 
 
-def _apply_bound_rule(
-    bound: np.ndarray, sigma: np.ndarray, estimation: np.ndarray
-) -> dict[str, object]:
-    """Apply the frozen bias ratio rule to a precomputed mixture bound."""
-    zero = estimation & (sigma == 0)
-    valid = estimation & np.isfinite(sigma) & (sigma > 0)
-    if not valid.any():
-        raise DataContractError("Bias bound has no estimation gene with positive sigma")
-    ratio = np.full(len(sigma), np.nan, dtype=float)
-    ratio[valid] = bound[valid] / sigma[valid]
-    rms_bound = float(np.sqrt(np.mean(bound[valid] ** 2)))
-    rms_ceiling = float(np.sqrt(np.mean(sigma[valid] ** 2)))
-    rho = rms_bound / rms_ceiling
-    return {
-        "ratio": ratio,
-        "rms_bound": rms_bound,
-        "rms_ceiling": rms_ceiling,
-        "rho": rho,
-        "p90_gene_ratio": float(np.quantile(ratio[valid], 0.9)),
-        "n_genes_excluded_zero_sigma": int(zero.sum()),
-        "pass": bool(rho <= ceiling.BIAS_C),
-    }
-
-
 def _bias_tables(
     cl_rows: pd.DataFrame,
     eligibility: pd.DataFrame,
@@ -648,7 +624,7 @@ def _bias_tables(
             cole_embryos.update(selected["embryo_id"].astype(str))
         shares = [int(count) / total for count in counts.tolist()]
         bound = ceiling.bias_bound_mixture(arrays, shares, ceiling.BIAS_W_HALF_WIDTH)
-        rule = _apply_bound_rule(bound, sigma, estimation)
+        rule = ceiling.bias_rule(bound, sigma, estimation)
         valid = estimation & (sigma > 0)
         dmu = np.max(np.vstack(all_members), axis=0) - np.min(np.vstack(all_members), axis=0)
         dmu_ratio = np.full(len(genes), np.nan, dtype=float)

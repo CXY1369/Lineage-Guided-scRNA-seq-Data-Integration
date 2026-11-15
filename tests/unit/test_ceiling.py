@@ -117,18 +117,19 @@ def test_separating_stage_uses_nearest_stage_and_earlier_tie() -> None:
 
 def test_bias_rule_uses_estimation_genes_and_excludes_zero_sigma() -> None:
     """Check E10's inclusive threshold, estimation-only rule, and zero-sigma count."""
-    means = np.asarray([[0.0, 0.0, 0.0], [1.0, 1.0, 100.0]])
-    sigma = np.asarray([1.0, 1.0, 0.0])
+    bound = np.asarray([0.25, 0.25, 100.0])
+    sigma = np.asarray([1.0, 1.0, 1.0])
     estimation = np.asarray([True, True, False])
 
-    result = bias_rule(means, sigma, estimation)
+    result = bias_rule(bound, sigma, estimation)
 
     assert result["rho"] == pytest.approx(0.25)
     assert result["pass"] is True
     assert result["n_genes_excluded_zero_sigma"] == 0
-    assert bias_rule(means[:, :2] * 1.0001, sigma[:2], [True, True])["pass"] is False
+    assert bias_rule(bound, sigma, [True, True, True])["pass"] is False
+    assert bias_rule(np.asarray([0.2501, 0.2501]), sigma[:2], [True, True])["pass"] is False
     assert (
-        bias_rule(means, np.asarray([1.0, 1.0, 0.0]), [True, True, True])[
+        bias_rule(bound, np.asarray([1.0, 1.0, 0.0]), [True, True, True])[
             "n_genes_excluded_zero_sigma"
         ]
         == 1

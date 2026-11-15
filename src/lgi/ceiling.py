@@ -318,24 +318,21 @@ def separating_stage(members: Collection[str], cole_obs: pd.DataFrame, window_st
 
 
 def bias_rule(
-    member_means: np.ndarray,
+    bound: np.ndarray,
     sigma_large: np.ndarray,
     estimation_mask: Sequence[bool],
-    h: float = BIAS_W_HALF_WIDTH,
     c: float = BIAS_C,
 ) -> dict[str, object]:
     """Apply the RMS bias-to-Large-ceiling rule on estimation genes only.
 
     Parameters
     ----------
-    member_means : numpy.ndarray
-        Shape ``(k, n_genes)`` member means from the separating Cole stage.
+    bound : numpy.ndarray
+        Precomputed per-gene bias bound from the separating Cole member means.
     sigma_large : numpy.ndarray
         All-window Large candidate-ceiling sigma per gene.
     estimation_mask : sequence of bool
         Mask selecting estimation genes; evaluation genes are excluded.
-    h : float, default=BIAS_W_HALF_WIDTH
-        Member-weight half-width.
     c : float, default=BIAS_C
         Inclusive RMS ratio threshold.
 
@@ -354,17 +351,16 @@ def bias_rule(
     Design ref: phase 0c2 §6 and E10. The candidate Large ceiling is supplied by the
     caller and is never recomputed after this verdict; ratios with sigma zero are NaN.
     """
-    means = np.asarray(member_means, dtype=float)
+    bound = np.asarray(bound, dtype=float)
     ceiling = np.asarray(sigma_large, dtype=float)
     mask = np.asarray(estimation_mask, dtype=bool)
     if (
-        means.ndim != 2
+        bound.ndim != 1
         or ceiling.ndim != 1
-        or means.shape[1] != len(ceiling)
+        or len(bound) != len(ceiling)
         or len(mask) != len(ceiling)
     ):
         raise DataContractError("bias_rule arrays have incompatible shapes")
-    bound = bias_bound(means, h)
     selected = mask.copy()
     excluded_zero = int(np.count_nonzero(selected & (ceiling == 0)))
     valid = selected & np.isfinite(ceiling) & (ceiling > 0)
