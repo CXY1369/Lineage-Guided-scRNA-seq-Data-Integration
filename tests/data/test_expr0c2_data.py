@@ -159,7 +159,7 @@ def test_e25_same_partition_counts_are_pinned() -> None:
         ("primary", 2, 0),
         ("pending_bias_bound", 1, 8),
     ):
-        selected = anchors.loc[anchors["status_0c2"] == status]
+        selected = anchors.loc[anchors["status_0c1"] == status]
         assert int(selected["same_partition"].sum()) == expected_true
         assert int((~selected["same_partition"]).sum()) == expected_false
 
