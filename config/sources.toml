@@ -88,3 +88,122 @@ kind = "url"
 url = "https://ftp.ebi.ac.uk/pub/databases/wormbase/releases/WS290/species/c_elegans/PRJNA13758/annotation/c_elegans.PRJNA13758.WS290.gene_product_info.gpi2.gz"
 dest = "wormbase/c_elegans.PRJNA13758.WS290.gene_product_info.gpi2.gz"
 sha256 = "d30315451c2ea3c91933174be0806690448927b1e165b7790280dd8de850856c"
+
+[[source]]
+id = "cshaper_cd_04"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample04.txt"
+dest = "cshaper2020/CDSample04.txt"
+sha256 = "447d7f9b8571c5ba3251c534c1d6c5a11d8cff328e05835996b50b7269b15aba"
+
+[[source]]
+id = "cshaper_cd_05"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample05.txt"
+dest = "cshaper2020/CDSample05.txt"
+sha256 = "1f81f844fff5df5e11f3b300b5eb5524f4df9cb24c5949a2e86f2402a32b10a7"
+
+[[source]]
+id = "cshaper_cd_06"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample06.txt"
+dest = "cshaper2020/CDSample06.txt"
+sha256 = "bd405bf15e13e634ca6718280841795919b1862035f198a12b6f8b1e33305130"
+
+[[source]]
+id = "cshaper_cd_07"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample07.txt"
+dest = "cshaper2020/CDSample07.txt"
+sha256 = "050cd601f1b62157a202f45d93dde98c4ff9e8f628ff21d4b639b890457169dc"
+
+[[source]]
+id = "cshaper_cd_08"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample08.txt"
+dest = "cshaper2020/CDSample08.txt"
+sha256 = "e35ed2135a7d76c5418254c0a7d16acc17746b6ce4d73246835190178ee05b52"
+
+[[source]]
+id = "cshaper_cd_09"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample09.txt"
+dest = "cshaper2020/CDSample09.txt"
+sha256 = "8aa300e2a24647be470fec7787c1a1d3d45f43cc9b56269b7011069f92af858f"
+
+[[source]]
+id = "cshaper_cd_10"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample10.txt"
+dest = "cshaper2020/CDSample10.txt"
+sha256 = "fb2bd67409394b8500218adb461470c1bd3eecea7b49cda55fe219197e6dae03"
+
+[[source]]
+id = "cshaper_cd_11"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample11.txt"
+dest = "cshaper2020/CDSample11.txt"
+sha256 = "20627c27d57cf99577c724da38b3f6505253f3157e1839fa7482fa6bb852edea"
+
+[[source]]
+id = "cshaper_cd_12"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample12.txt"
+dest = "cshaper2020/CDSample12.txt"
+sha256 = "3052d967dbe1ee68a99551c6ad3ac2eef5159cebd32a52148cbba73c60b7038b"
+
+[[source]]
+id = "cshaper_cd_13"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample13.txt"
+dest = "cshaper2020/CDSample13.txt"
+sha256 = "1df50d9a3a05f62bf28991cf69187cb94ad4c71718747c6afe36f371ce544780"
+
+[[source]]
+id = "cshaper_cd_14"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample14.txt"
+dest = "cshaper2020/CDSample14.txt"
+sha256 = "adf8983cfc1a635756f3cf7620daf6509da5b5d9634b1f5f525723b054170db9"
+
+[[source]]
+id = "cshaper_cd_15"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample15.txt"
+dest = "cshaper2020/CDSample15.txt"
+sha256 = "983be1ecc19e6261108bd5203959c6ec0219a084067aefc7301744e58c460fcd"
+
+[[source]]
+id = "cshaper_cd_16"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample16.txt"
+dest = "cshaper2020/CDSample16.txt"
+sha256 = "334707600bdbcd97150769aa5361d53f26f85329cb25dbdd4838ef2940b93f8e"
+
+[[source]]
+id = "cshaper_cd_17"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample17.txt"
+dest = "cshaper2020/CDSample17.txt"
+sha256 = "f8143e240e70e78fe2547dba66c49e10be81ec787cb482cf886076ae373be0cf"
+
+[[source]]
+id = "cshaper_cd_18"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample18.txt"
+dest = "cshaper2020/CDSample18.txt"
+sha256 = "597202fe748d5a8ac2b0c30170e38d31ee1e937c533cd558941c1a1a6c8c37be"
+
+[[source]]
+id = "cshaper_cd_19"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample19.txt"
+dest = "cshaper2020/CDSample19.txt"
+sha256 = "ba3d4fb5f7fb873f0c7a91d8a7f66039f881c24a6d20c1f2082a5ec04977636a"
+
+[[source]]
+id = "cshaper_cd_20"
+kind = "local_copy"
+local_path = "/Users/xingyuchen/Documents/UTD_PhD/Paper/CHACAM_Framework_Project/data/reference/cshaper/CD/CDSample20.txt"
+dest = "cshaper2020/CDSample20.txt"
+sha256 = "7bdf92d3fbf549af1be79222af1e71cf2bc8a5dc573d75e28c8305ca1ba2255a"
