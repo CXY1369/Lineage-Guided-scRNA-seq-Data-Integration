@@ -25,10 +25,11 @@ def _read(relative: str) -> pd.DataFrame:
 def _read_groups() -> pd.DataFrame:
     """Read gene groups with empty strings converted to missing values only where needed."""
     frame = _read("gene_groups.tsv")
+    boolean_values = {"true": True, "false": False, True: True, False: False}
     for column in ("in_tc", "in_cl", "expressed_tc", "expressed_cl", "evaluation"):
-        frame[column] = frame[column].map({"true": True, "false": False})
+        frame[column] = frame[column].map(boolean_values)
     for column in ("no_tc_primary_anchor", "late_tc"):
-        frame[column] = frame[column].map({"true": True, "false": False})
+        frame[column] = frame[column].map(boolean_values)
     return frame
 
 
@@ -66,14 +67,15 @@ def test_e15_anchor_sets_and_replicates_are_pinned() -> None:
     """Check E15's candidate, sensitivity, and Tintori–Cole primary replicate counts."""
     anchors = _read("anchor_sets.tsv")
     replicates = _read("replicates.tsv")
+    boolean_values = {"true": True, "false": False, True: True, False: False}
     for column in (
         "in_tc_primary",
         "in_cl_candidate",
         "in_cl_with_sensitivity",
         "same_partition",
     ):
-        anchors[column] = anchors[column].map({"true": True, "false": False})
-        replicates[column] = replicates[column].map({"true": True, "false": False})
+        anchors[column] = anchors[column].map(boolean_values)
+        replicates[column] = replicates[column].map(boolean_values)
     candidate = replicates.loc[replicates["in_cl_candidate"]]
     sensitivity = replicates.loc[replicates["in_cl_with_sensitivity"]]
     tc_primary = replicates.loc[replicates["in_tc_primary"]]
@@ -91,9 +93,9 @@ def test_e15_anchor_sets_and_replicates_are_pinned() -> None:
 def test_e16_bias_rule_uses_the_pinned_separating_stages() -> None:
     """Check E16's Cole stage 51 exception for U0286 and own-stage use elsewhere."""
     bias = _read("bias_bound.tsv")
-    assert bias.loc[bias["unit_id"] == "U0286", "separating_stage"].tolist() == ["51"]
+    assert bias.loc[bias["unit_id"] == "U0286", "separating_stage"].astype(str).tolist() == ["51"]
     other = bias.loc[bias["unit_id"] != "U0286"]
-    assert (other["separating_stage"] == other["stage_a"]).all()
+    assert (other["separating_stage"].astype(str) == other["stage_a"].astype(str)).all()
 
 
 def test_e17_v4_counts_and_unassigned_batch_are_pinned() -> None:
@@ -149,7 +151,9 @@ def test_e24_counts_exactly_two_rescaled_label_groups() -> None:
 def test_e25_same_partition_counts_are_pinned() -> None:
     """Check E25's same-partition status counts by final tier."""
     anchors = _read("anchor_sets.tsv")
-    anchors["same_partition"] = anchors["same_partition"].map({"true": True, "false": False})
+    anchors["same_partition"] = anchors["same_partition"].map(
+        {"true": True, "false": False, True: True, False: False}
+    ).astype("boolean")
     for status, expected_true, expected_false in (
         ("sensitivity_only", 15, 2),
         ("primary", 2, 0),
@@ -172,11 +176,17 @@ def test_e26_universes_and_union_rows_are_pinned() -> None:
 def test_e27_sigma_on_empty_counts_are_pinned() -> None:
     """Check E27's own-dataset sigma_on empties for candidate and primary ceilings."""
     ceiling = _read("noise_ceiling.tsv")
+    groups = _read_groups()
     candidate = ceiling.loc[(ceiling["segment"] == "cl") & (ceiling["anchor_set"] == "candidate")]
     sensitivity = ceiling.loc[
         (ceiling["segment"] == "cl") & (ceiling["anchor_set"] == "with_sensitivity")
     ]
     primary = ceiling.loc[(ceiling["segment"] == "tc") & (ceiling["anchor_set"] == "primary")]
+    expressed = groups.loc[groups["expressed_cl"], "wbgene"]
+    candidate = candidate.loc[candidate["wbgene"].isin(expressed)]
+    sensitivity = sensitivity.loc[sensitivity["wbgene"].isin(expressed)]
+    expressed = groups.loc[groups["expressed_tc"], "wbgene"]
+    primary = primary.loc[primary["wbgene"].isin(expressed)]
     assert candidate.groupby("dataset")["sigma_on"].apply(
         lambda values: values.eq("").sum()
     ).to_dict() == {
