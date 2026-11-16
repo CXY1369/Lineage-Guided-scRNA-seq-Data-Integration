@@ -6,8 +6,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from lgi.endpoint import folds
 from lgi.paths import DERIVED_DIR
+from scripts.phase1_d7 import _rebuild_lobo_eligibility
+from scripts.prereg0d1 import _write_design_and_folds
 
 
 def _bool(values: pd.Series) -> pd.Series:
@@ -45,47 +46,60 @@ def test_p14_design_matches_the_frozen_0c2_windows() -> None:
 
 
 @pytest.mark.data
-def test_p15_frozen_fold_counts_and_u0037_assignment() -> None:
-    """Check P15's four LOCO groups, LOBO batches, and U0037 single test."""
-    cl_ids = [
-        "U0033",
-        "U0037",
-        "U0067",
-        "U0108",
-        "U0128",
-        "U0264",
-        "U0286",
-        "U0325",
-        "U0340",
-        "U0353",
-        "U0364",
-    ]
-    clades = ["ABal", "ABal|ABar", "ABal", "ABar", "ABar", "C", "C", "MS", "MS", "MS", "MS"]
-    cl = pd.DataFrame(
-        {
-            "unit_id": cl_ids,
-            "clade": clades,
-            "stage": ["51", "15", "51", "51", "28", "28", "28", "51", "51", "51", "51"],
-            "batch": ["b1", "b1", "b2", "b3", "b3", "b3", "b4", "b4", "b4", "b5", "b5"],
-        }
-    )
-    assert len(folds("LOAO", cl)) == 11
-    loco = folds("LOCO", cl, segment="cl")
-    assert len(loco) == 4
-    assert sum("U0037" in fold.test for fold in loco) == 1
-    assert len(folds("LOBO", cl)) == 5
+def test_p15_frozen_fold_membership_from_frozen_inputs(tmp_path) -> None:
+    """Check P15 from the frozen cells and replicate membership, not a fixture."""
+    _write_design_and_folds(tmp_path)
+    folds_frame = pd.read_csv(tmp_path / "folds.tsv", sep="\t", keep_default_na=False)
+    assert folds_frame.groupby(["segment", "scheme"]).size().to_dict() == {
+        ("cl", "LOAO"): 11,
+        ("cl", "LOCO"): 4,
+        ("cl", "LOBO"): 5,
+        ("cl", "stage"): 3,
+        ("tc", "LOAO"): 8,
+        ("tc", "LOCO"): 5,
+        ("tc", "stage"): 3,
+    }
 
-    tc = pd.DataFrame(
-        {
-            "unit_id": ["U0001", "U0022", "U0060", "U0071", "U0079", "U0097", "U0098", "U0100"],
-            "clade": ["P3", "ABal|ABar", "ABal", "ABar", "C", "E", "pre", "MS"],
-            "stage": ["2", "8", "8", "8", "8", "1", "2", "8"],
-            "batch": ["b1"] * 8,
-        }
+    def tests(segment: str, scheme: str, label: str) -> tuple[str, ...]:
+        row = folds_frame.loc[
+            (folds_frame.segment == segment)
+            & (folds_frame.scheme == scheme)
+            & (folds_frame.fold == label)
+        ].iloc[0]
+        return tuple(value for value in row["test"].split("|") if value)
+
+    assert tests("tc", "LOCO", "ABal|ABar") == ("U0022",)
+    assert tests("tc", "LOCO", "C") == ("U0060",)
+    assert tests("tc", "LOCO", "E") == ("U0071",)
+    assert tests("tc", "LOCO", "MS") == ("U0079",)
+    assert tests("tc", "LOCO", "P3") == ("U0100",)
+    assert tests("cl", "LOCO", "ABal") == ("U0033", "U0037", "U0067")
+    assert tests("cl", "LOCO", "ABar") == ("U0108", "U0128")
+    assert tests("cl", "LOCO", "C") == ("U0264", "U0286")
+    assert tests("cl", "LOCO", "MS") == ("U0325", "U0340", "U0353", "U0364")
+    lobo = folds_frame.loc[(folds_frame.segment == "cl") & (folds_frame.scheme == "LOBO")]
+    assert lobo.set_index("fold").loc["Murray_b01", "test"] == "|".join(
+        [
+            "U0033",
+            "U0037",
+            "U0067",
+            "U0108",
+            "U0128",
+            "U0264",
+            "U0286",
+            "U0325",
+            "U0340",
+            "U0353",
+            "U0364",
+        ]
     )
-    assert len(folds("LOAO", tc)) == 8
-    assert len(folds("LOCO", tc, segment="tc")) == 5
-    assert len(folds("stage", tc)) == 3
+    assert (
+        lobo.set_index("fold").loc["Murray_r17", "test"]
+        == lobo.set_index("fold").loc["Murray_b01", "test"]
+    )
+    assert lobo.set_index("fold").loc["Murray_b02", "test"] == "U0108|U0325|U0340"
+    assert lobo.set_index("fold").loc["Waterston_300_minutes", "test"] == "U0353|U0364"
+    assert lobo.set_index("fold").loc["Waterston_400_minutes", "test"] == "U0325|U0353"
 
 
 @pytest.mark.data
@@ -126,12 +140,8 @@ def test_p19_has_no_real_phase1_run_record() -> None:
 
 @pytest.mark.data
 def test_p29_reproduces_the_frozen_lobo_chain_sort_order() -> None:
-    """Check P29's 58-window, 2,508-row string-stage reproduction contract."""
+    """Check P29's six-step chain against all frozen 58 unit-windows."""
     path = DERIVED_DIR / "census0c1" / "large_eligibility_cole_large.tsv"
     frame = pd.read_csv(path, sep="\t", keep_default_na=False, dtype={"stage_a": str})
-    assert len(frame) == 2508
-    assert frame[["unit_id", "stage_a"]].drop_duplicates().shape[0] == 58
-    sorted_frame = frame.sort_values(["unit_id", "stage_a", "obs_id"], kind="stable").reset_index(
-        drop=True
-    )
-    pd.testing.assert_frame_equal(frame.reset_index(drop=True), sorted_frame)
+    rebuilt = _rebuild_lobo_eligibility(DERIVED_DIR)
+    pd.testing.assert_frame_equal(rebuilt, frame, check_dtype=False)
