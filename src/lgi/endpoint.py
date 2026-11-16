@@ -110,6 +110,40 @@ class Phase3Choice:
     qualifying: tuple[str, ...]
 
 
+def _clade_from_cells(cells: str, *, segment: str) -> str:
+    """Derive one frozen LOCO clade from the cells in a unit-window."""
+    names = [name for name in str(cells).split("|") if name]
+    if not names:
+        raise DataContractError("LOCO window has no cells")
+    clades: set[str] = set()
+    for name in names:
+        if name.startswith("ABal"):
+            clades.add("ABal")
+        elif name.startswith("ABar"):
+            clades.add("ABar")
+        elif name.startswith("ABpl"):
+            clades.add("ABpl")
+        elif name.startswith("ABpr"):
+            clades.add("ABpr")
+        elif name.startswith("MS"):
+            clades.add("MS")
+        elif name.startswith("E"):
+            clades.add("E")
+        elif name.startswith("C"):
+            clades.add("C")
+        elif name.startswith("P3"):
+            clades.add("P3")
+        elif name in {"AB", "ABa", "ABp", "P0", "P1", "P2", "EMS"}:
+            clades.add("pre")
+        else:
+            raise DataContractError(f"Cannot derive LOCO clade from cell {name!r} in {segment!r}")
+    order = {
+        name: index
+        for index, name in enumerate(("ABal", "ABar", "ABpl", "ABpr", "C", "E", "MS", "P3", "pre"))
+    }
+    return "|".join(sorted(clades, key=lambda name: order[name]))
+
+
 def _anchor_frame(anchors: pd.DataFrame | Sequence[Mapping[str, Any]]) -> pd.DataFrame:
     """Normalize anchor metadata to a string-valued frame."""
     frame = anchors.copy() if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
@@ -199,9 +233,17 @@ def folds(
     if normalized in {"lobo", "batch", "batchout"}:
         if "batch" not in frame.columns:
             raise DataContractError("LOBO anchors need a batch column")
+        batches: list[str] = []
+        for value in frame["batch"].astype(str):
+            for batch in value.split("|"):
+                if batch and batch not in batches:
+                    batches.append(batch)
         result = []
-        for batch in dict.fromkeys(frame["batch"].astype(str)):
-            test_ids = tuple(frame.loc[frame["batch"].astype(str) == batch, "unit_id"])
+        for batch in batches:
+            memberships = (
+                frame["batch"].astype(str).map(lambda value, held=batch: held in value.split("|"))
+            )
+            test_ids = tuple(frame.loc[memberships, "unit_id"])
             train_ids = tuple(unit_id for unit_id in ids if unit_id not in test_ids)
             result.append(Fold(batch, test_ids, train_ids, batch))
         return result
@@ -367,6 +409,86 @@ def _interp_regular(
     return float(result)
 
 
+_R0_LATTICE_CACHE: dict[tuple[int, str, str, str], tuple[pd.DataFrame, dict[str, np.ndarray]]] = {}
+
+
+def _r0_lattice(
+    table: pd.DataFrame, method: str, segment: str, scheme: str
+) -> dict[str, np.ndarray]:
+    """Build and cache the vectorized R0 inverse lattice for one lookup key."""
+    key = (id(table), str(method), str(segment), str(scheme))
+    cached = _R0_LATTICE_CACHE.get(key)
+    if cached is not None and cached[0] is table:
+        return cached[1]
+    selected = _r0_rows(table, method, segment, scheme)
+    axes = tuple(
+        np.asarray(sorted(selected[column].astype(float).unique()), dtype=float)
+        for column in ("tau_sim", "kappa_sim", "ell0")
+    )
+    mean_columns = (
+        _column(selected, ("tau_hat_mean", "mean_tau_hat", "fitted_tau_mean")),
+        _column(selected, ("kappa_hat_mean", "mean_kappa_hat", "fitted_kappa_mean")),
+        _column(selected, ("ell_hat_mean", "mean_ell_hat", "fitted_ell_mean")),
+    )
+    sd_columns = (
+        _column(selected, ("tau_hat_sd", "sd_tau_hat", "fitted_tau_sd")),
+        _column(selected, ("kappa_hat_sd", "sd_kappa_hat", "fitted_kappa_sd")),
+        _column(selected, ("ell_hat_sd", "sd_ell_hat", "fitted_ell_sd")),
+    )
+    if any(column is None for column in (*mean_columns, *sd_columns)):
+        raise DataContractError("R0 table lacks fitted-triple mean or SD columns")
+    means = tuple(str(column) for column in mean_columns)
+    sds = tuple(str(column) for column in sd_columns)
+    lower = np.array([values[0] for values in axes], dtype=float)
+    upper = np.array([values[-1] for values in axes], dtype=float)
+    lookup_axes = tuple(
+        np.asarray(
+            [
+                round(float(lower[index] + i * LOOKUP_STEP[index]), 10)
+                for i in range(int(round((upper[index] - lower[index]) / LOOKUP_STEP[index])) + 1)
+            ],
+            dtype=float,
+        )
+        for index in range(3)
+    )
+    lookup = {
+        column: {
+            (float(row.tau_sim), float(row.kappa_sim), float(row.ell0)): float(getattr(row, column))
+            for row in selected.itertuples(index=False)
+        }
+        for column in {"r0", *means, *sds}
+    }
+    points = np.asarray(list(product(*lookup_axes)), dtype=float)
+    fitted = np.asarray(
+        [
+            [_interp_regular(selected, axes, tuple(point), column, lookup) for column in means]
+            for point in points
+        ],
+        dtype=float,
+    )
+    fitted_sd = np.asarray(
+        [
+            [_interp_regular(selected, axes, tuple(point), column, lookup) for column in sds]
+            for point in points
+        ],
+        dtype=float,
+    )
+    r0_values = np.asarray(
+        [_interp_regular(selected, axes, tuple(point), "r0", lookup) for point in points],
+        dtype=float,
+    )
+    lattice = {
+        "points": points,
+        "fitted": fitted,
+        "fitted_sd": fitted_sd,
+        "r0": r0_values,
+        "envelope_low": np.min(fitted - RANGE_SD * fitted_sd, axis=0),
+        "envelope_high": np.max(fitted + RANGE_SD * fitted_sd, axis=0),
+    }
+    _R0_LATTICE_CACHE[key] = (table, lattice)
+    return lattice
+
+
 def r0_inverse(
     table: pd.DataFrame,
     method: str,
@@ -404,61 +526,13 @@ def r0_inverse(
     observed = np.asarray(h, dtype=float)
     if observed.shape != (3,) or not np.isfinite(observed).all():
         raise DataContractError("R0 inverse h must be three finite fitted coordinates")
-    selected = _r0_rows(table, method, segment, scheme)
-    axes = tuple(
-        np.asarray(sorted(selected[column].astype(float).unique()), dtype=float)
-        for column in ("tau_sim", "kappa_sim", "ell0")
-    )
-    mean_columns = (
-        _column(selected, ("tau_hat_mean", "mean_tau_hat", "fitted_tau_mean")),
-        _column(selected, ("kappa_hat_mean", "mean_kappa_hat", "fitted_kappa_mean")),
-        _column(selected, ("ell_hat_mean", "mean_ell_hat", "fitted_ell_mean")),
-    )
-    sd_columns = (
-        _column(selected, ("tau_hat_sd", "sd_tau_hat", "fitted_tau_sd")),
-        _column(selected, ("kappa_hat_sd", "sd_kappa_hat", "fitted_kappa_sd")),
-        _column(selected, ("ell_hat_sd", "sd_ell_hat", "fitted_ell_sd")),
-    )
-    if any(column is None for column in (*mean_columns, *sd_columns)):
-        raise DataContractError("R0 table lacks fitted-triple mean or SD columns")
-    means = tuple(str(column) for column in mean_columns)
-    sds = tuple(str(column) for column in sd_columns)
-    lower = np.array([values[0] for values in axes])
-    upper = np.array([values[-1] for values in axes])
-    lookup_axes = tuple(
-        np.asarray(
-            [
-                round(float(lower[index] + i * LOOKUP_STEP[index]), 10)
-                for i in range(int(round((upper[index] - lower[index]) / LOOKUP_STEP[index])) + 1)
-            ],
-            dtype=float,
-        )
-        for index in range(3)
-    )
-    lookup = {
-        column: {
-            (float(row.tau_sim), float(row.kappa_sim), float(row.ell0)): float(getattr(row, column))
-            for row in selected.itertuples(index=False)
-        }
-        for column in {"r0", *means, *sds}
-    }
-    points: list[tuple[float, float, float]] = []
-    fitted: list[np.ndarray] = []
-    fitted_sd: list[np.ndarray] = []
-    r0_values: list[float] = []
-    for point in product(*lookup_axes):
-        points.append(tuple(float(value) for value in point))
-        fitted.append(
-            np.asarray([_interp_regular(selected, axes, point, column, lookup) for column in means])
-        )
-        fitted_sd.append(
-            np.asarray([_interp_regular(selected, axes, point, column, lookup) for column in sds])
-        )
-        r0_values.append(_interp_regular(selected, axes, point, "r0", lookup))
-    fitted_array = np.asarray(fitted)
-    sd_array = np.asarray(fitted_sd)
-    envelope_low = np.min(fitted_array - RANGE_SD * sd_array, axis=0)
-    envelope_high = np.max(fitted_array + RANGE_SD * sd_array, axis=0)
+    lattice = _r0_lattice(table, method, segment, scheme)
+    points = lattice["points"]
+    fitted_array = lattice["fitted"]
+    sd_array = lattice["fitted_sd"]
+    r0_values = lattice["r0"]
+    envelope_low = lattice["envelope_low"]
+    envelope_high = lattice["envelope_high"]
     out = bool(
         observed[0] > envelope_high[0]
         or observed[1] > envelope_high[1]
@@ -466,18 +540,21 @@ def r0_inverse(
         or observed[2] > envelope_high[2]
     )
     distances = np.full(len(points), np.inf, dtype=float)
-    for index, (mean, sd) in enumerate(zip(fitted_array, sd_array, strict=True)):
-        finite_sd = sd > 0
-        equal_zero = (~finite_sd) & np.isclose(mean, observed, rtol=0.0, atol=1e-12)
-        unequal_zero = (~finite_sd) & ~equal_zero
-        terms = np.zeros(3, dtype=float)
-        np.divide((mean - observed) ** 2, sd**2, out=terms, where=finite_sd)
-        terms[unequal_zero] = np.inf
-        distances[index] = float(np.sum(terms))
+    finite_sd = sd_array > 0
+    equal_zero = (~finite_sd) & np.isclose(fitted_array, observed[None, :], rtol=0.0, atol=1e-12)
+    terms = np.zeros_like(fitted_array, dtype=float)
+    np.divide(
+        (fitted_array - observed[None, :]) ** 2,
+        sd_array**2,
+        out=terms,
+        where=finite_sd,
+    )
+    terms[(~finite_sd) & ~equal_zero] = np.inf
+    distances = np.sum(terms, axis=1)
     best = int(np.argmin(distances))
     if not np.isfinite(distances[best]):
         return None, float("nan"), True, float("inf")
-    point = points[best]
+    point = tuple(float(value) for value in points[best])
     return point, float(r0_values[best]), out, float(distances[best])
 
 

@@ -262,7 +262,8 @@ def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
         cluster_ids=np.array(["shared", "other"]),
     )
     np.testing.assert_allclose(result.gamma_hat, np.array([1.5, 2.5]))
-    assert np.all(result.variance >= 0)
+    np.testing.assert_allclose(result.variance, np.array([0.25, 0.25]))
+    assert result.tau2_br == pytest.approx(0.0)
 
 
 def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:

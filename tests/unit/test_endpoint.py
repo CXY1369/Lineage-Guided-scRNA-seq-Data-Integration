@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import warnings
+from itertools import product
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,8 @@ import pytest
 
 from lgi.endpoint import (
     LAMBDA_24,
+    _clade_from_cells,
+    _r0_lattice,
     category,
     decision_cell,
     e2prime,
@@ -29,6 +32,7 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
+from scripts.phase1_d7 import _lobo_refit
 
 
 def _anchors() -> pd.DataFrame:
@@ -58,6 +62,66 @@ def test_folds_encode_all_holdout_schemes() -> None:
     assert len(folds("stage", anchors)) == 3
     lobo = folds("LOBO", anchors)
     assert len(lobo) == 4 and all(fold.held_out_batch for fold in lobo)
+
+
+def test_lobo_expands_frozen_batch_membership_sets() -> None:
+    """FR6/P15: a window may belong to several frozen Large batches."""
+    anchors = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3"],
+            "clade": ["ABal", "ABar", "C"],
+            "stage": ["15", "28", "51"],
+            "batch": ["b1|b2", "b2", "b3"],
+        }
+    )
+    result = folds("LOBO", anchors, segment="cl")
+    assert [fold.held_out_batch for fold in result] == ["b1", "b2", "b3"]
+    assert result[0].test == ("u1",)
+    assert result[1].test == ("u1", "u2")
+
+
+def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P13: the six-step chain passes the refitted Large intervals to eligibility."""
+    calls: list[object] = []
+
+    def fake_band(obs: pd.DataFrame, times: pd.DataFrame, *, exclude_batches: tuple[str, ...]):
+        calls.append(("band", exclude_batches))
+        return pd.DataFrame({"large_time": [1.0], "l": [0.0], "u": [2.0]})
+
+    def fake_intervals(*args: object, **kwargs: object) -> pd.DataFrame:
+        calls.append(("intervals", kwargs.get("rule"), kwargs.get("band")))
+        return pd.DataFrame({"dataset": ["large"], "large_time": [1.0], "l": [0.0], "u": [2.0]})
+
+    def fake_eligibility(*args: object, **kwargs: object) -> pd.DataFrame:
+        calls.append(("eligibility", args[2], args[3], kwargs["rule"]))
+        return pd.DataFrame([{"obs_id": "o1", "batch": "b1", "large_time": 1.0, "eligible": True}])
+
+    monkeypatch.setattr("scripts.phase1_d7.timing.large_time_band", fake_band)
+    monkeypatch.setattr("scripts.phase1_d7.timing.member_intervals", fake_intervals)
+    monkeypatch.setattr("scripts.phase1_d7.census.large_eligibility", fake_eligibility)
+    result = _lobo_refit(
+        window="window",
+        obs_large=pd.DataFrame(),
+        times=pd.DataFrame(),
+        spread=pd.DataFrame(),
+        intervals_cole=pd.DataFrame({"dataset": ["cole"]}),
+        intervals_large_a=pd.DataFrame({"dataset": ["large"]}),
+        exclude_batches=("b1",),
+    )
+    assert result["test_obs_ids"] == ("o1",)
+    assert result["train_obs_ids"] == ()
+    assert calls[0] == ("band", ("b1",))
+    assert calls[-1][2] is not None
+
+
+def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:
+    """FR6: clades are derived from cell names, including mixed windows."""
+    assert _clade_from_cells("ABalapa|ABalapp", segment="cl") == "ABal"
+    assert _clade_from_cells("ABala|ABalp|ABara|ABarp", segment="cl") == "ABal|ABar"
+    assert _clade_from_cells("C", segment="tc") == "C"
+    assert _clade_from_cells("P0", segment="tc") == "pre"
 
 
 def test_v_weights_use_scale_and_single_target_rules() -> None:
@@ -112,6 +176,78 @@ def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
     deterministic[["tau_hat_sd", "kappa_hat_sd", "ell_hat_sd"]] = 0.0
     no_point = r0_inverse(deterministic, "B1", "cl", "LOAO", (0.5, 0.5, 0.25))
     assert no_point[0] is None and np.isnan(no_point[1]) and no_point[2] and np.isinf(no_point[3])
+
+
+def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
+    """P7c/FR2: cached lattice arrays equal the per-point interpolation definition."""
+    rows = []
+    for tau in (0.0, 1.0):
+        for kappa in (0.0, 1.0):
+            for ell in (-1.0, 1.0):
+                rows.append(
+                    {
+                        "method": "B1",
+                        "segment": "cl",
+                        "scheme": "LOAO",
+                        "tau_sim": tau,
+                        "kappa_sim": kappa,
+                        "ell0": ell,
+                        "r0": 2.0 + tau + kappa + ell,
+                        "tau_hat_mean": tau + 0.1 * kappa,
+                        "kappa_hat_mean": kappa + 0.1 * tau,
+                        "ell_hat_mean": ell + 0.1 * tau,
+                        "tau_hat_sd": 0.2,
+                        "kappa_hat_sd": 0.3,
+                        "ell_hat_sd": 0.4,
+                    }
+                )
+    table = pd.DataFrame(rows)
+    lattice = _r0_lattice(table, "B1", "cl", "LOAO")
+    expected = np.asarray(
+        [
+            [
+                _interp_reference(table, point, column)
+                for column in ("tau_hat_mean", "kappa_hat_mean", "ell_hat_mean")
+            ]
+            for point in lattice["points"]
+        ]
+    )
+    np.testing.assert_allclose(lattice["fitted"], expected)
+    p_star, r0, out, d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, -1.0))
+    assert p_star == (0.0, 0.0, -1.0)
+    assert r0 == pytest.approx(1.0)
+    assert not out and d2 >= 0
+
+
+def _interp_reference(table: pd.DataFrame, point: tuple[float, float, float], column: str) -> float:
+    """Compute one multilinear value independently of the cached lattice."""
+    axes = tuple(
+        np.asarray(sorted(table[name].unique()), dtype=float)
+        for name in ("tau_sim", "kappa_sim", "ell0")
+    )
+    values = {
+        (float(row.tau_sim), float(row.kappa_sim), float(row.ell0)): float(getattr(row, column))
+        for row in table.itertuples(index=False)
+    }
+    lower = []
+    upper = []
+    weights = []
+    for axis, coordinate in zip(axes, point, strict=True):
+        right = min(int(np.searchsorted(axis, coordinate, side="right")), len(axis) - 1)
+        left = max(right - 1, 0)
+        if np.isclose(coordinate, axis[left], atol=1e-12, rtol=0):
+            right = left
+        lower.append(left)
+        upper.append(right)
+        weights.append(
+            0.0 if right == left else (coordinate - axis[left]) / (axis[right] - axis[left])
+        )
+    result = 0.0
+    for bits in product((0, 1), repeat=3):
+        corner = tuple(axis[upper[i] if bits[i] else lower[i]] for i, axis in enumerate(axes))
+        weight = np.prod([weights[i] if bits[i] else 1.0 - weights[i] for i in range(3)])
+        result += weight * values[tuple(map(float, corner))]
+    return float(result)
 
 
 def test_decision_cell_uses_lower_vertices_and_all_eight() -> None:
@@ -207,6 +343,40 @@ def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> Non
     assert not result.computed and result.discarded == 10
 
 
+def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
+    """P28b: a LOCO discard does not discard an independently valid stage result."""
+    source = {f"u{index}": np.array([[float(index)], [float(index + 1)]]) for index in range(5)}
+    target = {key: value + 1.0 for key, value in source.items()}
+
+    def loco_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+        """Represent a LOCO statistic with no tested term on this resample."""
+        del left, right
+        raise DataContractError("sum V is non-positive")
+
+    def stage_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+        """Represent a valid leave-stage-out statistic on the same resample."""
+        return float(np.mean([right[key].mean() - left[key].mean() for key in left]))
+
+    loco = hierarchical_bootstrap(
+        source,
+        target,
+        loco_statistic,
+        rng=np.random.default_rng(11),
+        n_boot=10,
+        min_train_windows=1,
+    )
+    stage = hierarchical_bootstrap(
+        source,
+        target,
+        stage_statistic,
+        rng=np.random.default_rng(11),
+        n_boot=10,
+        min_train_windows=1,
+    )
+    assert not loco.computed and loco.discarded == 10
+    assert stage.computed and stage.discarded == 0
+
+
 def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
     """Check P10, P26, and the H-AB least-squares position."""
     earlier = np.array([[0.0, 2.0]])
@@ -269,6 +439,7 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
             "segment": ["cl"] * 3,
             "unit_id": ["u1", "u2", "u3"],
             "stage_a": ["15", "28", "51"],
+            "cells": ["ABalapa", "ABarapa", "Caa"],
             "in_cl_candidate": ["true"] * 3,
             "in_tc_primary": ["false"] * 3,
         }
@@ -324,26 +495,27 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
     pd.DataFrame(ceiling_rows).to_csv(tmp_path / "noise_ceiling.tsv", sep="\t", index=False)
     r0_rows = []
     for method in ("B0", "B1", "B1g"):
-        for tau in (0.0, 1.0):
-            for kappa in (0.0, 1.0):
-                for ell in (-1.0, 1.0):
-                    r0_rows.append(
-                        {
-                            "method": method,
-                            "segment": "cl",
-                            "scheme": "LOAO",
-                            "tau_sim": tau,
-                            "kappa_sim": kappa,
-                            "ell0": ell,
-                            "r0": 1.0,
-                            "tau_hat_mean": tau,
-                            "kappa_hat_mean": kappa,
-                            "ell_hat_mean": ell,
-                            "tau_hat_sd": 0.1,
-                            "kappa_hat_sd": 0.1,
-                            "ell_hat_sd": 0.1,
-                        }
-                    )
+        for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
+            for tau in (0.0, 1.0):
+                for kappa in (0.0, 1.0):
+                    for ell in (-1.0, 1.0):
+                        r0_rows.append(
+                            {
+                                "method": method,
+                                "segment": "cl",
+                                "scheme": scheme,
+                                "tau_sim": tau,
+                                "kappa_sim": kappa,
+                                "ell0": ell,
+                                "r0": 1.0,
+                                "tau_hat_mean": tau,
+                                "kappa_hat_mean": kappa,
+                                "ell_hat_mean": ell,
+                                "tau_hat_sd": 0.1,
+                                "kappa_hat_sd": 0.1,
+                                "ell_hat_sd": 0.1,
+                            }
+                        )
     pd.DataFrame(r0_rows).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
     pd.DataFrame(
         [
@@ -365,3 +537,20 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
     assert output.is_file()
     result = pd.read_csv(output, sep="\t")
     assert set(result["method"]) == {"B0", "B1", "B1g"}
+    phase1_dir = tmp_path / "phase1"
+    expected = {
+        "d7_results.tsv",
+        "d7_summary.tsv",
+        "bootstrap_index_matrix.tsv",
+        "v9.tsv",
+        "late_gene_rules.tsv",
+        "e2prime.tsv",
+        "h_ab.tsv",
+        "v6.tsv",
+        "phase3.tsv",
+    }
+    assert expected.issubset({path.name for path in phase1_dir.glob("*.tsv")})
+    assert {"scheme", "method", "r_tilde", "category"}.issubset(result.columns)
+    assert (result["method"] == "B0").any()
+    assert {"jackknife_lo", "jackknife_hi"}.issubset(result.columns)
+    assert result["jackknife_lo"].notna().any()
