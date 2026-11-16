@@ -1,0 +1,1083 @@
+"""Implement the Phase 1 D7 endpoint and its fixed auxiliary rules.
+
+Inputs
+------
+Anchor metadata, held-out errors and variances, frozen R0 simulation tables, and small
+timing or bracket arrays for the preregistered auxiliary endpoints.
+
+Outputs
+-------
+Hold-out folds, normalized ratios, intervals, category decisions, and V9/E2/V6 summaries.
+
+Design references
+-----------------
+O1b amendment §§2.5–2.8, design v0.5 D7, and phase 0d1 task spec §§4 and 6–11.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import product
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+from lgi.errors import DataContractError
+
+D7_MARGIN = 0.25
+D7_CI = 0.90
+Z_CI = 1.6448536
+BOOT_DISCARD_MAX = 0.10
+LAMBDA_24 = 11.0 / 30.0
+PHASE3_ALPHA = 0.05
+LOOKUP_STEP = (0.1, 0.05, 0.1)
+RANGE_SD = 2.0
+
+
+@dataclass(frozen=True)
+class Fold:
+    """Describe one deterministic training/test split."""
+
+    label: str
+    test: tuple[str, ...]
+    train: tuple[str, ...]
+    held_out_batch: str | None = None
+
+
+@dataclass(frozen=True)
+class DecisionCell:
+    """Store the local power/validity certification of one fitted point."""
+
+    sufficient: bool
+    adverse_valid: bool
+    vertices: tuple[tuple[float, float, float], ...]
+    inside_box: bool
+
+    def __iter__(self):
+        """Yield the two boolean decisions for convenient tuple unpacking."""
+        yield self.sufficient
+        yield self.adverse_valid
+
+
+@dataclass(frozen=True)
+class JackknifeResult:
+    """Store a scalar estimate, cluster-jackknife SE, and interval."""
+
+    value: float
+    se: float
+    lo: float
+    hi: float
+    deletions: dict[str, float]
+
+
+@dataclass(frozen=True)
+class BootstrapResult:
+    """Store a percentile bootstrap interval and discard accounting."""
+
+    lo: float
+    hi: float
+    values: np.ndarray
+    discarded: int
+    n_boot: int
+    computed: bool
+
+    @property
+    def discard_share(self) -> float:
+        """Return the discarded share of requested resamples."""
+        return float(self.discarded / self.n_boot) if self.n_boot else 1.0
+
+
+@dataclass(frozen=True)
+class V9Result:
+    """Store per-embryo V9 drift and its max-based gate."""
+
+    value: float
+    median: float
+    per_embryo: dict[str, float]
+    passes: bool
+
+
+@dataclass(frozen=True)
+class Phase3Choice:
+    """Store the parametric method and optional Bonferroni benchmark choice."""
+
+    primary: str
+    benchmark: str | None
+    z_m: float | None
+    qualifying: tuple[str, ...]
+
+
+def _anchor_frame(anchors: pd.DataFrame | Sequence[Mapping[str, Any]]) -> pd.DataFrame:
+    """Normalize anchor metadata to a string-valued frame."""
+    frame = anchors.copy() if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
+    if "unit_id" not in frame.columns:
+        raise DataContractError("anchors must contain unit_id")
+    frame = frame.copy()
+    frame["unit_id"] = frame["unit_id"].astype(str)
+    return frame.reset_index(drop=True)
+
+
+def folds(
+    scheme: str,
+    anchors: pd.DataFrame | Sequence[Mapping[str, Any]],
+    *,
+    segment: str | None = None,
+) -> list[Fold]:
+    """Build the frozen LOAO, LOCO, LOBO, or leave-stage-out folds.
+
+    Parameters
+    ----------
+    scheme : str
+        ``LOAO``, ``LOCO``, ``LOBO``, or ``stage`` (full names are also accepted).
+    anchors : pandas.DataFrame or sequence of mappings
+        Anchor rows with ``unit_id`` and, for grouped schemes, ``clade``, ``stage``, or
+        ``batch`` columns.
+    segment : str, optional
+        Segment label used for the fixed LOCO group order.
+
+    Returns
+    -------
+    list[Fold]
+        Folds in the spec's deterministic order.
+
+    Raises
+    ------
+    DataContractError
+        If a required grouping column is absent or the scheme is unknown.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.2 and P6. U0037 is excluded from both ABal and ABar
+    training sets, but is tested only in the first (ABal) fold.
+    """
+    frame = _anchor_frame(anchors)
+    normalized = scheme.lower().replace("leave_one_", "").replace("_", "")
+    ids = frame["unit_id"].tolist()
+    if normalized in {"loao", "anchor", "anchorout"}:
+        return [
+            Fold(unit_id, (unit_id,), tuple(other for other in ids if other != unit_id))
+            for unit_id in ids
+        ]
+    if normalized in {"loco", "clade", "cladeout"}:
+        if "clade" not in frame.columns:
+            raise DataContractError("LOCO anchors need a clade column")
+        if segment == "tc":
+            order = ["ABal|ABar", "C", "E", "MS", "P3"]
+        else:
+            order = ["ABal", "ABar", "C", "MS"]
+        available: list[str] = []
+        for group in order:
+            clades = frame["clade"].astype(str)
+            if group in clades.tolist() or clades.str.contains(group, regex=False).any():
+                available.append(group)
+        if not available:
+            available = list(dict.fromkeys(frame["clade"].astype(str)))
+        result: list[Fold] = []
+        first = True
+        for group in available:
+            memberships = (
+                frame["clade"]
+                .astype(str)
+                .map(lambda value, current=group: current in value.split("|"))
+            )
+            test_ids = frame.loc[memberships, "unit_id"].tolist()
+            if "U0037" in test_ids and not first:
+                test_ids.remove("U0037")
+            train_ids = [unit_id for unit_id in ids if unit_id not in set(test_ids)]
+            if "U0037" in ids and group in {"ABal", "ABar"}:
+                train_ids = [unit_id for unit_id in train_ids if unit_id != "U0037"]
+            result.append(Fold(group, tuple(test_ids), tuple(train_ids)))
+            first = False
+        return result
+    if normalized in {"lobo", "batch", "batchout"}:
+        if "batch" not in frame.columns:
+            raise DataContractError("LOBO anchors need a batch column")
+        result = []
+        for batch in dict.fromkeys(frame["batch"].astype(str)):
+            test_ids = tuple(frame.loc[frame["batch"].astype(str) == batch, "unit_id"])
+            train_ids = tuple(unit_id for unit_id in ids if unit_id not in test_ids)
+            result.append(Fold(batch, test_ids, train_ids, batch))
+        return result
+    if normalized in {"stage", "stageout", "leaveonestageout"}:
+        if "stage" not in frame.columns:
+            raise DataContractError("leave-stage-out anchors need a stage column")
+        result = []
+        for stage in dict.fromkeys(frame["stage"].astype(str)):
+            test_ids = tuple(frame.loc[frame["stage"].astype(str) == stage, "unit_id"])
+            train_ids = tuple(unit_id for unit_id in ids if unit_id not in test_ids)
+            result.append(Fold(stage, test_ids, train_ids))
+        return result
+    raise DataContractError(f"Unknown hold-out scheme: {scheme!r}")
+
+
+def v_weights(
+    sigma_t: np.ndarray,
+    sigma_s: np.ndarray,
+    n_t: np.ndarray | float,
+    n_s: np.ndarray | float,
+    beta: np.ndarray | float,
+    *,
+    single_target: bool = False,
+) -> np.ndarray:
+    """Compute the frozen per-gene prediction-error variance ``V``.
+
+    Parameters
+    ----------
+    sigma_t, sigma_s : numpy.ndarray
+        Frozen target and source noise ceilings.
+    n_t, n_s : numpy.ndarray or float
+        Target and source replicate counts.
+    beta : numpy.ndarray or float
+        ``exp(2 * ell_star)`` for B1/B1g, or one for B0.
+    single_target : bool, keyword-only, default=False
+        Use the target ceiling without division for LOBO's one-batch target.
+
+    Returns
+    -------
+    numpy.ndarray
+        The elementwise variance terms.
+
+    Raises
+    ------
+    DataContractError
+        If an input is non-finite or a replicate count is non-positive.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.3 and P7b. The source term carries the fitted scale factor.
+    """
+    target, source, count_t, count_s, scale = (
+        np.asarray(value, dtype=float) for value in (sigma_t, sigma_s, n_t, n_s, beta)
+    )
+    if not all(np.isfinite(value).all() for value in (target, source, count_t, count_s, scale)):
+        raise DataContractError("V inputs must be finite")
+    if (count_s <= 0).any() or ((count_t <= 0).any() and not single_target):
+        raise DataContractError("V replicate counts must be positive")
+    target_term = target**2 if single_target else target**2 / count_t
+    return target_term + scale * source**2 / count_s
+
+
+def r_raw(D: np.ndarray, V: np.ndarray) -> float:
+    """Return the ratio of summed squared errors to summed variances.
+
+    Parameters
+    ----------
+    D, V : numpy.ndarray
+        Aligned error and variance terms. Non-finite pairs are treated as absent terms.
+
+    Returns
+    -------
+    float
+        ``sum(D**2) / sum(V)``.
+
+    Raises
+    ------
+    DataContractError
+        If tested terms exist but their variance sum is non-positive or non-finite.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.3 and P7/P33. This is never a mean of per-term ratios.
+    """
+    errors = np.asarray(D, dtype=float)
+    variances = np.asarray(V, dtype=float)
+    if errors.shape != variances.shape:
+        raise DataContractError("D and V have different shapes")
+    mask = np.isfinite(errors) & np.isfinite(variances)
+    if not mask.any():
+        return float("nan")
+    total_variance = float(np.sum(variances[mask]))
+    if not np.isfinite(total_variance) or total_variance <= 0:
+        raise DataContractError("sum V is non-positive or non-finite for tested terms")
+    return float(np.sum(errors[mask] ** 2) / total_variance)
+
+
+def _column(table: pd.DataFrame, names: Sequence[str], default: float | None = None) -> str | None:
+    """Find the first present column name from a fixed alias list."""
+    return next((name for name in names if name in table.columns), default)
+
+
+def _r0_rows(table: pd.DataFrame, method: str, segment: str, scheme: str) -> pd.DataFrame:
+    """Filter and validate one R0 method/segment/scheme table."""
+    result = table.copy()
+    for column, value in (("method", method), ("segment", segment), ("scheme", scheme)):
+        if column in result.columns:
+            result = result.loc[result[column].astype(str) == value]
+    required = {"tau_sim", "kappa_sim", "ell0", "r0"}
+    if not required.issubset(result.columns) or result.empty:
+        raise DataContractError("R0 table is missing the requested method/segment/scheme grid")
+    return result.reset_index(drop=True)
+
+
+def _interp_regular(
+    table: pd.DataFrame,
+    axes: tuple[np.ndarray, np.ndarray, np.ndarray],
+    point: tuple[float, float, float],
+    column: str,
+    lookup: dict[str, dict[tuple[float, float, float], float]] | None = None,
+) -> float:
+    """Trilinearly interpolate one regular-grid column."""
+    lower: list[int] = []
+    upper: list[int] = []
+    weights: list[float] = []
+    for values, coordinate in zip(axes, point, strict=True):
+        if coordinate < values[0] - 1e-12 or coordinate > values[-1] + 1e-12:
+            raise DataContractError(f"R0 lookup point {point} is outside the simulation grid")
+        right = int(np.searchsorted(values, coordinate, side="right"))
+        right = min(max(right, 1), len(values) - 1)
+        left = right - 1
+        if np.isclose(coordinate, values[left], rtol=0.0, atol=1e-12):
+            right = left
+        if right == left:
+            weight = 0.0
+        else:
+            weight = float((coordinate - values[left]) / (values[right] - values[left]))
+        lower.append(left)
+        upper.append(right)
+        weights.append(weight)
+    if lookup is None:
+        lookup = {
+            column: {
+                (float(row.tau_sim), float(row.kappa_sim), float(row.ell0)): float(
+                    getattr(row, column)
+                )
+                for row in table.itertuples(index=False)
+            }
+        }
+    values_by_point = lookup[column]
+    result = 0.0
+    for bits in product((0, 1), repeat=3):
+        coordinate = tuple(
+            float(values[(upper[index] if bits[index] else lower[index])])
+            for index, values in enumerate(axes)
+        )
+        if coordinate not in values_by_point:
+            raise DataContractError(f"R0 table grid is incomplete at {coordinate}")
+        weight = 1.0
+        for index, bit in enumerate(bits):
+            weight *= weights[index] if bit else 1.0 - weights[index]
+        result += weight * values_by_point[coordinate]
+    return float(result)
+
+
+def r0_inverse(
+    table: pd.DataFrame,
+    method: str,
+    segment: str,
+    scheme: str,
+    h: Sequence[float],
+) -> tuple[tuple[float, float, float] | None, float, bool, float]:
+    """Invert the frozen R0 calibration in fitted hyperparameter coordinates.
+
+    Parameters
+    ----------
+    table : pandas.DataFrame
+        R0 grid with simulation coordinates, R0, fitted-triple means, and SDs.
+    method, segment, scheme : str
+        Frozen lookup keys.
+    h : sequence of float
+        Observed fitted ``(tau_hat, kappa_hat, ell_bar)``.
+
+    Returns
+    -------
+    tuple
+        ``(p_star, r0, out_of_range, d2)``; the all-infinite case is exactly
+        ``(None, nan, True, inf)``.
+
+    Raises
+    ------
+    DataContractError
+        If the grid is incomplete, inputs are non-finite, or required columns are absent.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §§4.3 and 5.1, P7c/P7d, and M36–M60. Lookup coordinates are
+    rounded lower-end-plus-index values; tau and kappa have upper-only envelopes.
+    """
+    observed = np.asarray(h, dtype=float)
+    if observed.shape != (3,) or not np.isfinite(observed).all():
+        raise DataContractError("R0 inverse h must be three finite fitted coordinates")
+    selected = _r0_rows(table, method, segment, scheme)
+    axes = tuple(
+        np.asarray(sorted(selected[column].astype(float).unique()), dtype=float)
+        for column in ("tau_sim", "kappa_sim", "ell0")
+    )
+    mean_columns = (
+        _column(selected, ("tau_hat_mean", "mean_tau_hat", "fitted_tau_mean")),
+        _column(selected, ("kappa_hat_mean", "mean_kappa_hat", "fitted_kappa_mean")),
+        _column(selected, ("ell_hat_mean", "mean_ell_hat", "fitted_ell_mean")),
+    )
+    sd_columns = (
+        _column(selected, ("tau_hat_sd", "sd_tau_hat", "fitted_tau_sd")),
+        _column(selected, ("kappa_hat_sd", "sd_kappa_hat", "fitted_kappa_sd")),
+        _column(selected, ("ell_hat_sd", "sd_ell_hat", "fitted_ell_sd")),
+    )
+    if any(column is None for column in (*mean_columns, *sd_columns)):
+        raise DataContractError("R0 table lacks fitted-triple mean or SD columns")
+    means = tuple(str(column) for column in mean_columns)
+    sds = tuple(str(column) for column in sd_columns)
+    lower = np.array([values[0] for values in axes])
+    upper = np.array([values[-1] for values in axes])
+    lookup_axes = tuple(
+        np.asarray(
+            [
+                round(float(lower[index] + i * LOOKUP_STEP[index]), 10)
+                for i in range(int(round((upper[index] - lower[index]) / LOOKUP_STEP[index])) + 1)
+            ],
+            dtype=float,
+        )
+        for index in range(3)
+    )
+    lookup = {
+        column: {
+            (float(row.tau_sim), float(row.kappa_sim), float(row.ell0)): float(getattr(row, column))
+            for row in selected.itertuples(index=False)
+        }
+        for column in {"r0", *means, *sds}
+    }
+    points: list[tuple[float, float, float]] = []
+    fitted: list[np.ndarray] = []
+    fitted_sd: list[np.ndarray] = []
+    r0_values: list[float] = []
+    for point in product(*lookup_axes):
+        points.append(tuple(float(value) for value in point))
+        fitted.append(
+            np.asarray([_interp_regular(selected, axes, point, column, lookup) for column in means])
+        )
+        fitted_sd.append(
+            np.asarray([_interp_regular(selected, axes, point, column, lookup) for column in sds])
+        )
+        r0_values.append(_interp_regular(selected, axes, point, "r0", lookup))
+    fitted_array = np.asarray(fitted)
+    sd_array = np.asarray(fitted_sd)
+    envelope_low = np.min(fitted_array - RANGE_SD * sd_array, axis=0)
+    envelope_high = np.max(fitted_array + RANGE_SD * sd_array, axis=0)
+    out = bool(
+        observed[0] > envelope_high[0]
+        or observed[1] > envelope_high[1]
+        or observed[2] < envelope_low[2]
+        or observed[2] > envelope_high[2]
+    )
+    distances = np.full(len(points), np.inf, dtype=float)
+    for index, (mean, sd) in enumerate(zip(fitted_array, sd_array, strict=True)):
+        finite_sd = sd > 0
+        equal_zero = (~finite_sd) & np.isclose(mean, observed, rtol=0.0, atol=1e-12)
+        unequal_zero = (~finite_sd) & ~equal_zero
+        terms = np.zeros(3, dtype=float)
+        np.divide((mean - observed) ** 2, sd**2, out=terms, where=finite_sd)
+        terms[unequal_zero] = np.inf
+        distances[index] = float(np.sum(terms))
+    best = int(np.argmin(distances))
+    if not np.isfinite(distances[best]):
+        return None, float("nan"), True, float("inf")
+    point = points[best]
+    return point, float(r0_values[best]), out, float(distances[best])
+
+
+def decision_cell(
+    p_star: Sequence[float] | None,
+    availability: pd.DataFrame | Mapping[tuple[float, float, float], Mapping[str, Any]],
+) -> DecisionCell:
+    """Certify the decision-lattice cell containing an R0 inverse point.
+
+    Parameters
+    ----------
+    p_star : sequence of float or None
+        Fitted-coordinate inverse result.
+    availability : pandas.DataFrame or mapping
+        Rows keyed by ``tau``, ``kappa``, ``ell0`` with ``sufficient`` and
+        ``adverse_valid`` fields.
+
+    Returns
+    -------
+    DecisionCell
+        Eight vertices and the all-vertices availability decisions.
+
+    Raises
+    ------
+    DataContractError
+        If the availability lattice is malformed.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §5.1 and P7d. Inner faces, edges, and vertices use the lower
+    cell; points outside the decision box are never certified.
+    """
+    if isinstance(availability, pd.DataFrame):
+        required = {"tau", "kappa", "ell0", "sufficient", "adverse_valid"}
+        if not required.issubset(availability.columns):
+            raise DataContractError("availability lacks decision lattice columns")
+        records = availability.to_dict("records")
+        lookup = {
+            (float(row["tau"]), float(row["kappa"]), float(row["ell0"])): row for row in records
+        }
+    else:
+        lookup = {tuple(map(float, key)): dict(value) for key, value in availability.items()}
+    if not lookup:
+        raise DataContractError("availability lattice is empty")
+    axes = tuple(
+        np.asarray(sorted({key[index] for key in lookup}), dtype=float) for index in range(3)
+    )
+    if p_star is None:
+        return DecisionCell(False, False, (), False)
+    point = np.asarray(p_star, dtype=float)
+    if point.shape != (3,) or not np.isfinite(point).all():
+        return DecisionCell(False, False, (), False)
+    inside = bool(all(axes[index][0] <= point[index] <= axes[index][-1] for index in range(3)))
+    if not inside:
+        return DecisionCell(False, False, (), False)
+    indices = []
+    for index in range(3):
+        axis = axes[index]
+        cell = int(np.searchsorted(axis, point[index], side="left") - 1)
+        indices.append(min(max(cell, 0), len(axis) - 2))
+    vertices = tuple(
+        (
+            float(axes[0][indices[0] + i]),
+            float(axes[1][indices[1] + j]),
+            float(axes[2][indices[2] + k]),
+        )
+        for i, j, k in product((0, 1), repeat=3)
+    )
+    rows = [lookup.get(vertex) for vertex in vertices]
+    if any(row is None for row in rows):
+        raise DataContractError("availability lattice is missing a cell vertex")
+    sufficient = all(bool(row["sufficient"]) for row in rows if row is not None)
+    adverse = all(bool(row["adverse_valid"]) for row in rows if row is not None)
+    return DecisionCell(sufficient, adverse, vertices, True)
+
+
+def category(lo: float, hi: float, available: bool, margin: float = D7_MARGIN) -> str:
+    """Apply the three D7 category rules to a jackknife interval.
+
+    Parameters
+    ----------
+    lo, hi : float
+        Lower and upper interval endpoints.
+    available : bool
+        Whether local power/validity certification is true.
+    margin : float, default=0.25
+        D7 equivalence margin.
+
+    Returns
+    -------
+    str
+        ``Plan A is sufficient``, ``Clearly insufficient``, or ``Insufficient evidence``.
+
+    Raises
+    ------
+    DataContractError
+        If the interval is non-finite or reversed.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.5 and P8. The caller holds an adverse conclusion when its
+    separate ``adverse_valid`` certification is false.
+    """
+    if not np.isfinite([lo, hi]).all() or lo > hi:
+        raise DataContractError(f"D7 interval is invalid: ({lo}, {hi})")
+    threshold = 1.0 + float(margin)
+    if available and hi <= threshold:
+        return "Plan A is sufficient"
+    if lo > threshold:
+        return "Clearly insufficient"
+    return "Insufficient evidence"
+
+
+def jackknife(
+    value: float,
+    deletion_values: Mapping[str, float],
+    source_clusters: Iterable[str],
+    target_clusters: Iterable[str],
+    *,
+    z: float = Z_CI,
+) -> JackknifeResult:
+    """Compute the delete-one cluster jackknife interval.
+
+    Parameters
+    ----------
+    value : float
+        Full-data statistic.
+    deletion_values : mapping
+        Statistic after deletion of each cluster.
+    source_clusters, target_clusters : iterable of str
+        Cluster labels belonging to the source and target datasets.
+    z : float, keyword-only, default=1.6448536
+        Fixed interval multiplier.
+
+    Returns
+    -------
+    JackknifeResult
+        Full value, cluster-jackknife SE, interval, and deletion values.
+
+    Raises
+    ------
+    DataContractError
+        If a required deletion is missing or the inputs are invalid.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.4 and P9. The source and target factors are applied
+    separately as ``(n - 1) / n``.
+    """
+    source = list(source_clusters)
+    target = list(target_clusters)
+    missing = [cluster for cluster in source + target if cluster not in deletion_values]
+    if missing or not source or not target:
+        raise DataContractError(f"jackknife deletions are incomplete: {missing}")
+    values = {str(key): float(item) for key, item in deletion_values.items()}
+    source_mean = float(np.mean([values[key] for key in source]))
+    target_mean = float(np.mean([values[key] for key in target]))
+    variance = (
+        (len(source) - 1)
+        / len(source)
+        * float(np.sum((np.asarray([values[key] for key in source]) - source_mean) ** 2))
+    )
+    variance += (
+        (len(target) - 1)
+        / len(target)
+        * float(np.sum((np.asarray([values[key] for key in target]) - target_mean) ** 2))
+    )
+    se = float(np.sqrt(max(0.0, variance)))
+    return JackknifeResult(float(value), se, float(value - z * se), float(value + z * se), values)
+
+
+def hierarchical_bootstrap(
+    source: Mapping[str, np.ndarray],
+    target: Mapping[str, np.ndarray],
+    statistic: Callable[[dict[str, np.ndarray], dict[str, np.ndarray]], float],
+    *,
+    rng: np.random.Generator,
+    n_boot: int,
+    index_matrix: Mapping[str, Sequence[Sequence[int]]] | None = None,
+    min_train_windows: int = 3,
+    discard_max: float = BOOT_DISCARD_MAX,
+) -> BootstrapResult:
+    """Resample source and target replicates independently and report a percentile interval.
+
+    Parameters
+    ----------
+    source, target : mapping[str, numpy.ndarray]
+        Window-to-replicate matrices. A resampled replicate keeps all windows in its
+        mapping; windows with no selected replicate are dropped.
+    statistic : callable
+        Function receiving the two resampled mappings and returning one scalar.
+    rng : numpy.random.Generator, keyword-only
+        Generator supplied by the caller.
+    n_boot : int, keyword-only
+        Number of requested resamples.
+    index_matrix : mapping, optional
+        Pre-drawn per-window integer index sequences, reused verbatim if supplied.
+    min_train_windows : int, keyword-only, default=3
+        Minimum number of retained windows for a statistic.
+    discard_max : float, keyword-only, default=0.10
+        Maximum discard share for reporting an interval.
+
+    Returns
+    -------
+    BootstrapResult
+        Percentile interval, kept values, discard count, and computed flag.
+
+    Raises
+    ------
+    DataContractError
+        If the mappings are empty, windows are malformed, or ``n_boot`` is invalid.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.4 and P9b/P28/P28b. The function is deliberately pure with
+    respect to randomness: it draws only from the supplied generator.
+    """
+    if n_boot <= 0 or not source or not target:
+        raise DataContractError("hierarchical_bootstrap needs positive n_boot and nonempty data")
+    source_arrays = {str(key): np.asarray(value, dtype=float) for key, value in source.items()}
+    target_arrays = {str(key): np.asarray(value, dtype=float) for key, value in target.items()}
+    if any(
+        value.ndim < 1 or value.shape[0] == 0
+        for value in (*source_arrays.values(), *target_arrays.values())
+    ):
+        raise DataContractError("bootstrap windows must have at least one replicate")
+    kept: list[float] = []
+    discarded = 0
+    for draw in range(n_boot):
+        resampled: dict[str, dict[str, np.ndarray]] = {"source": {}, "target": {}}
+        for name, arrays in (("source", source_arrays), ("target", target_arrays)):
+            for key, values in arrays.items():
+                if index_matrix is None:
+                    indices = rng.integers(0, values.shape[0], size=values.shape[0])
+                else:
+                    try:
+                        indices = np.asarray(index_matrix[name][draw], dtype=int)
+                    except (KeyError, IndexError, TypeError) as error:
+                        raise DataContractError(
+                            "index_matrix is missing a bootstrap draw"
+                        ) from error
+                if indices.size:
+                    resampled[name][key] = values[indices]
+        if min(len(resampled["source"]), len(resampled["target"])) < min_train_windows:
+            discarded += 1
+            continue
+        try:
+            result = float(statistic(resampled["source"], resampled["target"]))
+        except (DataContractError, ValueError, FloatingPointError):
+            discarded += 1
+            continue
+        if not np.isfinite(result):
+            discarded += 1
+            continue
+        kept.append(result)
+    values = np.asarray(kept, dtype=float)
+    computed = bool(discarded / n_boot <= discard_max and values.size > 0)
+    if not computed:
+        return BootstrapResult(float("nan"), float("nan"), values, discarded, n_boot, False)
+    return BootstrapResult(
+        float(np.quantile(values, (1.0 - D7_CI) / 2.0)),
+        float(np.quantile(values, 1.0 - (1.0 - D7_CI) / 2.0)),
+        values,
+        discarded,
+        n_boot,
+        True,
+    )
+
+
+def v9(
+    changes: pd.DataFrame | Mapping[str, np.ndarray],
+    sigma_large: np.ndarray,
+    *,
+    threshold: float = 0.25,
+) -> V9Result:
+    """Compute the max-over-embryos V9 drift statistic.
+
+    Parameters
+    ----------
+    changes : DataFrame or mapping
+        DataFrame columns ``embryo``, ``gene``, ``delta`` or an embryo-to-change-array
+        mapping.
+    sigma_large : numpy.ndarray
+        Large-side frozen sigma values used as the RMS denominator.
+    threshold : float, keyword-only, default=0.25
+        Point-gate threshold.
+
+    Returns
+    -------
+    V9Result
+        Per-embryo values, their median, the maximum, and the point-gate decision.
+
+    Raises
+    ------
+    DataContractError
+        If the changes or sigma are invalid.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §6 and P12. No bootstrap of the maximum is performed.
+    """
+    denominator = float(np.sqrt(np.mean(np.asarray(sigma_large, dtype=float) ** 2)))
+    if not np.isfinite(denominator) or denominator <= 0:
+        raise DataContractError("V9 sigma denominator must be positive and finite")
+    if isinstance(changes, pd.DataFrame):
+        required = {"embryo", "delta"}
+        if not required.issubset(changes.columns):
+            raise DataContractError("V9 changes need embryo and delta columns")
+        per_embryo = {
+            str(embryo): float(np.sqrt(np.mean(group["delta"].to_numpy(float) ** 2)) / denominator)
+            for embryo, group in changes.groupby("embryo", sort=True)
+        }
+    else:
+        per_embryo = {
+            str(embryo): float(np.sqrt(np.mean(np.asarray(values, dtype=float) ** 2)) / denominator)
+            for embryo, values in changes.items()
+        }
+    if not per_embryo:
+        raise DataContractError("V9 changes are empty")
+    value = max(per_embryo.values())
+    return V9Result(
+        value, float(np.median(list(per_embryo.values()))), per_embryo, value <= threshold
+    )
+
+
+def interpolate_24(
+    cole15: np.ndarray, cole28: np.ndarray, *, lambda_24: float = LAMBDA_24
+) -> np.ndarray:
+    """Interpolate Cole 15 and Cole 28 values at the Tintori 24-cell midpoint.
+
+    Parameters
+    ----------
+    cole15, cole28 : numpy.ndarray
+        Earlier and later Cole means with equal shapes.
+    lambda_24 : float, keyword-only, default=11/30
+        Fixed midpoint interpolation weight.
+
+    Returns
+    -------
+    numpy.ndarray
+        ``(1-lambda_24) * cole15 + lambda_24 * cole28``.
+
+    Raises
+    ------
+    DataContractError
+        If the arrays differ in shape or the weight is outside [0, 1].
+
+    Notes
+    -----
+    Design ref: phase 0d1 §8.2 and P10. The weight comes from the unwidened CShaper stage
+    midpoints, not from expression-inferred time.
+    """
+    first = np.asarray(cole15, dtype=float)
+    second = np.asarray(cole28, dtype=float)
+    if first.shape != second.shape or not 0 <= lambda_24 <= 1:
+        raise DataContractError("interpolation inputs or lambda are invalid")
+    return (1.0 - lambda_24) * first + lambda_24 * second
+
+
+def e2prime(interpolated: np.ndarray, observed: np.ndarray, variance: np.ndarray) -> float:
+    """Compute the unnormalized E2-prime squared-error ratio.
+
+    Parameters
+    ----------
+    interpolated, observed, variance : numpy.ndarray
+        Aligned gene-level prediction, observed Tintori value, and variance terms.
+
+    Returns
+    -------
+    float
+        ``sum((interpolated-observed)**2) / sum(variance)``.
+
+    Raises
+    ------
+    DataContractError
+        If shapes differ or the tested variance sum is non-positive.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §8.3 and P26. Normalization by the frozen null R0 is performed
+    by the caller.
+    """
+    errors = np.asarray(interpolated, dtype=float) - np.asarray(observed, dtype=float)
+    variances = np.asarray(variance, dtype=float)
+    try:
+        variances = np.broadcast_to(variances, errors.shape)
+    except ValueError as error:
+        raise DataContractError("E2-prime variance is not broadcastable to the errors") from error
+    return r_raw(errors, variances)
+
+
+def hab_position(
+    predictions: np.ndarray,
+    cole15: np.ndarray,
+    cole28: np.ndarray,
+    *,
+    evaluation_mask: np.ndarray | None = None,
+) -> float:
+    """Estimate H-AB's Cole-15-to-Cole-28 interpolation position.
+
+    Parameters
+    ----------
+    predictions : numpy.ndarray
+        B1 predictions for the bracket rows, shape ``(B, G)``.
+    cole15, cole28 : numpy.ndarray
+        Earlier and later state means for the same rows.
+    evaluation_mask : numpy.ndarray, optional
+        Gene mask; defaults to every gene.
+
+    Returns
+    -------
+    float
+        Least-squares ``lambda_hat`` clipped to [0, 1].
+
+    Raises
+    ------
+    DataContractError
+        If shapes differ or the denominator is zero.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §8.4 and P26/P31. Bracket rows are pooled with equal weight
+    before the one-dimensional least-squares fit.
+    """
+    observed = np.asarray(predictions, dtype=float)
+    first = np.asarray(cole15, dtype=float)
+    last = np.asarray(cole28, dtype=float)
+    if observed.shape != first.shape or observed.shape != last.shape or observed.ndim != 2:
+        raise DataContractError("H-AB arrays must have matching shape (B, G)")
+    mask = (
+        np.ones(observed.shape[1], dtype=bool)
+        if evaluation_mask is None
+        else np.asarray(evaluation_mask, dtype=bool)
+    )
+    if mask.shape != (observed.shape[1],) or not mask.any():
+        raise DataContractError("H-AB evaluation mask is invalid")
+    y = observed[:, mask].mean(axis=0)
+    base = first[:, mask].mean(axis=0)
+    delta = (last[:, mask] - first[:, mask]).mean(axis=0)
+    denominator = float(np.sum(delta**2))
+    if denominator <= 0:
+        raise DataContractError("H-AB Cole endpoints are identical")
+    return float(np.clip(np.sum(delta * (y - base)) / denominator, 0.0, 1.0))
+
+
+def v6_positions(frame: pd.DataFrame, value_column: str) -> dict[str, dict[str, float]]:
+    """Find peak axis positions for qualifying V6 founder groups.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        Rows with ``gene``, ``group``, ``unit_id``, ``axis``, and the selected value column.
+    value_column : str
+        Method output column to peak-align.
+
+    Returns
+    -------
+    dict[str, dict[str, float]]
+        Group-to-gene peak positions; groups with fewer than three distinct finite axes
+        are omitted.
+
+    Raises
+    ------
+    DataContractError
+        If required columns are absent.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §9 and P22. Ties use the earliest finite position, then the
+    first unit ID in sorted order.
+    """
+    required = {"gene", "group", "unit_id", "axis", value_column}
+    if not required.issubset(frame.columns):
+        raise DataContractError(
+            f"V6 frame is missing columns {sorted(required - set(frame.columns))}"
+        )
+    result: dict[str, dict[str, float]] = {}
+    for group, group_frame in frame.groupby("group", sort=True):
+        finite = group_frame.loc[
+            np.isfinite(pd.to_numeric(group_frame["axis"], errors="coerce"))
+        ].copy()
+        positions = sorted(set(finite["axis"].astype(float)))
+        if len(positions) < 3:
+            continue
+        result[str(group)] = {}
+        for gene, gene_frame in finite.groupby("gene", sort=True):
+            ordered = gene_frame.sort_values(
+                [value_column, "axis", "unit_id"], ascending=[False, True, True]
+            )
+            result[str(group)][str(gene)] = float(ordered.iloc[0]["axis"])
+    return result
+
+
+def v6_alignment(
+    first: Mapping[str, Mapping[str, float]], second: Mapping[str, Mapping[str, float]]
+) -> float:
+    """Return the share of V6 peaks equal or adjacent in each group's positions.
+
+    Parameters
+    ----------
+    first, second : mappings
+        Method peak positions keyed by group and gene.
+
+    Returns
+    -------
+    float
+        Aligned pair share, or NaN when no comparable pairs exist.
+
+    Raises
+    ------
+    None
+
+    Notes
+    -----
+    Design ref: phase 0d1 §9 and P22. Adjacency is defined on the sorted distinct
+    positions observed in the union of the two methods within each group.
+    """
+    aligned = 0
+    total = 0
+    for group in sorted(set(first) & set(second)):
+        genes = sorted(set(first[group]) & set(second[group]))
+        axes = sorted(set(first[group].values()) | set(second[group].values()))
+        index = {axis: position for position, axis in enumerate(axes)}
+        for gene in genes:
+            total += 1
+            aligned += abs(index[first[group][gene]] - index[second[group][gene]]) <= 1
+    return float(aligned / total) if total else float("nan")
+
+
+def phase3_choice(
+    p_contrast: Mapping[str, Any] | None,
+    bench_contrasts: Sequence[Mapping[str, Any]],
+    bench_r: Sequence[float] | Mapping[str, float],
+    *,
+    alpha: float = PHASE3_ALPHA,
+) -> Phase3Choice:
+    """Apply the Phase 3 parametric and Bonferroni benchmark rule.
+
+    Parameters
+    ----------
+    p_contrast : mapping or None
+        B1g-minus-B1 interval information. It must contain a finite ``hi`` and, when
+        present, a ``bootstrap_computed`` flag.
+    bench_contrasts : sequence of mappings
+        Benchmark-minus-P contrast rows with ``name`` and adjusted or paired interval
+        information.
+    bench_r : sequence or mapping
+        E1 R-tilde values used only to choose among qualifying benchmarks.
+    alpha : float, keyword-only, default=0.05
+        One-sided familywise level.
+
+    Returns
+    -------
+    Phase3Choice
+        Primary method, selected benchmark, Bonferroni multiplier, and qualifiers.
+
+    Raises
+    ------
+    DataContractError
+        If a supplied interval is invalid.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §11 and P30/M42/M51/M59. With M = 0, P is retained and no
+    division or normal quantile is evaluated.
+    """
+    primary = "B1"
+    if p_contrast is not None and bool(p_contrast.get("bootstrap_computed", True)):
+        if float(p_contrast.get("hi", np.inf)) < 0 and bool(
+            p_contrast.get("jackknife_hi", -np.inf) < 0
+        ):
+            primary = "B1g"
+    count = len(bench_contrasts)
+    if count == 0:
+        return Phase3Choice(primary, None, None, ())
+    z_m = float(norm.ppf(1.0 - alpha / count))
+    qualifying: list[str] = []
+    for row in bench_contrasts:
+        name = str(row.get("name", ""))
+        upper = row.get("adjusted_hi")
+        if upper is None:
+            upper = row.get("hi", np.inf)
+        if float(upper) < 0:
+            qualifying.append(name)
+    if isinstance(bench_r, Mapping):
+        r_lookup = {str(key): float(value) for key, value in bench_r.items()}
+    else:
+        r_lookup = {
+            str(row.get("name", "")): float(value)
+            for row, value in zip(bench_contrasts, bench_r, strict=False)
+        }
+    best = (
+        min(
+            qualifying,
+            key=lambda name: (
+                r_lookup.get(name, np.inf),
+                next(
+                    index
+                    for index, row in enumerate(bench_contrasts)
+                    if str(row.get("name", "")) == name
+                ),
+            ),
+        )
+        if qualifying
+        else None
+    )
+    return Phase3Choice(primary, best, z_m, tuple(qualifying))

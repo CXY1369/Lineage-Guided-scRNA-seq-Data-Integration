@@ -1,0 +1,234 @@
+"""Test the Phase 1 D7 endpoint, hold-outs, intervals, and auxiliary rules."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from lgi.endpoint import (
+    LAMBDA_24,
+    category,
+    decision_cell,
+    e2prime,
+    folds,
+    hab_position,
+    hierarchical_bootstrap,
+    interpolate_24,
+    jackknife,
+    phase3_choice,
+    r0_inverse,
+    r_raw,
+    v6_alignment,
+    v6_positions,
+    v9,
+    v_weights,
+)
+from lgi.errors import DataContractError
+
+
+def _anchors() -> pd.DataFrame:
+    """Build the small anchor topology used by endpoint tests."""
+    return pd.DataFrame(
+        {
+            "unit_id": ["U1", "U0037", "U3", "U4", "U5"],
+            "clade": ["ABal", "ABal|ABar", "ABar", "C", "MS"],
+            "stage": ["15", "15", "15", "28", "51"],
+            "batch": ["b1", "b1", "b2", "b3", "b4"],
+        }
+    )
+
+
+def test_folds_encode_all_holdout_schemes() -> None:
+    """Check P6's LOAO, LOCO, stage, and LOBO rules."""
+    anchors = _anchors()
+    loao = folds("LOAO", anchors)
+    assert len(loao) == 5
+    assert all(len(fold.test) == 1 for fold in loao)
+
+    loco = folds("LOCO", anchors)
+    abalfold = next(fold for fold in loco if fold.label == "ABal")
+    abarfold = next(fold for fold in loco if fold.label == "ABar")
+    assert "U0037" not in abalfold.train and "U0037" not in abarfold.train
+    assert "U0037" in abalfold.test and "U0037" not in abarfold.test
+    assert len(folds("stage", anchors)) == 3
+    assert len(folds("LOBO", anchors)) == 4
+
+
+def test_v_weights_use_scale_and_single_target_rules() -> None:
+    """Check P7b's source scale factor and LOBO one-replicate target term."""
+    result = v_weights(
+        np.array([2.0]), np.array([3.0]), np.array([2.0]), np.array([4.0]), np.array([2.0])
+    )
+    assert result == pytest.approx(np.array([4.0 / 2.0 + 2.0 * 9.0 / 4.0]))
+    single = v_weights(
+        np.array([2.0]), np.array([3.0]), np.array([2.0]), np.array([4.0]), 1.0, single_target=True
+    )
+    assert single == pytest.approx(np.array([4.0 + 9.0 / 4.0]))
+
+
+def test_r_raw_is_a_ratio_of_sums_and_guards_zero_v() -> None:
+    """Check P7 and P33's ratio aggregation and contract guard."""
+    assert r_raw(np.array([0.0, 2.0]), np.array([1.0, 4.0])) == pytest.approx(0.8)
+    with pytest.raises(DataContractError, match="sum V"):
+        r_raw(np.array([1.0]), np.array([0.0]))
+
+
+def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
+    """Check P7c/P7d's fitted-coordinate inversion, tie, and all-infinite rules."""
+    rows = []
+    for tau in (0.0, 1.0):
+        for kappa in (0.0, 1.0):
+            for ell in (-1.0, 1.0):
+                rows.append(
+                    {
+                        "method": "B1",
+                        "segment": "cl",
+                        "scheme": "LOAO",
+                        "tau_sim": tau,
+                        "kappa_sim": kappa,
+                        "ell0": ell,
+                        "r0": 2.0 + tau + kappa + ell,
+                        "tau_hat_mean": tau,
+                        "kappa_hat_mean": kappa,
+                        "ell_hat_mean": ell,
+                        "tau_hat_sd": 0.1,
+                        "kappa_hat_sd": 0.1,
+                        "ell_hat_sd": 0.1,
+                    }
+                )
+    table = pd.DataFrame(rows)
+    p_star, r0, out, d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0))
+    assert p_star == (0.0, 0.0, 0.0)
+    assert r0 == pytest.approx(2.0)
+    assert not out and d2 == pytest.approx(0.0)
+
+    deterministic = table.copy()
+    deterministic[["tau_hat_sd", "kappa_hat_sd", "ell_hat_sd"]] = 0.0
+    no_point = r0_inverse(deterministic, "B1", "cl", "LOAO", (0.5, 0.5, 0.25))
+    assert no_point[0] is None and np.isnan(no_point[1]) and no_point[2] and np.isinf(no_point[3])
+
+
+def test_decision_cell_uses_lower_vertices_and_all_eight() -> None:
+    """Check P7d's lower-cell face rule and local eight-vertex certification."""
+    availability = pd.DataFrame(
+        [
+            {
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell,
+                "sufficient": True,
+                "adverse_valid": True,
+            }
+            for tau in (0.0, 1.0, 2.0)
+            for kappa in (0.0, 1.0)
+            for ell in (-1.0, 0.0, 1.0)
+        ]
+    )
+    result = decision_cell((1.0, 0.0, 0.0), availability)
+    assert result.sufficient and result.adverse_valid
+    assert (1.0, 0.0, 0.0) in result.vertices
+    outside = decision_cell((2.5, 0.0, 0.0), availability)
+    assert not outside.sufficient and not outside.adverse_valid
+
+
+def test_category_and_phase3_boundaries() -> None:
+    """Check P8 and P30's equivalence and Bonferroni boundaries."""
+    assert category(1.0, 1.25, True, 0.25) == "Plan A is sufficient"
+    assert category(1.25, 1.5, True, 0.25) == "Insufficient evidence"
+    assert category(1.2500001, 2.0, True, 0.25) == "Clearly insufficient"
+    assert category(1.0, 1.25, False, 0.25) == "Insufficient evidence"
+    with pytest.raises(DataContractError):
+        category(np.nan, 1.0, True, 0.25)
+
+    contrast = {"lo": -0.5, "hi": -0.01}
+    bench = [{"name": "first", "lo": -0.1, "hi": -0.001}, {"name": "second", "lo": -0.2, "hi": 0.1}]
+    choice = phase3_choice(contrast, bench, [0.4, 0.2], alpha=0.05)
+    assert choice.primary == "B1g"
+    assert choice.benchmark == "first"
+    assert phase3_choice(contrast, [], [], alpha=0.05).primary == "B1g"
+
+
+def test_jackknife_applies_the_cluster_factor() -> None:
+    """Check P9's delete-one cluster variance and interval."""
+    result = jackknife(
+        2.0,
+        {"s1": 1.0, "s2": 2.0, "s3": 3.0, "t1": 1.5, "t2": 2.5},
+        ["s1", "s2", "s3"],
+        ["t1", "t2"],
+    )
+    assert result.se == pytest.approx(np.sqrt(2.0 / 3.0 * 2.0 + 1.0 / 2.0 * 0.5))
+    assert result.lo == pytest.approx(2.0 - 1.6448536 * result.se)
+
+
+def test_hierarchical_bootstrap_resamples_replicates_and_discards_empty_windows() -> None:
+    """Check P9b's replicate-level resampling and empty-window discard count."""
+    source = {"u1": np.array([[1.0], [3.0]]), "u2": np.array([[2.0]])}
+    target = {"u1": np.array([[2.0], [4.0]]), "u2": np.array([[3.0]])}
+
+    def statistic(source_draw: dict[str, np.ndarray], target_draw: dict[str, np.ndarray]) -> float:
+        """Return a scalar for one bootstrap draw."""
+        return float(
+            np.mean([target_draw[key].mean() - source_draw[key].mean() for key in source_draw])
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = hierarchical_bootstrap(
+            source,
+            target,
+            statistic,
+            rng=np.random.default_rng(7),
+            n_boot=20,
+            min_train_windows=1,
+        )
+    assert result.n_boot == 20
+    assert 0 <= result.discarded <= 20
+    assert np.isfinite(result.lo) and np.isfinite(result.hi)
+
+
+def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
+    """Check P10, P26, and the H-AB least-squares position."""
+    earlier = np.array([[0.0, 2.0]])
+    later = np.array([[3.0, 5.0]])
+    expected = (1.0 - LAMBDA_24) * earlier + LAMBDA_24 * later
+    np.testing.assert_allclose(interpolate_24(earlier, later), expected)
+    assert e2prime(expected, expected, np.ones(2)) == pytest.approx(0.0)
+    assert hab_position(
+        np.array([[1.0, 2.0], [1.0, 2.0]]),
+        np.repeat(earlier, 2, axis=0),
+        np.repeat(later, 2, axis=0),
+    ) == pytest.approx(1.0 / 6.0)
+
+
+def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
+    """Check P12 and P22's maximum drift and tied-peak alignment rules."""
+    changes = pd.DataFrame(
+        {
+            "embryo": ["e1", "e1", "e2", "e2"],
+            "gene": ["g1", "g2", "g1", "g2"],
+            "delta": [1.0, 1.0, 0.5, 0.5],
+        }
+    )
+    result = v9(changes, np.ones(2), threshold=0.75)
+    assert result.value == pytest.approx(1.0)
+    assert result.per_embryo["e1"] > result.per_embryo["e2"]
+    assert not result.passes
+
+    frame = pd.DataFrame(
+        {
+            "gene": ["g1", "g1", "g1", "g2", "g2", "g2"],
+            "group": ["AB"] * 6,
+            "unit_id": ["u1", "u2", "u3", "u1", "u2", "u3"],
+            "axis": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
+            "value_b0": [1.0, 3.0, 3.0, 1.0, 2.0, 1.0],
+            "value_b1": [2.0, 4.0, 4.0, 2.0, 3.0, 2.0],
+        }
+    )
+    positions = v6_positions(frame, "value_b0")
+    assert positions["AB"]["g1"] == pytest.approx(2.0)
+    assert positions["AB"]["g2"] == pytest.approx(2.0)
+    alignment = v6_alignment(positions, positions)
+    assert alignment == pytest.approx(1.0)
