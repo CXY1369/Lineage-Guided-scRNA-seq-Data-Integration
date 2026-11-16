@@ -56,7 +56,8 @@ def test_folds_encode_all_holdout_schemes() -> None:
     assert "U0037" not in abalfold.train and "U0037" not in abarfold.train
     assert "U0037" in abalfold.test and "U0037" not in abarfold.test
     assert len(folds("stage", anchors)) == 3
-    assert len(folds("LOBO", anchors)) == 4
+    lobo = folds("LOBO", anchors)
+    assert len(lobo) == 4 and all(fold.held_out_batch for fold in lobo)
 
 
 def test_v_weights_use_scale_and_single_target_rules() -> None:
@@ -191,6 +192,21 @@ def test_hierarchical_bootstrap_resamples_replicates_and_discards_empty_windows(
     assert np.isfinite(result.lo) and np.isfinite(result.hi)
 
 
+def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> None:
+    """Check P28/P28b's discard threshold and per-statistic result."""
+    source = {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])}
+    target = {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])}
+    result = hierarchical_bootstrap(
+        source,
+        target,
+        lambda left, right: float(left["u1"].mean() - right["u1"].mean()),
+        rng=np.random.default_rng(3),
+        n_boot=10,
+        min_train_windows=3,
+    )
+    assert not result.computed and result.discarded == 10
+
+
 def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
     """Check P10, P26, and the H-AB least-squares position."""
     earlier = np.array([[0.0, 2.0]])
@@ -203,6 +219,16 @@ def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
         np.repeat(earlier, 2, axis=0),
         np.repeat(later, 2, axis=0),
     ) == pytest.approx(1.0 / 6.0)
+
+
+def test_hab_drops_non_cl_evaluation_genes() -> None:
+    """Check P31/M52's H-AB evaluation mask."""
+    predictions = np.array([[1.0, 100.0], [2.0, 100.0]])
+    earlier = np.array([[0.0, 0.0], [0.0, 0.0]])
+    later = np.array([[3.0, 300.0], [3.0, 300.0]])
+    assert hab_position(
+        predictions, earlier, later, evaluation_mask=np.array([True, False])
+    ) == pytest.approx(0.5)
 
 
 def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:

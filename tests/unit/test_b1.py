@@ -8,6 +8,9 @@ import numpy as np
 import pytest
 
 from lgi.b1 import (
+    borrowed_map,
+    bracket_offset,
+    decile_priors,
     fit_b1,
     fit_b1g,
     founder_group,
@@ -190,3 +193,87 @@ def test_b0_is_identity() -> None:
     """Check P1's B0 identity prediction."""
     values = np.array([[1.0, 2.0], [3.0, 4.0]])
     np.testing.assert_array_equal(predict_b0(values), values)
+
+
+def test_b1_shrinkage_masks_zero_sampling_variance() -> None:
+    """Check P2 and M2/M22's location and scale shrinkage boundaries."""
+    x = np.array([[0.0, 1.0], [1.0, 2.0], [2.0, 4.0]])
+    z = np.array([[1.0, 2.0], [1.0, 3.0], [1.0, 4.0]])
+    fit = fit_b1(
+        x,
+        z,
+        np.array([True, True]),
+        np.array([0.0, 1.0]),
+        np.array([0.0, 1.0]),
+        np.ones(3),
+        np.ones(3),
+    )
+    assert fit.gamma_star[0] == pytest.approx(fit.gamma_hat[0])
+    assert fit.gamma_star[1] == pytest.approx(fit.gamma_bar)
+
+
+def test_b1g_group_variance_contains_the_partial_group_factor() -> None:
+    """Check P4b/M18's ``(1/k - 1/K)`` group sampling variance."""
+    x = np.array([[0.0], [1.0], [4.0], [5.0]])
+    z = x + 1.0
+    fit = fit_b1g(
+        x,
+        z,
+        np.array(["AB", "AB", "MS", "MS"]),
+        np.array([True]),
+        np.array([2.0]),
+        np.array([3.0]),
+        np.ones(4),
+        np.ones(4),
+        scale_eps=0.0,
+    )
+    expected = (3.0**2 + np.exp(2.0 * fit.b1.ell_star[0]) * 2.0**2) * (0.5 - 0.25)
+    assert fit.group_v["AB"][0] == pytest.approx(expected)
+
+
+def test_decile_priors_and_borrowed_map_use_estimation_levels() -> None:
+    """Check P21/P25's linear quantiles, endpoint deciles, and borrowed affine map."""
+    levels = np.arange(10.0)
+    priors = decile_priors(
+        levels,
+        np.arange(10.0),
+        np.zeros(10),
+        np.array([True] * 8 + [False, False]),
+    )
+    assert priors.deciles[0] == 1
+    assert priors.deciles[-1] == 10
+    mapped = borrowed_map(
+        np.array([[2.0]]), np.array([1.0]), np.array([0.5]), np.array([np.log(2.0)])
+    )
+    np.testing.assert_allclose(mapped, np.array([[3.5]]))
+
+
+def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
+    """Check P20/P24's centered bracket offset and shared-cluster deletion variance."""
+    interpolated = np.array([[2.0, 4.0], [3.0, 5.0]])
+    tintori = np.array([[1.0, 2.0], [1.0, 2.0]])
+    result = bracket_offset(
+        interpolated,
+        tintori,
+        np.array([1.0, 2.0]),
+        np.zeros(10),
+        np.array([1, 1]),
+        np.array([True, True]),
+        cluster_ids=np.array(["shared", "other"]),
+    )
+    np.testing.assert_allclose(result.gamma_hat, np.array([1.5, 2.5]))
+    assert np.all(result.variance >= 0)
+
+
+def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:
+    """Check P27's frozen-sigma rule when a refit has one replicate per window."""
+    fit = fit_b1(
+        np.array([[1.0], [2.0]]),
+        np.array([[2.0], [3.0]]),
+        np.array([True]),
+        np.array([0.5]),
+        np.array([0.5]),
+        np.ones(2),
+        np.ones(2),
+    )
+    assert np.isfinite(fit.v[0]) and np.isfinite(fit.w[0])

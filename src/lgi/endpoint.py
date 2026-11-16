@@ -181,7 +181,11 @@ def folds(
             memberships = (
                 frame["clade"]
                 .astype(str)
-                .map(lambda value, current=group: current in value.split("|"))
+                .map(
+                    lambda value, current=group: (
+                        value == current if "|" in current else current in value.split("|")
+                    )
+                )
             )
             test_ids = frame.loc[memberships, "unit_id"].tolist()
             if "U0037" in test_ids and not first:
