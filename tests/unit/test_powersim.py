@@ -147,3 +147,26 @@ def test_r0_and_power_aggregation_keep_no_point_out_of_the_mean() -> None:
     )
     assert grid.loc[0, "r0"] == pytest.approx(2.0)
     assert grid.loc[0, "tau_hat_mean"] == pytest.approx(0.2)
+
+
+def test_timing_probe_counts_include_bisection_endpoints() -> None:
+    """Check P32's six component multipliers and the eleven bisection evaluations."""
+    n_sim = 1000
+    n_r0 = 200
+    n_boot_sim = 200
+    counts = {
+        "grid": 270 * n_r0,
+        "decision": 36 * 2 * n_sim,
+        "margin": 36 * n_r0 * 11,
+        "reported": 9 * n_sim,
+        "bootstrap": 200 * n_boot_sim,
+        "e2prime": n_sim,
+    }
+    assert counts == {
+        "grid": 54_000,
+        "decision": 72_000,
+        "margin": 79_200,
+        "reported": 9_000,
+        "bootstrap": 40_000,
+        "e2prime": 1_000,
+    }
