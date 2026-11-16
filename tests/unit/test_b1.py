@@ -1,0 +1,192 @@
+"""Test the Phase 1 B0, B1, B1g, and late-gene estimator rules."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+
+from lgi.b1 import (
+    fit_b1,
+    fit_b1g,
+    founder_group,
+    predict_b0,
+    predict_b1,
+    predict_b1g,
+    scale_sampling_variance,
+)
+
+
+def test_b1_recovers_noiseless_affine_data() -> None:
+    """Check P1's exact affine recovery with zero frozen noise."""
+    x = np.array(
+        [[1.0, 2.0], [2.0, 4.0], [4.0, 8.0], [3.0, 6.0]],
+        dtype=float,
+    )
+    z = np.array(
+        [[3.0, 1.0], [5.0, 5.0], [9.0, 13.0], [7.0, 9.0]],
+        dtype=float,
+    )
+    fit = fit_b1(
+        x[:3],
+        z[:3],
+        np.array([True, True]),
+        np.zeros(2),
+        np.zeros(2),
+        np.ones(3),
+        np.ones(3),
+        scale_eps=0.0,
+    )
+
+    np.testing.assert_allclose(predict_b1(fit, x[3:]), z[3:])
+
+
+def test_scale_sampling_variance_matches_the_specification() -> None:
+    """Check P1c's signal and noise-only delta-method terms."""
+    result = scale_sampling_variance(
+        np.array([0.10, 0.15, 10.0]),
+        np.array([0.10, 0.15, 10.0]),
+        np.full(3, 0.04),
+        np.full(3, 0.04),
+        11,
+        scale_eps=0.05,
+    )
+
+    assert result[0] == pytest.approx(0.1777777778)
+    assert result[1] == pytest.approx(0.1)
+    expected_large = 2 * (0.04 / (10 * 10.05**2))
+    assert result[2] == pytest.approx(expected_large, rel=0.01)
+
+
+def test_scale_sampling_variance_zero_cases_do_not_warn() -> None:
+    """Check P1d and M34's masked zero cases under warnings-as-errors."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        result = scale_sampling_variance(
+            np.array([0.0, 1.0]),
+            np.array([0.0, 1.0]),
+            np.array([0.0, 0.0]),
+            np.array([0.0, 0.0]),
+            4,
+            scale_eps=0.0,
+        )
+    np.testing.assert_array_equal(result, np.zeros(2))
+
+    with pytest.raises(ValueError, match="scale_eps"):
+        scale_sampling_variance(
+            np.array([0.0]),
+            np.array([1.0]),
+            np.array([0.1]),
+            np.array([0.1]),
+            4,
+            scale_eps=0.0,
+        )
+
+
+def test_b1_log_scale_uses_epsilon_including_flat_genes() -> None:
+    """Check P1b's log-SD-ratio formula at a flat gene."""
+    x = np.array([[0.0, 1.0], [0.0, 3.0], [0.0, 5.0]])
+    z = np.array([[0.0, 2.0], [0.0, 6.0], [0.0, 10.0]])
+    fit = fit_b1(
+        x,
+        z,
+        np.array([True, True]),
+        np.zeros(2),
+        np.zeros(2),
+        np.ones(3),
+        np.ones(3),
+        scale_eps=0.5,
+    )
+
+    assert fit.ell_hat[0] == pytest.approx(0.0)
+    assert fit.ell_hat[1] == pytest.approx(np.log(4.5 / 2.5))
+
+
+def test_b1_hyperparameters_ignore_evaluation_genes() -> None:
+    """Check P3: evaluation genes have gene estimates but do not shape priors."""
+    x = np.array([[1.0, 2.0, 10.0], [2.0, 4.0, 11.0], [4.0, 8.0, 12.0]])
+    z = np.array([[2.0, 4.0, 20.0], [3.0, 8.0, 21.0], [5.0, 16.0, 22.0]])
+    mask = np.array([True, True, False])
+    kwargs = dict(
+        estimation_mask=mask,
+        sigma_s=np.zeros(3),
+        sigma_t=np.zeros(3),
+        n_s=np.ones(3),
+        n_t=np.ones(3),
+        scale_eps=0.0,
+    )
+    first = fit_b1(x, z, **kwargs)
+    changed = z.copy()
+    changed[:, 2] += 100.0
+    second = fit_b1(x, changed, **kwargs)
+
+    np.testing.assert_allclose(first.gamma_bar, second.gamma_bar)
+    np.testing.assert_allclose(first.tau2, second.tau2)
+    np.testing.assert_allclose(first.ell_bar, second.ell_bar)
+    np.testing.assert_allclose(first.kappa2, second.kappa2)
+    assert first.gamma_hat[2] != second.gamma_hat[2]
+
+
+def test_b1g_uses_global_scale_and_zero_group_effects_equal_b1() -> None:
+    """Check P4 and P4b's global scale and zero residual behavior."""
+    x = np.array(
+        [[1.0, 2.0], [2.0, 3.0], [3.0, 7.0], [5.0, 11.0]],
+        dtype=float,
+    )
+    z = x + np.array([1.0, 2.0])
+    groups = np.array(["AB", "AB", "MS", "MS"], dtype=str)
+    common = dict(
+        estimation_mask=np.array([True, True]),
+        sigma_s=np.zeros(2),
+        sigma_t=np.zeros(2),
+        n_s=np.ones(4),
+        n_t=np.ones(4),
+        scale_eps=0.0,
+    )
+    b1 = fit_b1(x, z, **common)
+    b1g = fit_b1g(x, z, groups, **common)
+
+    np.testing.assert_allclose(b1g.b1.ell_star, b1.ell_star)
+    np.testing.assert_allclose(predict_b1g(b1g, x, groups), predict_b1(b1, x))
+    assert b1g.tau2_grp == pytest.approx(0.0)
+
+
+def test_b1g_empty_group_set_is_b1_without_warning() -> None:
+    """Check P4 and M55 when no group has a usable partial fold."""
+    x = np.array([[1.0], [2.0], [4.0]])
+    z = x + 1.0
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fit = fit_b1g(
+            x,
+            z,
+            np.array(["AB", "MS", "C"]),
+            np.array([True]),
+            np.zeros(1),
+            np.zeros(1),
+            np.ones(3),
+            np.ones(3),
+            scale_eps=0.0,
+        )
+    assert fit.tau2_grp == 0.0
+    np.testing.assert_allclose(
+        predict_b1g(fit, x, np.array(["AB", "MS", "C"])), predict_b1(fit.b1, x)
+    )
+
+
+def test_founder_group_uses_lineage_ancestry() -> None:
+    """Check P5's founder and precursor assignments."""
+    assert founder_group("ABalapa") == "AB"
+    assert founder_group("MSapp") == "MS"
+    assert founder_group("Cpa") == "C"
+    assert founder_group("P3") == "pre"
+    assert founder_group("EMS") == "pre"
+    assert founder_group("Z2") == "P4"
+    assert founder_group("Z3") == "P4"
+
+
+def test_b0_is_identity() -> None:
+    """Check P1's B0 identity prediction."""
+    values = np.array([[1.0, 2.0], [3.0, 4.0]])
+    np.testing.assert_array_equal(predict_b0(values), values)
