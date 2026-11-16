@@ -122,6 +122,8 @@ def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:
     assert _clade_from_cells("ABala|ABalp|ABara|ABarp", segment="cl") == "ABal|ABar"
     assert _clade_from_cells("C", segment="tc") == "C"
     assert _clade_from_cells("P0", segment="tc") == "pre"
+    with pytest.raises(DataContractError, match="Cannot derive"):
+        _clade_from_cells("unknown", segment="tc")
 
 
 def test_v_weights_use_scale_and_single_target_rules() -> None:
