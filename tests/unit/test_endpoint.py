@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -232,3 +234,108 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
     assert positions["AB"]["g2"] == pytest.approx(2.0)
     alignment = v6_alignment(positions, positions)
     assert alignment == pytest.approx(1.0)
+
+
+def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) -> None:
+    """Check T5's required data-root driver without touching real Phase 0 data."""
+    anchors = pd.DataFrame(
+        {
+            "segment": ["cl"] * 3,
+            "unit_id": ["u1", "u2", "u3"],
+            "stage_a": ["15", "28", "51"],
+            "in_cl_candidate": ["true"] * 3,
+            "in_tc_primary": ["false"] * 3,
+        }
+    )
+    anchors.to_csv(tmp_path / "anchor_sets.tsv", sep="\t", index=False)
+    genes = pd.DataFrame(
+        {
+            "wbgene": ["g1", "g2"],
+            "in_cl": ["true", "true"],
+            "group_cl": ["estimation", "estimation"],
+        }
+    )
+    genes.to_csv(tmp_path / "gene_groups.tsv", sep="\t", index=False)
+    rows = []
+    for unit, source_values, _target_values in (
+        ("u1", (1.0, 2.0), (2.0, 4.0)),
+        ("u2", (2.0, 3.0), (3.0, 5.0)),
+        ("u3", (4.0, 5.0), (5.0, 7.0)),
+    ):
+        for replicate in ("r1", "r2"):
+            rows.append(
+                {
+                    "unit_id": unit,
+                    "replicate": replicate,
+                    "g1": source_values[0],
+                    "g2": source_values[1],
+                }
+            )
+    pd.DataFrame(rows).to_csv(tmp_path / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
+    rows = []
+    for unit, target_values in (("u1", (2.0, 4.0)), ("u2", (3.0, 5.0)), ("u3", (5.0, 7.0))):
+        for replicate in ("r1", "r2"):
+            rows.append(
+                {
+                    "unit_id": unit,
+                    "replicate": replicate,
+                    "g1": target_values[0],
+                    "g2": target_values[1],
+                }
+            )
+    pd.DataFrame(rows).to_csv(tmp_path / "pseudobulk_cl_large.tsv", sep="\t", index=False)
+    ceiling_rows = [
+        {
+            "segment": "cl",
+            "dataset": dataset,
+            "anchor_set": "candidate",
+            "wbgene": gene,
+            "sigma": 0.1,
+        }
+        for dataset in ("cole", "large")
+        for gene in ("g1", "g2")
+    ]
+    pd.DataFrame(ceiling_rows).to_csv(tmp_path / "noise_ceiling.tsv", sep="\t", index=False)
+    r0_rows = []
+    for method in ("B0", "B1", "B1g"):
+        for tau in (0.0, 1.0):
+            for kappa in (0.0, 1.0):
+                for ell in (-1.0, 1.0):
+                    r0_rows.append(
+                        {
+                            "method": method,
+                            "segment": "cl",
+                            "scheme": "LOAO",
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell,
+                            "r0": 1.0,
+                            "tau_hat_mean": tau,
+                            "kappa_hat_mean": kappa,
+                            "ell_hat_mean": ell,
+                            "tau_hat_sd": 0.1,
+                            "kappa_hat_sd": 0.1,
+                            "ell_hat_sd": 0.1,
+                        }
+                    )
+    pd.DataFrame(r0_rows).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
+    pd.DataFrame(
+        [
+            {"tau": tau, "kappa": kappa, "ell0": ell, "sufficient": "true", "adverse_valid": "true"}
+            for tau in (0.0, 1.0)
+            for kappa in (0.0, 1.0)
+            for ell in (-1.0, 1.0)
+        ]
+    ).to_csv(tmp_path / "availability.tsv", sep="\t", index=False)
+
+    completed = subprocess.run(
+        [".venv/bin/python", "scripts/phase1_d7.py", "--data-root", str(tmp_path)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    output = tmp_path / "phase1" / "phase1_summary.tsv"
+    assert output.is_file()
+    result = pd.read_csv(output, sep="\t")
+    assert set(result["method"]) == {"B0", "B1", "B1g"}
