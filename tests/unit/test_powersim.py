@@ -3,17 +3,193 @@
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from lgi.errors import DataContractError
 from lgi.powersim import (
     PREREG_SEED,
+    _run_dataset,
     calibrate_margin,
+    null_d2_quantile,
     r0_grid,
     run_scenario,
     simulate,
     simulate_e2prime,
 )
+
+
+def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
+    """Require the §5 per-dataset path rather than aggregation-only records."""
+    design = {
+        "anchors": [
+            {"unit_id": "u1", "clade": "ABal", "group": "AB", "stage": "15", "batch": "b1"},
+            {"unit_id": "u2", "clade": "ABar", "group": "AB", "stage": "28", "batch": "b2"},
+            {"unit_id": "u3", "clade": "C", "group": "C", "stage": "51", "batch": "b3"},
+        ],
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"], ["s1", "s2"], ["s1", "s2"]],
+        "target_replicates": [["t1", "t2"], ["t1", "t2"], ["t1", "t2"]],
+    }
+    mu = np.array([[1.0, 2.0], [2.0, 3.0], [4.0, 5.0]])
+    variance = np.full_like(mu, 0.01)
+    draw = simulate(
+        design,
+        mu,
+        variance,
+        variance,
+        0.0,
+        0.0,
+        0.0,
+        None,
+        rng=np.random.default_rng(17),
+    )
+    r0_rows = []
+    for method in ("B0", "B1", "B1g"):
+        for tau in (0.0, 1.0):
+            for kappa in (0.0, 1.0):
+                for ell in (-1.0, 1.0):
+                    r0_rows.append(
+                        {
+                            "method": method,
+                            "segment": "cl",
+                            "scheme": "LOAO",
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell,
+                            "r0": 1.0,
+                            "tau_hat_mean": 0.0,
+                            "kappa_hat_mean": 0.0,
+                            "ell_hat_mean": 0.0,
+                            "tau_hat_sd": 1.0,
+                            "kappa_hat_sd": 1.0,
+                            "ell_hat_sd": 1.0,
+                        }
+                    )
+    availability = pd.DataFrame(
+        [
+            {
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell,
+                "sufficient": True,
+                "adverse_valid": True,
+            }
+            for tau in (0.0, 1.0)
+            for kappa in (0.0, 1.0)
+            for ell in (-1.0, 1.0)
+        ]
+    )
+    records = _run_dataset(
+        design,
+        draw,
+        np.full(2, 0.1),
+        np.full(2, 0.1),
+        np.array([True, True]),
+        pd.DataFrame(r0_rows),
+        availability,
+        "cl",
+        schemes=("LOAO",),
+        with_jackknife=True,
+    )
+    assert {record["method"] for record in records} == {"B0", "B1", "B1g"}
+    b1 = next(record for record in records if record["method"] == "B1")
+    assert np.isfinite(b1["r_tilde"])
+    assert np.isfinite(b1["jackknife_lo"])
+    assert b1["category"] in {
+        "Plan A is sufficient",
+        "Insufficient evidence",
+        "Clearly insufficient",
+    }
+
+
+def test_runner_is_deterministic_with_fresh_generators() -> None:
+    """P17: two reduced §5 runner calls with the same seed give identical records."""
+    design = {
+        "anchors": [
+            {"unit_id": "u1", "clade": "ABal", "group": "AB", "stage": "15", "batch": "b1"},
+            {"unit_id": "u2", "clade": "ABar", "group": "AB", "stage": "28", "batch": "b2"},
+            {"unit_id": "u3", "clade": "C", "group": "C", "stage": "51", "batch": "b3"},
+        ],
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"], ["s1", "s2"], ["s1", "s2"]],
+        "target_replicates": [["t1", "t2"], ["t1", "t2"], ["t1", "t2"]],
+    }
+    mu = np.array([[1.0, 2.0], [2.0, 3.0], [4.0, 5.0]])
+    variance = np.full_like(mu, 0.01)
+    r0_rows = []
+    for method in ("B0", "B1", "B1g"):
+        for tau in (0.0, 1.0):
+            for kappa in (0.0, 1.0):
+                for ell in (-1.0, 1.0):
+                    r0_rows.append(
+                        {
+                            "method": method,
+                            "segment": "cl",
+                            "scheme": "LOAO",
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell,
+                            "r0": 1.0,
+                            "tau_hat_mean": 0.0,
+                            "kappa_hat_mean": 0.0,
+                            "ell_hat_mean": 0.0,
+                            "tau_hat_sd": 1.0,
+                            "kappa_hat_sd": 1.0,
+                            "ell_hat_sd": 1.0,
+                        }
+                    )
+    availability = pd.DataFrame(
+        [
+            {"tau": tau, "kappa": kappa, "ell0": ell, "sufficient": True, "adverse_valid": True}
+            for tau in (0.0, 1.0)
+            for kappa in (0.0, 1.0)
+            for ell in (-1.0, 1.0)
+        ]
+    )
+    draws = [
+        simulate(
+            design,
+            mu,
+            variance,
+            variance,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            rng=np.random.default_rng([2, 0, index, 0, PREREG_SEED]),
+        )
+        for index in (0, 0)
+    ]
+    records = [
+        _run_dataset(
+            design,
+            draw,
+            np.full(2, 0.1),
+            np.full(2, 0.1),
+            np.array([True, True]),
+            pd.DataFrame(r0_rows),
+            availability,
+            "cl",
+            schemes=("LOAO",),
+            with_jackknife=False,
+        )
+        for draw in draws
+    ]
+    pd.testing.assert_frame_equal(pd.DataFrame(records[0]), pd.DataFrame(records[1]))
+
+
+def test_null_d2_quantile_uses_only_segment_null_records() -> None:
+    """P34: availability's d² reference excludes at-margin records."""
+    records = [
+        {"segment": "cl", "scenario": "null", "d2": 1.0},
+        {"segment": "cl", "scenario": "null", "d2": 2.0},
+        {"segment": "cl", "scenario": "at_margin", "d2": 100.0},
+        {"segment": "tc", "scenario": "null", "d2": 1000.0},
+    ]
+    assert null_d2_quantile(records, segment="cl") == pytest.approx(1.99)
 
 
 def test_simulator_uses_window_specific_variance_and_affine_truth() -> None:
@@ -147,6 +323,21 @@ def test_r0_and_power_aggregation_keep_no_point_out_of_the_mean() -> None:
     )
     assert grid.loc[0, "r0"] == pytest.approx(2.0)
     assert grid.loc[0, "tau_hat_mean"] == pytest.approx(0.2)
+    out_of_range = run_scenario(
+        [
+            {
+                "sufficient": False,
+                "clearly_insufficient": False,
+                "r_tilde": 3.0,
+                "out_of_range": True,
+            },
+            {"sufficient": False, "clearly_insufficient": False, "r_tilde": np.nan, "no_p": True},
+        ],
+        scenario="null",
+        segment="cl",
+    )
+    assert out_of_range.loc[0, "mean_r_tilde"] == pytest.approx(3.0)
+    assert out_of_range.loc[0, "n_no_p"] == 1
 
 
 def test_timing_probe_counts_include_bisection_endpoints() -> None:

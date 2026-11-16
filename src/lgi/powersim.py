@@ -25,6 +25,16 @@ import numpy as np
 import pandas as pd
 from scipy.stats import beta as beta_distribution
 
+from lgi.b1 import fit_b1, fit_b1g, predict_b0, predict_b1, predict_b1g
+from lgi.endpoint import (
+    category,
+    decision_cell,
+    folds,
+    jackknife,
+    r0_inverse,
+    r_raw,
+    v_weights,
+)
 from lgi.errors import DataContractError
 
 PREREG_SEED = 20261115
@@ -233,6 +243,413 @@ def simulate(
     )
 
 
+def _replicate_means_and_counts(arrays: Sequence[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    """Return per-window means and replicate counts from a simulation draw."""
+    if not arrays:
+        raise DataContractError("simulation has no windows")
+    if any(np.asarray(array).ndim != 2 for array in arrays):
+        raise DataContractError("simulation windows must be two-dimensional")
+    genes = np.asarray(arrays[0]).shape[1]
+    if any(
+        np.asarray(array).shape[1] != genes or np.asarray(array).shape[0] == 0 for array in arrays
+    ):
+        raise DataContractError("simulation windows have incompatible or empty shapes")
+    return (
+        np.asarray([np.asarray(array, dtype=float).mean(axis=0) for array in arrays]),
+        np.asarray([np.asarray(array).shape[0] for array in arrays], dtype=float),
+    )
+
+
+def _fold_arrays(
+    draw: SimulationResult,
+    design: Mapping[str, Any],
+    fold: Any,
+    unit_ids: Sequence[str],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Build training/test means and counts for one ordinary or LOBO fold."""
+    source_arrays = draw.source_replicates
+    target_arrays = draw.target_replicates
+    _replicate_labels(design, "source_replicates", _design_counts(design, "n_source"))
+    target_labels = _replicate_labels(
+        design, "target_replicates", _design_counts(design, "n_target")
+    )
+    index = {unit: position for position, unit in enumerate(unit_ids)}
+    train_indices = [index[unit] for unit in fold.train]
+    test_indices = [index[unit] for unit in fold.test]
+    held_batch = str(fold.held_out_batch) if fold.held_out_batch is not None else None
+
+    def select(array: np.ndarray, labels: Sequence[str], keep: Callable[[str], bool]) -> np.ndarray:
+        """Select replicate rows by a deterministic label predicate."""
+        mask = np.asarray([keep(str(label)) for label in labels], dtype=bool)
+        return np.asarray(array)[mask]
+
+    if held_batch is None:
+        train_source = [source_arrays[position] for position in train_indices]
+        train_target = [target_arrays[position] for position in train_indices]
+        test_source = [source_arrays[position] for position in test_indices]
+        test_target = [target_arrays[position] for position in test_indices]
+        single_target = False
+    else:
+        train_source = [source_arrays[position] for position in train_indices]
+        train_target = [
+            select(
+                target_arrays[position], target_labels[position], lambda label: label != held_batch
+            )
+            for position in train_indices
+        ]
+        test_source = [source_arrays[position] for position in test_indices]
+        test_target = [
+            select(
+                target_arrays[position], target_labels[position], lambda label: label == held_batch
+            )
+            for position in test_indices
+        ]
+        single_target = True
+    if any(
+        array.shape[0] == 0 for array in (*train_source, *train_target, *test_source, *test_target)
+    ):
+        raise DataContractError(f"Fold {fold.label!r} has an empty replicate window")
+    train_source_mean, n_source = _replicate_means_and_counts(train_source)
+    train_target_mean, n_target = _replicate_means_and_counts(train_target)
+    test_source_mean, n_source_test = _replicate_means_and_counts(test_source)
+    test_target_mean, n_target_test = _replicate_means_and_counts(test_target)
+    return (
+        train_source_mean,
+        train_target_mean,
+        test_source_mean,
+        test_target_mean,
+        np.concatenate([n_source[:, None], n_target[:, None]], axis=1),
+        np.concatenate([n_source_test[:, None], n_target_test[:, None]], axis=1),
+        single_target,
+    )
+
+
+def _score_method(
+    draw: SimulationResult,
+    design: Mapping[str, Any],
+    segment: str,
+    scheme: str,
+    method: str,
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+    r0_value: float,
+    *,
+    r0_out_of_range: bool = False,
+    unit_ids: Sequence[str] | None = None,
+) -> float:
+    """Compute one method/scheme R-tilde using the fold-level prediction path."""
+    anchors = design.get("anchors")
+    frame = anchors if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
+    frame = frame.copy()
+    frame["unit_id"] = frame["unit_id"].astype(str)
+    ids = list(unit_ids or frame["unit_id"].astype(str))
+    group_values = frame.get("group")
+    if group_values is None:
+        raise DataContractError("simulation anchors need founder groups")
+    groups = group_values.astype(str).to_numpy()
+    evaluation_mask = np.asarray(
+        design.get("evaluation_mask", np.ones(sigma_source.size, dtype=bool)), dtype=bool
+    )
+    if evaluation_mask.shape != (sigma_source.size,) or not evaluation_mask.any():
+        raise DataContractError("simulation evaluation_mask must select at least one gene")
+    errors: list[np.ndarray] = []
+    variances: list[np.ndarray] = []
+    scheme_folds = folds(scheme, frame, segment=segment)
+    for fold in scheme_folds:
+        if scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"} and len(fold.train) < 3:
+            continue
+        if len(fold.train) < 2:
+            continue
+        (
+            x_train,
+            z_train,
+            x_test,
+            z_test,
+            train_counts,
+            test_counts,
+            single_target,
+        ) = _fold_arrays(draw, design, fold, ids)
+        train_indices = [ids.index(unit) for unit in fold.train]
+        test_indices = [ids.index(unit) for unit in fold.test]
+        groups_train = groups[train_indices]
+        groups_test = groups[test_indices]
+        if method == "B0":
+            prediction = predict_b0(x_test)
+            beta = np.ones(x_test.shape[1], dtype=float)
+        elif method == "B1":
+            fit = fit_b1(
+                x_train,
+                z_train,
+                estimation_mask,
+                sigma_source,
+                sigma_target,
+                train_counts[:, 0],
+                train_counts[:, 1],
+            )
+            prediction = predict_b1(fit, x_test)
+            beta = np.exp(2.0 * fit.ell_star)
+        elif method == "B1g":
+            fit = fit_b1g(
+                x_train,
+                z_train,
+                groups_train,
+                estimation_mask,
+                sigma_source,
+                sigma_target,
+                train_counts[:, 0],
+                train_counts[:, 1],
+            )
+            prediction = predict_b1g(fit, x_test, groups_test)
+            beta = np.exp(2.0 * fit.b1.ell_star)
+        else:
+            raise DataContractError(f"Unknown simulation method {method!r}")
+        errors.append((z_test[:, evaluation_mask] - prediction[:, evaluation_mask]).reshape(-1))
+        variances.append(
+            v_weights(
+                sigma_target[evaluation_mask],
+                sigma_source[evaluation_mask],
+                test_counts[:, 1, None],
+                test_counts[:, 0, None],
+                beta[evaluation_mask],
+                single_target=single_target,
+            ).reshape(-1)
+        )
+    if not errors:
+        return float("nan")
+    raw = r_raw(np.concatenate(errors), np.concatenate(variances))
+    if not np.isfinite(r0_value) or r0_value <= 0:
+        raise DataContractError("R0 must be positive and finite")
+    del r0_out_of_range
+    return float(raw / r0_value)
+
+
+def _fit_coordinates(
+    draw: SimulationResult,
+    design: Mapping[str, Any],
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+) -> tuple[float, float, float]:
+    """Fit B1 on all simulated windows and return the R0 inverse coordinates."""
+    source_means, source_counts = _replicate_means_and_counts(draw.source_replicates)
+    target_means, target_counts = _replicate_means_and_counts(draw.target_replicates)
+    fit = fit_b1(
+        source_means,
+        target_means,
+        estimation_mask,
+        sigma_source,
+        sigma_target,
+        source_counts,
+        target_counts,
+    )
+    return fit.tau, fit.kappa, fit.ell_bar
+
+
+def _delete_replicate(
+    draw: SimulationResult, design: Mapping[str, Any], side: str, label: str
+) -> SimulationResult:
+    """Delete one source or target replicate from every simulated window."""
+    arrays = draw.source_replicates if side == "source" else draw.target_replicates
+    labels = _replicate_labels(design, f"{side}_replicates", _design_counts(design, f"n_{side}"))
+    selected = [
+        np.asarray(array)[np.asarray([str(value) != label for value in row], dtype=bool)]
+        for array, row in zip(arrays, labels, strict=True)
+    ]
+    if any(array.shape[0] == 0 for array in selected):
+        raise DataContractError(f"Deleting replicate {label!r} empties a simulation window")
+    source = selected if side == "source" else draw.source_replicates
+    target = selected if side == "target" else draw.target_replicates
+    source_means, target_means = (
+        _replicate_means_and_counts(source)[0],
+        _replicate_means_and_counts(target)[0],
+    )
+    return SimulationResult(
+        list(source),
+        list(target),
+        source_means,
+        target_means,
+        draw.target_truth,
+        draw.offsets,
+        draw.scales,
+    )
+
+
+def _run_dataset(
+    design: Mapping[str, Any],
+    draw: SimulationResult,
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+    r0_table: pd.DataFrame,
+    availability: pd.DataFrame,
+    segment: str,
+    *,
+    schemes: Sequence[str] = ("LOAO", "LOCO", "LOBO", "stage"),
+    methods: Sequence[str] = ("B0", "B1", "B1g"),
+    with_jackknife: bool = False,
+) -> list[dict[str, Any]]:
+    """Run one simulated dataset through every requested B-family fold scheme.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §§4.2–5.2. This private helper is the per-dataset runner used
+    by ``run_scenario`` callers and by ``scripts/prereg0d1.py``; it never creates a RNG.
+    """
+    anchors = design.get("anchors")
+    frame = anchors if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
+    frame = frame.copy()
+    frame["unit_id"] = frame["unit_id"].astype(str)
+    unit_ids = frame["unit_id"].tolist()
+    coordinates = _fit_coordinates(draw, design, sigma_source, sigma_target, estimation_mask)
+    records: list[dict[str, Any]] = []
+    for method in methods:
+        for scheme in schemes:
+            lookup_coordinates = (0.0, 0.0, 0.0) if method == "B0" else coordinates
+            p_star, r0_value, out_of_range, d2 = r0_inverse(
+                r0_table, method, segment, scheme, lookup_coordinates
+            )
+            if p_star is None:
+                record: dict[str, Any] = {
+                    "method": method,
+                    "segment": segment,
+                    "scheme": scheme,
+                    "r_raw": np.nan,
+                    "r_tilde": np.nan,
+                    "r0": np.nan,
+                    "p_star": None,
+                    "out_of_range": True,
+                    "no_p": True,
+                    "d2": np.inf,
+                    "category": "held_for_author",
+                    "reason": "no_lattice_point",
+                    "sufficient": False,
+                    "clearly_insufficient": False,
+                }
+                records.append(record)
+                continue
+            r_tilde = _score_method(
+                draw,
+                design,
+                segment,
+                scheme,
+                method,
+                np.asarray(sigma_source, dtype=float),
+                np.asarray(sigma_target, dtype=float),
+                np.asarray(estimation_mask, dtype=bool),
+                r0_value,
+                unit_ids=unit_ids,
+            )
+            if not np.isfinite(r_tilde):
+                record = {
+                    "method": method,
+                    "segment": segment,
+                    "scheme": scheme,
+                    "r_raw": np.nan,
+                    "r_tilde": np.nan,
+                    "r0": r0_value,
+                    "p_star": p_star,
+                    "out_of_range": bool(out_of_range),
+                    "no_p": False,
+                    "d2": d2,
+                    "category": "held_for_author",
+                    "reason": "no_test_term",
+                    "sufficient": False,
+                    "clearly_insufficient": False,
+                    "adverse_valid": False,
+                }
+                records.append(record)
+                continue
+            cell = decision_cell(p_star, availability)
+            record = {
+                "method": method,
+                "segment": segment,
+                "scheme": scheme,
+                "r_raw": float(r_tilde * r0_value),
+                "r_tilde": r_tilde,
+                "r0": r0_value,
+                "p_star": p_star,
+                "out_of_range": bool(out_of_range),
+                "no_p": False,
+                "d2": d2,
+                "category": "Insufficient evidence",
+                "reason": "out_of_range" if out_of_range else "",
+                "sufficient": False,
+                "clearly_insufficient": False,
+                "adverse_valid": bool(cell.adverse_valid),
+            }
+            if with_jackknife and method == "B1" and scheme != "LOBO" and not out_of_range:
+                deletion_values: dict[str, float] = {}
+                source_labels = sorted(
+                    {
+                        str(value)
+                        for row in _replicate_labels(
+                            design, "source_replicates", _design_counts(design, "n_source")
+                        )
+                        for value in row
+                    }
+                )
+                target_labels = sorted(
+                    {
+                        str(value)
+                        for row in _replicate_labels(
+                            design, "target_replicates", _design_counts(design, "n_target")
+                        )
+                        for value in row
+                    }
+                )
+                for label in source_labels:
+                    deleted = _delete_replicate(draw, design, "source", label)
+                    deletion_values[label] = _score_method(
+                        deleted,
+                        design,
+                        segment,
+                        scheme,
+                        method,
+                        np.asarray(sigma_source, dtype=float),
+                        np.asarray(sigma_target, dtype=float),
+                        np.asarray(estimation_mask, dtype=bool),
+                        r0_value,
+                        unit_ids=unit_ids,
+                    )
+                for label in target_labels:
+                    deleted = _delete_replicate(draw, design, "target", label)
+                    deletion_values[label] = _score_method(
+                        deleted,
+                        design,
+                        segment,
+                        scheme,
+                        method,
+                        np.asarray(sigma_source, dtype=float),
+                        np.asarray(sigma_target, dtype=float),
+                        np.asarray(estimation_mask, dtype=bool),
+                        r0_value,
+                        unit_ids=unit_ids,
+                    )
+                result = jackknife(r_tilde, deletion_values, source_labels, target_labels)
+                record.update(
+                    {
+                        "jackknife_lo": result.lo,
+                        "jackknife_hi": result.hi,
+                        "jackknife_se": result.se,
+                        "category": category(
+                            result.lo,
+                            result.hi,
+                            cell.sufficient and not out_of_range,
+                        ),
+                    }
+                )
+                if record["category"] == "Plan A is sufficient":
+                    record["sufficient"] = True
+                elif record["category"] == "Clearly insufficient" and cell.adverse_valid:
+                    record["clearly_insufficient"] = True
+                elif record["category"] == "Clearly insufficient":
+                    record["category"] = "held_for_author"
+                    record["reason"] = "adverse_valid_false"
+            records.append(record)
+    return records
+
+
 def _cp_bounds(successes: int, total: int) -> tuple[float, float]:
     """Return one-sided Clopper–Pearson bounds at CP_LEVEL."""
     if total <= 0:
@@ -286,12 +703,16 @@ def run_scenario(
         raise DataContractError("run_scenario needs at least one simulation record")
     frame = pd.DataFrame(records)
     total = len(frame)
-    sufficient = frame.get("sufficient", pd.Series(False, index=frame.index)).astype(bool)
-    clearly = frame.get("clearly_insufficient", pd.Series(False, index=frame.index)).astype(bool)
-    insufficient = ~(sufficient | clearly)
-    no_p = frame.get("no_p", frame.get("out_of_range", pd.Series(False, index=frame.index))).astype(
-        bool
+    sufficient = (
+        frame.get("sufficient", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
     )
+    clearly = (
+        frame.get("clearly_insufficient", pd.Series(False, index=frame.index))
+        .fillna(False)
+        .astype(bool)
+    )
+    insufficient = ~(sufficient | clearly)
+    no_p = frame.get("no_p", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
     values = pd.to_numeric(
         frame.get("r_tilde", pd.Series(np.nan, index=frame.index)), errors="coerce"
     )
@@ -325,6 +746,47 @@ def run_scenario(
             }
         ]
     )
+
+
+def null_d2_quantile(records: Sequence[Mapping[str, Any]], *, segment: str) -> float:
+    """Pool the 0.99 d² reference over one segment's null datasets.
+
+    Parameters
+    ----------
+    records : sequence of mappings
+        Per-dataset records containing ``segment``, ``scenario``, ``d2`` and optionally
+        ``no_p``. Only null records with a finite p* contribute.
+    segment : str, keyword-only
+        Segment whose null reference is requested.
+
+    Returns
+    -------
+    float
+        The segment-specific 0.99 quantile, or NaN when no finite null d² exists.
+
+    Raises
+    ------
+    DataContractError
+        If records is empty.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §§4.3 and 5.3, P18 and P34. At-margin and other reported
+    scenarios are never mixed into the availability reference.
+    """
+    if not records:
+        raise DataContractError("null_d2_quantile needs at least one record")
+    frame = pd.DataFrame(records)
+    if "segment" not in frame.columns or "scenario" not in frame.columns:
+        raise DataContractError("d2 records need segment and scenario columns")
+    no_p = frame.get("no_p", pd.Series(False, index=frame.index)).astype(bool)
+    values = pd.to_numeric(frame.get("d2", pd.Series(np.nan, index=frame.index)), errors="coerce")
+    selected = values.loc[
+        frame["segment"].astype(str).eq(str(segment))
+        & frame["scenario"].astype(str).eq("null")
+        & ~no_p
+    ].dropna()
+    return float(selected.quantile(0.99)) if not selected.empty else float("nan")
 
 
 def r0_grid(

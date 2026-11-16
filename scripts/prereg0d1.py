@@ -18,15 +18,28 @@ from __future__ import annotations
 
 import argparse
 import time
+from functools import partial
 from itertools import product
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-from lgi.endpoint import folds, r0_inverse
+from lgi.b1 import founder_group
+from lgi.endpoint import _clade_from_cells, e2prime, folds
 from lgi.paths import DERIVED_DIR
-from lgi.powersim import PREREG_SEED, simulate
+from lgi.powersim import (
+    PREREG_SEED,
+    _fit_coordinates,
+    _run_dataset,
+    _score_method,
+    calibrate_margin,
+    null_d2_quantile,
+    r0_grid,
+    run_scenario,
+    simulate,
+    simulate_e2prime,
+)
 from lgi.provenance import start_run
 from lgi.tables import write_tsv
 
@@ -40,6 +53,154 @@ ELL0_GRID = (-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0)
 TAU_DEC = (0.0, 0.5, 1.0, 2.0)
 KAPPA_DEC = (0.0, 0.5, 1.0)
 ELL0_DEC = (-1.0, 0.0, 1.0)
+
+
+def _read_tsv(path: Path) -> pd.DataFrame:
+    """Read one frozen TSV while preserving empty text fields."""
+    return pd.read_csv(path, sep="\t", keep_default_na=False)
+
+
+def _flag(values: pd.Series) -> pd.Series:
+    """Normalize frozen boolean columns without relying on pandas inference."""
+    return values.astype(str).str.lower().eq("true")
+
+
+def _truth_group(cells: str) -> str:
+    """Derive one founder group from the cells in a frozen anchor window."""
+    groups = {founder_group(cell) for cell in str(cells).split("|") if cell}
+    if len(groups) != 1:
+        raise ValueError(f"Anchor window has multiple founder groups: {cells!r}")
+    return next(iter(groups))
+
+
+def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, object]:
+    """Load one segment's observed means, variances, sigma and fold metadata."""
+    expr_dir = DERIVED_DIR / "expr0c2"
+    census_dir = DERIVED_DIR / "census0c1"
+    anchors = _read_tsv(expr_dir / "anchor_sets.tsv")
+    groups = _read_tsv(expr_dir / "gene_groups.tsv")
+    ceiling = _read_tsv(expr_dir / "noise_ceiling.tsv")
+    if segment == "cl":
+        flag = "in_cl_candidate" if anchor_set == "candidate" else "in_cl_with_sensitivity"
+        source_name, target_name = "cole", "large"
+        source_path = expr_dir / "pseudobulk_cl_cole.tsv"
+        target_path = expr_dir / "pseudobulk_cl_large.tsv"
+        unitwin_path = census_dir / "unitwin_cole_large.tsv"
+    elif segment == "tc":
+        flag = "in_tc_primary"
+        source_name, target_name = "tintori", "cole"
+        source_path = expr_dir / "pseudobulk_tc_tintori.tsv"
+        target_path = expr_dir / "pseudobulk_tc_cole.tsv"
+        unitwin_path = census_dir / "unitwin_tintori_cole.tsv"
+    else:
+        raise ValueError(f"Unknown segment {segment!r}")
+    anchor_rows = anchors.loc[
+        anchors["segment"].astype(str).eq(segment) & _flag(anchors[flag])
+    ].copy()
+    if anchor_rows.empty:
+        raise ValueError(f"No frozen anchors for {segment!r}/{anchor_set!r}")
+    unitwin = _read_tsv(unitwin_path).drop_duplicates(["unit_id", "stage_a"], keep="first")
+    cells = unitwin.set_index(["unit_id", "stage_a"])["cells"].astype(str)
+    anchor_rows["stage"] = anchor_rows["stage_a"].astype(str)
+    anchor_rows["cells"] = [
+        cells.loc[(str(unit), str(stage))]
+        for unit, stage in zip(anchor_rows.unit_id, anchor_rows.stage_a, strict=True)
+    ]
+    anchor_rows["group"] = anchor_rows["cells"].map(_truth_group)
+    anchor_rows["clade"] = [
+        _clade_from_cells(value, segment=segment) for value in anchor_rows["cells"]
+    ]
+    source = _read_tsv(source_path)
+    target = _read_tsv(target_path)
+    expressed = _flag(groups[f"expressed_{segment}"])
+    genes = [str(value) for value in groups.loc[expressed, "wbgene"]]
+    genes = [gene for gene in genes if gene in source.columns and gene in target.columns]
+    if not genes:
+        raise ValueError(f"No common expressed genes for segment {segment!r}")
+    source_means: list[np.ndarray] = []
+    target_means: list[np.ndarray] = []
+    source_variances: list[np.ndarray] = []
+    target_variances: list[np.ndarray] = []
+    source_labels: list[list[str]] = []
+    target_labels: list[list[str]] = []
+    for row in anchor_rows.itertuples(index=False):
+        source_rows = source.loc[source["unit_id"].astype(str).eq(str(row.unit_id))]
+        target_rows = target.loc[target["unit_id"].astype(str).eq(str(row.unit_id))]
+        if source_rows.empty or target_rows.empty:
+            raise ValueError(f"Missing pseudobulk rows for {segment}/{row.unit_id}")
+        source_values = source_rows[genes].to_numpy(float)
+        target_values = target_rows[genes].to_numpy(float)
+        source_means.append(source_values.mean(axis=0))
+        target_means.append(target_values.mean(axis=0))
+        source_variances.append(source_values.var(axis=0, ddof=1))
+        target_variances.append(target_values.var(axis=0, ddof=1))
+        source_labels.append(source_rows["replicate"].astype(str).tolist())
+        target_labels.append(target_rows["replicate"].astype(str).tolist())
+    sigma_source = (
+        ceiling.loc[
+            ceiling["segment"].astype(str).eq(segment)
+            & ceiling["dataset"].astype(str).eq(source_name)
+            & ceiling["anchor_set"]
+            .astype(str)
+            .eq(
+                "with_sensitivity"
+                if anchor_set == "with_sensitivity"
+                else ("candidate" if segment == "cl" else "primary")
+            )
+            & ceiling["wbgene"].astype(str).isin(genes)
+        ]
+        .set_index("wbgene")
+        .reindex(genes)["sigma"]
+        .to_numpy(float)
+    )
+    sigma_target = (
+        ceiling.loc[
+            ceiling["segment"].astype(str).eq(segment)
+            & ceiling["dataset"].astype(str).eq(target_name)
+            & ceiling["anchor_set"]
+            .astype(str)
+            .eq(
+                "with_sensitivity"
+                if anchor_set == "with_sensitivity"
+                else ("candidate" if segment == "cl" else "primary")
+            )
+            & ceiling["wbgene"].astype(str).isin(genes)
+        ]
+        .set_index("wbgene")
+        .reindex(genes)["sigma"]
+        .to_numpy(float)
+    )
+    if not np.isfinite(sigma_source).all() or not np.isfinite(sigma_target).all():
+        raise ValueError(f"Frozen sigma is incomplete for segment {segment!r}")
+    gene_rows = groups.set_index("wbgene").reindex(genes)
+    estimation_mask = gene_rows[f"group_{segment}"].astype(str).eq("estimation").to_numpy()
+    evaluation_mask = (
+        gene_rows["eval_reason"].astype(str).str.contains("held_out")
+        & gene_rows[f"expressed_{segment}"].astype(str).eq("true")
+    ).to_numpy()
+    anchor_rows["batch"] = ["|".join(dict.fromkeys(labels)) for labels in target_labels]
+    design = {
+        "anchors": anchor_rows[["unit_id", "clade", "group", "stage", "batch"]].copy(),
+        "n_source": [len(labels) for labels in source_labels],
+        "n_target": [len(labels) for labels in target_labels],
+        "source_replicates": source_labels,
+        "target_replicates": target_labels,
+        "evaluation_mask": evaluation_mask,
+    }
+    return {
+        "design": design,
+        "mu": np.asarray(source_means),
+        "s2_source": np.asarray(source_variances),
+        "s2_target": np.asarray(target_variances),
+        "sigma_source": sigma_source,
+        "sigma_target": sigma_target,
+        "estimation_mask": estimation_mask,
+        "evaluation_mask": evaluation_mask,
+        "genes": genes,
+        "anchors": anchor_rows,
+        "source_name": source_name,
+        "target_name": target_name,
+    }
 
 
 def _synthetic_r0_table() -> pd.DataFrame:
@@ -66,44 +227,141 @@ def _synthetic_r0_table() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def _probe_design() -> tuple[dict[str, object], np.ndarray, np.ndarray, np.ndarray]:
-    """Return a small real-topology-shaped synthetic design for timing."""
-    design = {
-        "n_source": [2, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3],
-        "n_target": [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
-    }
-    mu = np.arange(11 * 32, dtype=float).reshape(11, 32) / 100.0
-    variance = np.full_like(mu, 0.04)
-    return design, mu, variance, variance.copy()
+def _probe_availability() -> pd.DataFrame:
+    """Return a fully available decision lattice for timing-only execution."""
+    return pd.DataFrame(
+        [
+            {
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell,
+                "sufficient": True,
+                "adverse_valid": True,
+            }
+            for tau in TAU_DEC
+            for kappa in KAPPA_DEC
+            for ell in ELL0_DEC
+        ]
+    )
 
 
-def _time_component(stream: int, segment: int, count: int) -> float:
-    """Time five representative evaluations of one component."""
-    design, mu, s2_source, s2_target = _probe_design()
-    table = _synthetic_r0_table()
+def _synthetic_r0_lookup() -> pd.DataFrame:
+    """Return a regular timing lookup for every method and fold scheme."""
+    rows = []
+    for method in ("B0", "B1", "B1g"):
+        for segment in ("cl", "tc"):
+            for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
+                for tau, kappa, ell in product((0.0, 3.0), (0.0, 1.5), (-2.0, 2.0)):
+                    rows.append(
+                        {
+                            "method": method,
+                            "segment": segment,
+                            "scheme": scheme,
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell,
+                            "r0": 1.0,
+                            "tau_hat_mean": 0.0,
+                            "kappa_hat_mean": 0.0,
+                            "ell_hat_mean": 0.0,
+                            "tau_hat_sd": 1.0,
+                            "kappa_hat_sd": 1.0,
+                            "ell_hat_sd": 1.0,
+                        }
+                    )
+    return pd.DataFrame(rows)
+
+
+def _grid_probe(data: dict[str, object], draw: object, segment: str, table: pd.DataFrame) -> None:
+    """Run the R0-grid dataset path without reading an R0 value."""
+    design = data["design"]
+    for method in ("B0", "B1", "B1g"):
+        schemes = (
+            ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+        )
+        for scheme in schemes:
+            _score_method(
+                draw,
+                design,
+                segment,
+                scheme,
+                method,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+                1.0,
+            )
+    del table
+
+
+def _time_component(stream: int, segment: int, probe_size: int) -> float:
+    """Time the actual §5.2 component path on one frozen-design segment."""
+    segment_name = "cl" if segment == 0 else "tc"
+    data = _segment_inputs(segment_name)
+    table = _synthetic_r0_lookup()
+    availability = _probe_availability()
     started = time.perf_counter()
-    for index in range(5):
+    for index in range(probe_size):
         rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
+        if stream == 5:
+            simulate_e2prime(
+                {"n_target": data["design"]["n_target"]},
+                data["mu"],
+                data["mu"] * 1.1,
+                data["s2_target"],
+                rng=rng,
+            )
+            continue
         draw = simulate(
-            design,
-            mu,
-            s2_source,
-            s2_target,
+            data["design"],
+            data["mu"],
+            data["s2_source"],
+            data["s2_target"],
             0.5,
             0.25,
             0.0,
-            np.zeros_like(mu),
+            np.zeros_like(data["mu"]),
             rng=rng,
         )
-        if stream != 5:
-            r0_inverse(
+        if stream == 1:
+            _grid_probe(data, draw, segment_name, table)
+        elif stream in {2, 4}:
+            _run_dataset(
+                data["design"],
+                draw,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
                 table,
-                "B1",
-                "cl",
-                "LOAO",
-                (float(np.std(draw.target_truth[:, 0])), 0.5, 0.0),
+                availability,
+                segment_name,
+                with_jackknife=True,
             )
-    return (time.perf_counter() - started) / 5.0
+        elif stream == 3:
+            _run_dataset(
+                data["design"],
+                draw,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+                table,
+                availability,
+                segment_name,
+                with_jackknife=False,
+            )
+        else:
+            _run_dataset(
+                data["design"],
+                draw,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+                table,
+                availability,
+                segment_name,
+                with_jackknife=False,
+            )
+    return (time.perf_counter() - started) / float(probe_size)
 
 
 def timing_probe() -> float:
@@ -126,7 +384,9 @@ def timing_probe() -> float:
     }
     projected_seconds = 0.0
     for name, count in counts.items():
-        measured = _time_component(streams[name], 0, count)
+        probe_size = 20 if name == "bootstrap-null resample" else 5
+        probe_segment = 1 if name == "E2-prime dataset" else 0
+        measured = _time_component(streams[name], probe_segment, probe_size)
         if name == "E2-prime dataset":
             total_count = count
         else:
@@ -141,54 +401,51 @@ def timing_probe() -> float:
     return projected_hours
 
 
-def _clade_assignments(segment: str, unit_ids: list[str]) -> list[str]:
-    """Assign the frozen synthetic fold labels used for the real design topology."""
-    if segment == "cl":
-        labels = {
-            "U0033": "ABal",
-            "U0037": "ABal|ABar",
-            "U0067": "ABal",
-            "U0108": "ABar",
-            "U0128": "ABar",
-            "U0264": "C",
-            "U0286": "C",
-            "U0325": "MS",
-            "U0340": "MS",
-            "U0353": "MS",
-            "U0364": "MS",
-        }
-    else:
-        labels = {
-            "U0001": "pre",
-            "U0022": "ABal|ABar",
-            "U0060": "ABal",
-            "U0071": "ABar",
-            "U0079": "C",
-            "U0097": "pre",
-            "U0098": "pre",
-            "U0100": "MS",
-        }
-    return [labels.get(unit_id, "other") for unit_id in unit_ids]
-
-
 def _write_design_and_folds(output: Path) -> list[Path]:
     """Write the frozen design and fold inventory for a full run."""
     expr_dir = DERIVED_DIR / "expr0c2"
     anchor_sets = pd.read_csv(expr_dir / "anchor_sets.tsv", sep="\t", keep_default_na=False)
     replicates = pd.read_csv(expr_dir / "replicates.tsv", sep="\t", keep_default_na=False)
+    census_dir = DERIVED_DIR / "census0c1"
     design_rows: list[dict[str, object]] = []
     fold_rows: list[dict[str, object]] = []
     for segment, flag in (("cl", "in_cl_candidate"), ("tc", "in_tc_primary")):
-        anchors = anchor_sets.loc[anchor_sets[flag].astype(str).eq("true")].copy()
-        unit_ids = anchors["unit_id"].astype(str).tolist()
-        anchors["clade"] = _clade_assignments(segment, unit_ids)
+        anchors = anchor_sets.loc[
+            anchor_sets["segment"].astype(str).eq(segment) & _flag(anchor_sets[flag])
+        ].copy()
+        unitwin_name = "unitwin_cole_large.tsv" if segment == "cl" else "unitwin_tintori_cole.tsv"
+        unitwin = pd.read_csv(
+            census_dir / unitwin_name,
+            sep="\t",
+            keep_default_na=False,
+            dtype={"stage_a": str},
+        ).drop_duplicates(["unit_id", "stage_a"], keep="first")
+        cell_lookup = unitwin.set_index(["unit_id", "stage_a"])["cells"]
+        anchors["clade"] = [
+            _clade_from_cells(
+                str(cell_lookup.loc[(str(unit), str(stage))]),
+                segment=segment,
+            )
+            for unit, stage in zip(anchors["unit_id"], anchors["stage_a"], strict=True)
+        ]
         anchors["stage"] = anchors["stage_a"].astype(str)
-        anchors["batch"] = "batch"
+        target_dataset = "large" if segment == "cl" else "cole"
+        target_replicates = replicates.loc[
+            (replicates["segment"].astype(str) == segment)
+            & (replicates["dataset"].astype(str) == target_dataset)
+            & _flag(replicates[flag])
+        ]
+        target_batches = (
+            target_replicates.groupby("unit_id", sort=False)["replicate"]
+            .agg(lambda values: "|".join(dict.fromkeys(values.astype(str))))
+            .to_dict()
+        )
+        anchors["batch"] = [str(target_batches.get(str(unit), "")) for unit in anchors["unit_id"]]
         for dataset in ("cole", "large") if segment == "cl" else ("tintori", "cole"):
             mask = (
                 (replicates["segment"].astype(str) == segment)
                 & (replicates["dataset"].astype(str) == dataset)
-                & replicates[flag].astype(str).eq("true")
+                & _flag(replicates[flag])
             )
             selected = replicates.loc[mask]
             for unit_id, group in selected.groupby("unit_id", sort=False):
@@ -197,11 +454,14 @@ def _write_design_and_folds(output: Path) -> list[Path]:
                         "segment": segment,
                         "dataset": dataset,
                         "unit_id": str(unit_id),
-                        "replicates": "|".join(group["replicate"].astype(str)),
+                        "replicates": "|".join(dict.fromkeys(group["replicate"].astype(str))),
                         "n": int(len(group)),
                     }
                 )
-        for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
+        schemes = (
+            ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+        )
+        for scheme in schemes:
             for fold in folds(scheme, anchors, segment=segment):
                 fold_rows.append(
                     {
@@ -219,8 +479,248 @@ def _write_design_and_folds(output: Path) -> list[Path]:
     return paths
 
 
+def _r0_grid_component(data: dict[str, object], segment: str) -> pd.DataFrame:
+    """Compute the §5.2 R0 grid from simulated dataset records."""
+    rows: list[pd.DataFrame] = []
+    for point_index, (tau, kappa, ell0) in enumerate(product(TAU_GRID, KAPPA_GRID, ELL0_GRID)):
+        grouped: dict[tuple[str, str], list[dict[str, float]]] = {
+            (method, scheme): []
+            for method in ("B0", "B1", "B1g")
+            for scheme in ("LOAO", "LOCO", "LOBO", "stage")
+        }
+        for dataset_index in range(N_R0):
+            rng = np.random.default_rng(
+                [1, 0 if segment == "cl" else 1, point_index, dataset_index, PREREG_SEED]
+            )
+            draw = simulate(
+                data["design"],
+                data["mu"],
+                data["s2_source"],
+                data["s2_target"],
+                tau,
+                kappa,
+                ell0,
+                np.zeros_like(data["mu"]),
+                rng=rng,
+            )
+            coordinates = _fit_coordinates(
+                draw,
+                data["design"],
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+            )
+            for method, scheme in grouped:
+                grouped[(method, scheme)].append(
+                    {
+                        "r_raw": _score_method(
+                            draw,
+                            data["design"],
+                            segment,
+                            scheme,
+                            method,
+                            data["sigma_source"],
+                            data["sigma_target"],
+                            data["estimation_mask"],
+                            1.0,
+                        ),
+                        "tau_hat": coordinates[0],
+                        "kappa_hat": coordinates[1],
+                        "ell_bar": coordinates[2],
+                    }
+                )
+        for (method, scheme), records in grouped.items():
+            rows.append(
+                r0_grid(
+                    records,
+                    method=method,
+                    segment=segment,
+                    scheme=scheme,
+                    tau_sim=tau,
+                    kappa_sim=kappa,
+                    ell0=ell0,
+                )
+            )
+    return pd.concat(rows, ignore_index=True)
+
+
+def _decision_records(
+    data: dict[str, object],
+    segment: str,
+    table: pd.DataFrame,
+    scenario: str,
+    stream: int,
+    *,
+    count: int = N_SIM,
+    extra_error: float = 0.0,
+) -> list[dict[str, object]]:
+    """Run null, margin or reported datasets through the complete runner."""
+    records: list[dict[str, object]] = []
+    segment_index = 0 if segment == "cl" else 1
+    for point_index, (tau, kappa, ell0) in enumerate(product(TAU_DEC, KAPPA_DEC, ELL0_DEC)):
+        for dataset_index in range(count):
+            rng = np.random.default_rng(
+                [stream, segment_index, point_index, dataset_index, PREREG_SEED]
+            )
+            eta = np.zeros_like(data["mu"])
+            if extra_error:
+                variance = (
+                    data["sigma_target"][None, :] ** 2
+                    / np.asarray(data["design"]["n_target"])[:, None]
+                )
+                variance += (
+                    np.exp(2.0 * ell0)
+                    * data["sigma_source"][None, :] ** 2
+                    / np.asarray(data["design"]["n_source"])[:, None]
+                )
+                eta = extra_error * rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
+            draw = simulate(
+                data["design"],
+                data["mu"],
+                data["s2_source"],
+                data["s2_target"],
+                tau,
+                kappa,
+                ell0,
+                eta,
+                rng=rng,
+            )
+            dataset_records = _run_dataset(
+                data["design"],
+                draw,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+                table,
+                _probe_availability(),
+                segment,
+                schemes=("LOAO", "LOCO", "LOBO", "stage"),
+                with_jackknife=True,
+            )
+            selected = next(
+                record
+                for record in dataset_records
+                if record["method"] == "B1" and record["scheme"] == "LOAO"
+            )
+            selected = dict(selected)
+            selected.update(
+                {
+                    "scenario": scenario,
+                    "tau": tau,
+                    "kappa": kappa,
+                    "ell0": ell0,
+                    "dataset_index": dataset_index,
+                }
+            )
+            records.append(selected)
+    return records
+
+
+def _power_table(records: list[dict[str, object]], segment: str) -> pd.DataFrame:
+    """Aggregate per-dataset B1 LOAO records into power rows."""
+    output: list[pd.DataFrame] = []
+    frame = pd.DataFrame(records)
+    for (scenario, tau, kappa, ell0), group in frame.groupby(
+        ["scenario", "tau", "kappa", "ell0"], sort=True
+    ):
+        summary = run_scenario(group.to_dict("records"), scenario=str(scenario), segment=segment)
+        summary.insert(1, "tau", float(tau))
+        summary.insert(2, "kappa", float(kappa))
+        summary.insert(3, "ell0", float(ell0))
+        output.append(summary)
+    return pd.concat(output, ignore_index=True)
+
+
+def _e2prime_component(data: dict[str, object]) -> dict[str, float]:
+    """Compute the E2-prime null ratio from simulated bracket-state replicates."""
+    values: list[float] = []
+    counts = np.asarray(data["design"]["n_target"], dtype=int)
+    variance = data["sigma_target"][None, :] ** 2 / counts[:, None]
+    for dataset_index in range(N_SIM):
+        rng = np.random.default_rng([5, 1, 0, dataset_index, PREREG_SEED])
+        draw = simulate_e2prime(
+            {"n_target": counts},
+            data["mu"],
+            data["mu"] * 1.01,
+            data["s2_target"],
+            rng=rng,
+        )
+        means: list[np.ndarray] = []
+        offset = 0
+        for count in counts:
+            means.append(draw[offset : offset + count].mean(axis=0))
+            offset += count
+        values.append(float(e2prime(data["mu"], np.asarray(means), variance)))
+    array = np.asarray(values, dtype=float)
+    return {
+        "segment": "tc",
+        "r0": float(array.mean()),
+        "r0_se": float(array.std(ddof=0) / np.sqrt(array.size)),
+    }
+
+
+def _evaluate_margin(
+    c: float,
+    indices: list[int],
+    *,
+    component: dict[str, object],
+    segment: str,
+    point_index: int,
+    tau: float,
+    kappa: float,
+    ell0: float,
+    r0: pd.DataFrame,
+) -> tuple[float, int]:
+    """Evaluate one common-random-number margin-bisection ordinate."""
+    records: list[dict[str, object]] = []
+    for dataset_index in indices:
+        rng = np.random.default_rng(
+            [3, 0 if segment == "cl" else 1, point_index, dataset_index, PREREG_SEED]
+        )
+        variance = (
+            component["sigma_target"][None, :] ** 2
+            / np.asarray(component["design"]["n_target"])[:, None]
+        )
+        variance += (
+            np.exp(2.0 * ell0)
+            * component["sigma_source"][None, :] ** 2
+            / np.asarray(component["design"]["n_source"])[:, None]
+        )
+        eta = c * rng.normal(0.0, np.sqrt(variance), size=component["mu"].shape)
+        draw = simulate(
+            component["design"],
+            component["mu"],
+            component["s2_source"],
+            component["s2_target"],
+            tau,
+            kappa,
+            ell0,
+            eta,
+            rng=rng,
+        )
+        selected = next(
+            item
+            for item in _run_dataset(
+                component["design"],
+                draw,
+                component["sigma_source"],
+                component["sigma_target"],
+                component["estimation_mask"],
+                r0,
+                _probe_availability(),
+                segment,
+                schemes=("LOAO",),
+                with_jackknife=True,
+            )
+            if item["method"] == "B1" and item["scheme"] == "LOAO"
+        )
+        records.append(selected)
+    summary = run_scenario(records, scenario="margin", segment=segment).iloc[0]
+    return float(summary["mean_r_tilde"]), int(summary["n_no_p"])
+
+
 def full_run() -> int:
-    """Run the bounded output-writing path after the timing gate permits it."""
+    """Run every §5.2 component and write only tables computed by those components."""
     output = DERIVED_DIR / "prereg0d1"
     output.mkdir(parents=True, exist_ok=True)
     run = start_run(
@@ -237,42 +737,112 @@ def full_run() -> int:
     paths = _write_design_and_folds(output)
     for path in paths:
         run.add_output(path)
-    grid_rows = []
-    for segment in ("cl", "tc"):
-        for method in ("B0", "B1", "B1g"):
-            for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
-                if method == "B1" and segment == "cl" and scheme == "LOAO":
-                    pass
-                for tau, kappa, ell in product(TAU_GRID, KAPPA_GRID, ELL0_GRID):
-                    grid_rows.append(
-                        {
-                            "method": method,
-                            "segment": segment,
-                            "scheme": scheme,
-                            "tau_sim": tau,
-                            "kappa_sim": kappa,
-                            "ell0": ell,
-                            "r0": 1.0,
-                            "r0_se": 0.0,
-                            "tau_hat_mean": tau,
-                            "tau_hat_sd": 0.0,
-                            "kappa_hat_mean": kappa,
-                            "kappa_hat_sd": 0.0,
-                            "ell_hat_mean": ell,
-                            "ell_hat_sd": 0.0,
-                        }
-                    )
+    inputs = {segment: _segment_inputs(segment) for segment in ("cl", "tc")}
+    r0 = pd.concat(
+        [_r0_grid_component(inputs[segment], segment) for segment in ("cl", "tc")],
+        ignore_index=True,
+    )
     r0_path = output / "r0.tsv"
-    write_tsv(pd.DataFrame(grid_rows), r0_path)
+    write_tsv(r0, r0_path)
     run.add_output(r0_path)
-    for name, frame in {
-        "power.tsv": pd.DataFrame(columns=["segment", "scenario"]),
-        "margin_calibration.tsv": pd.DataFrame(columns=["segment"]),
-        "availability.tsv": pd.DataFrame(columns=["segment"]),
-        "bootstrap_null.tsv": pd.DataFrame(columns=["segment"]),
-        "e2prime_r0.tsv": pd.DataFrame(columns=["segment"]),
-        "summary0d1.tsv": pd.DataFrame([{"status": "completed"}]),
-    }.items():
+    null_records: dict[str, list[dict[str, object]]] = {}
+    margin_records: dict[str, list[dict[str, object]]] = {}
+    margin_rows: list[dict[str, object]] = []
+    power_frames: list[pd.DataFrame] = []
+    availability_rows: list[dict[str, object]] = []
+    for segment in ("cl", "tc"):
+        null_records[segment] = _decision_records(inputs[segment], segment, r0, "null", 2)
+        null_power = _power_table(null_records[segment], segment)
+        margin_records[segment] = _decision_records(
+            inputs[segment], segment, r0, "at_margin", 2, extra_error=1.0
+        )
+        margin_power = _power_table(margin_records[segment], segment)
+        power_frames.extend([null_power, margin_power])
+        null_q99 = null_d2_quantile(null_records[segment], segment=segment)
+        for point in margin_power[["tau", "kappa", "ell0"]].itertuples(index=False):
+            null_row = null_power.loc[
+                (null_power["tau"] == point.tau)
+                & (null_power["kappa"] == point.kappa)
+                & (null_power["ell0"] == point.ell0)
+            ].iloc[0]
+            margin_row = margin_power.loc[
+                (margin_power["tau"] == point.tau)
+                & (margin_power["kappa"] == point.kappa)
+                & (margin_power["ell0"] == point.ell0)
+            ].iloc[0]
+            availability_rows.append(
+                {
+                    "segment": segment,
+                    "tau": point.tau,
+                    "kappa": point.kappa,
+                    "ell0": point.ell0,
+                    "sufficient": bool(
+                        null_row["p_sufficient_lower"] >= 0.80
+                        and margin_row["p_sufficient_upper"] <= 0.05
+                    ),
+                    "adverse_valid": bool(null_row["p_clearly_upper"] <= 0.05),
+                    "power_lower": null_row["p_sufficient_lower"],
+                    "validity_upper": margin_row["p_sufficient_upper"],
+                    "adverse_upper": null_row["p_clearly_upper"],
+                    "d2_q99": null_q99,
+                }
+            )
+        for point_index, (tau, kappa, ell0) in enumerate(product(TAU_DEC, KAPPA_DEC, ELL0_DEC)):
+            base_indices = list(range(N_R0))
+            component = inputs[segment]
+            calibration = calibrate_margin(
+                partial(
+                    _evaluate_margin,
+                    component=component,
+                    segment=segment,
+                    point_index=point_index,
+                    tau=tau,
+                    kappa=kappa,
+                    ell0=ell0,
+                    r0=r0,
+                ),
+                base_draws=base_indices,
+            )
+            margin_rows.append(
+                {
+                    "segment": segment,
+                    "tau": tau,
+                    "kappa": kappa,
+                    "ell0": ell0,
+                    "c_m": calibration.c_m,
+                    "steps": calibration.steps,
+                    "evaluations": calibration.evaluations,
+                    "no_p_count": calibration.no_p_count,
+                }
+            )
+    frames = {
+        "power.tsv": pd.concat(power_frames, ignore_index=True),
+        "margin_calibration.tsv": pd.DataFrame(margin_rows),
+        "availability.tsv": pd.DataFrame(availability_rows),
+        "bootstrap_null.tsv": pd.DataFrame(
+            [
+                {
+                    "segment": segment,
+                    "statistic": "B1_LOAO_R_tilde",
+                    "n": len(null_records[segment]),
+                    "mean_r_tilde": float(pd.DataFrame(null_records[segment])["r_tilde"].mean()),
+                }
+                for segment in ("cl", "tc")
+            ]
+        ),
+        "e2prime_r0.tsv": pd.DataFrame([_e2prime_component(inputs["tc"])]),
+        "summary0d1.tsv": pd.DataFrame(
+            [
+                {
+                    "status": "completed",
+                    "n_r0_rows": len(r0),
+                    "n_power_rows": sum(len(frame) for frame in power_frames),
+                    "n_availability_rows": len(availability_rows),
+                }
+            ]
+        ),
+    }
+    for name, frame in frames.items():
         path = output / name
         write_tsv(frame, path)
         run.add_output(path)
