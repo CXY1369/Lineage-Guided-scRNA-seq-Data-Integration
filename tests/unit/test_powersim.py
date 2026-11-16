@@ -186,7 +186,7 @@ def test_null_d2_quantile_uses_only_segment_null_records() -> None:
     """P34: availability's d² reference excludes at-margin records."""
     records = [
         {"segment": "cl", "scenario": "null", "d2": 1.0},
-        {"segment": "cl", "scenario": "null", "d2": 2.0},
+        {"segment": "cl", "scenario": "null", "d2": 2.0, "no_p": False},
         {"segment": "cl", "scenario": "at_margin", "d2": 100.0},
         {"segment": "tc", "scenario": "null", "d2": 1000.0},
     ]

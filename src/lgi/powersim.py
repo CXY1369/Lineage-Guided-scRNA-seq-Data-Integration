@@ -779,7 +779,7 @@ def null_d2_quantile(records: Sequence[Mapping[str, Any]], *, segment: str) -> f
     frame = pd.DataFrame(records)
     if "segment" not in frame.columns or "scenario" not in frame.columns:
         raise DataContractError("d2 records need segment and scenario columns")
-    no_p = frame.get("no_p", pd.Series(False, index=frame.index)).astype(bool)
+    no_p = frame.get("no_p", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
     values = pd.to_numeric(frame.get("d2", pd.Series(np.nan, index=frame.index)), errors="coerce")
     selected = values.loc[
         frame["segment"].astype(str).eq(str(segment))
