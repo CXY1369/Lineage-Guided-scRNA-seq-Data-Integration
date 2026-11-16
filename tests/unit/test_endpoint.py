@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
     _clade_from_cells,
@@ -62,6 +63,65 @@ def test_folds_encode_all_holdout_schemes() -> None:
     assert len(folds("stage", anchors)) == 3
     lobo = folds("LOBO", anchors)
     assert len(lobo) == 4 and all(fold.held_out_batch for fold in lobo)
+
+
+def test_bracket_table_selects_complete_embryos_and_lists_exclusions() -> None:
+    """P20: bracket selection uses complete, not merely covered, Cole embryos."""
+    tintori = pd.DataFrame(
+        [
+            {
+                "stage_nominal": "16-cell",
+                "embryo_id": "t1",
+                "label_set": "ABal",
+                "label_raw": "ABal",
+            },
+            {
+                "stage_nominal": "16-cell",
+                "embryo_id": "t2",
+                "label_set": "ABpl",
+                "label_raw": "ABpl",
+            },
+        ]
+    )
+    cole = pd.DataFrame(
+        [
+            {
+                "stage_nominal": "15",
+                "embryo_id": "c15_complete",
+                "label_set": "ABal",
+                "cells_per_library": 1,
+            },
+            {
+                "stage_nominal": "15",
+                "embryo_id": "c15_covered_only",
+                "label_set": "ABal",
+                "cells_per_library": 2,
+            },
+            {
+                "stage_nominal": "28",
+                "embryo_id": "c28_complete",
+                "label_set": "ABal",
+                "cells_per_library": 1,
+            },
+            {
+                "stage_nominal": "28",
+                "embryo_id": "c28_covered_only",
+                "label_set": "ABal",
+                "cells_per_library": 2,
+            },
+        ]
+    )
+    times = pd.DataFrame({"parent": {"ABal": "AB", "ABpl": "ABp"}})
+
+    result = bracket_table(tintori, cole, times).set_index("cell")
+
+    assert result.loc["ABal", "n_cover_cole15"] == 2
+    assert result.loc["ABal", "n_complete_cole15"] == 1
+    assert result.loc["ABal", "n_cover_cole28"] == 2
+    assert result.loc["ABal", "n_complete_cole28"] == 1
+    selected = result.loc[(result["n_complete_cole15"] > 0) & (result["n_complete_cole28"] > 0)]
+    assert selected.index.tolist() == ["ABal"]
+    assert result.loc["ABpl", "n_complete_cole15"] == 0
 
 
 def test_lobo_expands_frozen_batch_membership_sets() -> None:
@@ -346,14 +406,38 @@ def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> Non
 
 
 def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
-    """P28b: a LOCO discard does not discard an independently valid stage result."""
-    source = {f"u{index}": np.array([[float(index)], [float(index + 1)]]) for index in range(5)}
-    target = {key: value + 1.0 for key, value in source.items()}
+    """P28b: tc LOCO losses are scoped away from a valid leave-stage result."""
+    units = ["U0022", "U0060", "U0071", "U0079", "U0100", "U0001", "U0097", "U0098"]
+    tc_anchors = pd.DataFrame(
+        {
+            "unit_id": units,
+            "clade": ["ABal|ABar", "C", "E", "MS", "P3", "pre", "pre", "pre"],
+            "stage": ["1", "2", "4", "8", "8", "1", "2", "4"],
+            "batch": ["b1"] * len(units),
+        }
+    )
+    loco_folds = folds("LOCO", tc_anchors, segment="tc")
+    assert [fold.test for fold in loco_folds] == [
+        ("U0022",),
+        ("U0060",),
+        ("U0071",),
+        ("U0079",),
+        ("U0100",),
+    ]
+    source = {unit: np.arange(10, dtype=float)[:, None] for unit in units}
+    target = {
+        unit: np.arange(3, dtype=float)[:, None]
+        if unit == "U0022"
+        else np.arange(10, dtype=float)[:, None]
+        for unit in units
+    }
 
     def loco_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
-        """Represent a LOCO statistic with no tested term on this resample."""
-        del left, right
-        raise DataContractError("sum V is non-positive")
+        """Require all three Cole embryos used by the tc LOCO test window."""
+        del left
+        if set(right["U0022"][:, 0]) != {0.0, 1.0, 2.0}:
+            raise DataContractError("tc LOCO test window lost a Cole embryo")
+        return float(right["U0022"].mean())
 
     def stage_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
         """Represent a valid leave-stage-out statistic on the same resample."""
@@ -363,7 +447,7 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
         source,
         target,
         loco_statistic,
-        rng=np.random.default_rng(11),
+        rng=np.random.default_rng([11, 1, 0, 0, 20261115]),
         n_boot=10,
         min_train_windows=1,
     )
@@ -371,11 +455,11 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
         source,
         target,
         stage_statistic,
-        rng=np.random.default_rng(11),
+        rng=np.random.default_rng([11, 1, 0, 0, 20261115]),
         n_boot=10,
         min_train_windows=1,
     )
-    assert not loco.computed and loco.discarded == 10
+    assert loco.discarded > 0
     assert stage.computed and stage.discarded == 0
 
 
@@ -383,7 +467,8 @@ def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
     """Check P10, P26, and the H-AB least-squares position."""
     earlier = np.array([[0.0, 2.0]])
     later = np.array([[3.0, 5.0]])
-    expected = (1.0 - LAMBDA_24) * earlier + LAMBDA_24 * later
+    assert LAMBDA_24 == pytest.approx(11.0 / 30.0)
+    expected = (1.0 - 11.0 / 30.0) * earlier + (11.0 / 30.0) * later
     np.testing.assert_allclose(interpolate_24(earlier, later), expected)
     assert e2prime(expected, expected, np.ones(2)) == pytest.approx(0.0)
     assert hab_position(

@@ -100,7 +100,12 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
     ].copy()
     if anchor_rows.empty:
         raise ValueError(f"No frozen anchors for {segment!r}/{anchor_set!r}")
-    unitwin = _read_tsv(unitwin_path).drop_duplicates(["unit_id", "stage_a"], keep="first")
+    unitwin = pd.read_csv(
+        unitwin_path,
+        sep="\t",
+        keep_default_na=False,
+        dtype={"stage_a": str},
+    ).drop_duplicates(["unit_id", "stage_a"], keep="first")
     cells = unitwin.set_index(["unit_id", "stage_a"])["cells"].astype(str)
     anchor_rows["stage"] = anchor_rows["stage_a"].astype(str)
     anchor_rows["cells"] = [
@@ -177,7 +182,7 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
     estimation_mask = gene_rows[f"group_{segment}"].astype(str).eq("estimation").to_numpy()
     evaluation_mask = (
         gene_rows["eval_reason"].astype(str).str.contains("held_out")
-        & gene_rows[f"expressed_{segment}"].astype(str).eq("true")
+        & _flag(gene_rows[f"expressed_{segment}"])
     ).to_numpy()
     anchor_rows["batch"] = ["|".join(dict.fromkeys(labels)) for labels in target_labels]
     design = {
@@ -191,6 +196,14 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
     return {
         "design": design,
         "mu": np.asarray(source_means),
+        "source_arrays": [
+            source.loc[source["unit_id"].astype(str).eq(str(row.unit_id))][genes].to_numpy(float)
+            for row in anchor_rows.itertuples(index=False)
+        ],
+        "target_arrays": [
+            target.loc[target["unit_id"].astype(str).eq(str(row.unit_id))][genes].to_numpy(float)
+            for row in anchor_rows.itertuples(index=False)
+        ],
         "s2_source": np.asarray(source_variances),
         "s2_target": np.asarray(target_variances),
         "sigma_source": sigma_source,
