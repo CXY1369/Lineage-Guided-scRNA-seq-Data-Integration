@@ -26,10 +26,11 @@ import numpy as np
 import pandas as pd
 
 from lgi.b1 import founder_group
-from lgi.endpoint import _clade_from_cells, e2prime, folds
+from lgi.endpoint import _clade_from_cells, e2prime, folds, hierarchical_bootstrap
 from lgi.paths import DERIVED_DIR
 from lgi.powersim import (
     PREREG_SEED,
+    SimulationResult,
     _fit_coordinates,
     _run_dataset,
     _score_method,
@@ -294,6 +295,68 @@ def _grid_probe(data: dict[str, object], draw: object, segment: str, table: pd.D
     del table
 
 
+def _bootstrap_probe(
+    data: dict[str, object],
+    table: pd.DataFrame,
+    availability: pd.DataFrame,
+    segment: str,
+    *,
+    rng: np.random.Generator,
+    n_boot: int,
+) -> object:
+    """Run the real hierarchical bootstrap refit path for timing."""
+    units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
+    source = {unit: value for unit, value in zip(units, data["source_arrays"], strict=True)}
+    target = {unit: value for unit, value in zip(units, data["target_arrays"], strict=True)}
+
+    def statistic(source_draw: dict[str, np.ndarray], target_draw: dict[str, np.ndarray]) -> float:
+        design = dict(data["design"])
+        design["n_source"] = [source_draw[unit].shape[0] for unit in units]
+        design["n_target"] = [target_draw[unit].shape[0] for unit in units]
+        design["source_replicates"] = [
+            [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])] for unit in units
+        ]
+        design["target_replicates"] = [
+            [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])] for unit in units
+        ]
+        draw = SimulationResult(
+            [source_draw[unit] for unit in units],
+            [target_draw[unit] for unit in units],
+            np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
+            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
+            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
+            np.zeros(len(data["genes"])),
+            np.ones(len(data["genes"])),
+        )
+        record = next(
+            item
+            for item in _run_dataset(
+                design,
+                draw,
+                data["sigma_source"],
+                data["sigma_target"],
+                data["estimation_mask"],
+                table,
+                availability,
+                segment,
+                schemes=("LOAO",),
+            )
+            if item["method"] == "B1"
+        )
+        if not np.isfinite(record["r_tilde"]):
+            raise ValueError("bootstrap statistic is unavailable")
+        return float(record["r_tilde"])
+
+    return hierarchical_bootstrap(
+        source,
+        target,
+        statistic,
+        rng=rng,
+        n_boot=n_boot,
+        min_train_windows=3,
+    )
+
+
 def _time_component(stream: int, segment: int, probe_size: int) -> float:
     """Time the actual §5.2 component path on one frozen-design segment."""
     segment_name = "cl" if segment == 0 else "tc"
@@ -348,6 +411,15 @@ def _time_component(stream: int, segment: int, probe_size: int) -> float:
                 availability,
                 segment_name,
                 with_jackknife=False,
+            )
+        elif stream == 6:
+            _bootstrap_probe(
+                data,
+                table,
+                availability,
+                segment_name,
+                rng=rng,
+                n_boot=probe_size,
             )
         else:
             _run_dataset(

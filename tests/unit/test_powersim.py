@@ -17,6 +17,7 @@ from lgi.powersim import (
     simulate,
     simulate_e2prime,
 )
+from scripts.prereg0d1 import _bootstrap_probe
 
 
 def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
@@ -361,3 +362,67 @@ def test_timing_probe_counts_include_bisection_endpoints() -> None:
         "bootstrap": 40_000,
         "e2prime": 1_000,
     }
+
+
+def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
+    """FR3: the bootstrap probe calls the resample-and-refit path, not one fit."""
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3"],
+                "clade": ["ABal", "ABar", "C"],
+                "group": ["AB", "AB", "C"],
+                "stage": ["15", "28", "51"],
+                "batch": ["b1", "b2", "b3"],
+            }
+        ),
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+    }
+    rows = [
+        {
+            "method": "B1",
+            "segment": "cl",
+            "scheme": "LOAO",
+            "tau_sim": tau,
+            "kappa_sim": kappa,
+            "ell0": ell,
+            "r0": 1.0,
+            "tau_hat_mean": 0.0,
+            "kappa_hat_mean": 0.0,
+            "ell_hat_mean": 0.0,
+            "tau_hat_sd": 1.0,
+            "kappa_hat_sd": 1.0,
+            "ell_hat_sd": 1.0,
+        }
+        for tau in (0.0, 1.0)
+        for kappa in (0.0, 1.0)
+        for ell in (-1.0, 1.0)
+    ]
+    data = {
+        "design": design,
+        "source_arrays": [np.ones((2, 1)) * value for value in (1.0, 2.0, 3.0)],
+        "target_arrays": [np.ones((2, 1)) * value for value in (2.0, 3.0, 4.0)],
+        "sigma_source": np.array([0.1]),
+        "sigma_target": np.array([0.1]),
+        "estimation_mask": np.array([True]),
+        "genes": ["g1"],
+    }
+    result = _bootstrap_probe(
+        data,
+        pd.DataFrame(rows),
+        pd.DataFrame(
+            [
+                {"tau": tau, "kappa": kappa, "ell0": ell, "sufficient": True, "adverse_valid": True}
+                for tau in (0.0, 1.0)
+                for kappa in (0.0, 1.0)
+                for ell in (-1.0, 1.0)
+            ]
+        ),
+        "cl",
+        rng=np.random.default_rng(1),
+        n_boot=2,
+    )
+    assert result.n_boot == 2
