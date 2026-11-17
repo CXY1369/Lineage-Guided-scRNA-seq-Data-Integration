@@ -26,7 +26,7 @@ import numpy as np
 import pandas as pd
 
 from lgi.b1 import founder_group
-from lgi.endpoint import _clade_from_cells, e2prime, folds, hierarchical_bootstrap
+from lgi.endpoint import _clade_from_cells, _r0_lattice, e2prime, folds, hierarchical_bootstrap
 from lgi.errors import DataContractError
 from lgi.paths import DERIVED_DIR
 from lgi.powersim import (
@@ -372,6 +372,39 @@ def _run_component_dataset(
     )
 
 
+def _prepare_probe(segment: str) -> dict[str, object]:
+    """Build the probe's frozen-design table and all inverse lattices once."""
+    data = _segment_inputs(
+        segment,
+        anchor_set="candidate" if segment == "cl" else "primary",
+    )
+    table_started = time.perf_counter()
+    table = _synthetic_r0_lookup()
+    table_build_seconds = time.perf_counter() - table_started
+    schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else (
+        "LOAO",
+        "LOCO",
+        "stage",
+    )
+    lattice_keys = [
+        (method, segment, scheme)
+        for method in ("B0", "B1", "B1g")
+        for scheme in schemes
+    ]
+    lattice_started = time.perf_counter()
+    for method, lattice_segment, scheme in lattice_keys:
+        _r0_lattice(table, method, lattice_segment, scheme)
+    lattice_build_seconds = time.perf_counter() - lattice_started
+    return {
+        "data": data,
+        "table": table,
+        "availability": _probe_availability(),
+        "table_build_seconds": table_build_seconds,
+        "lattice_build_seconds": lattice_build_seconds,
+        "lattice_keys": lattice_keys,
+    }
+
+
 def _bootstrap_probe(
     data: dict[str, object],
     table: pd.DataFrame,
@@ -434,15 +467,18 @@ def _bootstrap_probe(
     )
 
 
-def _time_component(stream: int, segment: int, probe_size: int) -> float:
+def _time_component(
+    stream: int,
+    segment: int,
+    probe_size: int,
+    *,
+    prepared: dict[str, object],
+) -> float:
     """Time the actual §5.2 component path on one frozen-design segment."""
     segment_name = "cl" if segment == 0 else "tc"
-    data = _segment_inputs(
-        segment_name,
-        anchor_set="candidate" if segment_name == "cl" else "primary",
-    )
-    table = _synthetic_r0_lookup()
-    availability = _probe_availability()
+    data = prepared["data"]
+    table = prepared["table"]
+    availability = prepared["availability"]
     started = time.perf_counter()
     for index in range(probe_size):
         rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
@@ -534,18 +570,38 @@ def timing_probe() -> float:
         "bootstrap-null resample": 6,
         "E2-prime dataset": 5,
     }
-    projected_seconds = 0.0
+    preparations = {segment: _prepare_probe(segment) for segment in ("cl", "tc")}
+    one_time_seconds = sum(
+        float(preparation["table_build_seconds"])
+        + float(preparation["lattice_build_seconds"])
+        for preparation in preparations.values()
+    )
+    for segment, preparation in preparations.items():
+        print(
+            f"{segment} one-time table/lattice cost: "
+            f"{float(preparation['table_build_seconds']) + float(preparation['lattice_build_seconds']):.6f} s "
+            f"(table {float(preparation['table_build_seconds']):.6f} s, "
+            f"lattices {float(preparation['lattice_build_seconds']):.6f} s)"
+        )
+    projected_seconds = one_time_seconds
     for name, count in counts.items():
         probe_size = 20 if name == "bootstrap-null resample" else 5
-        probe_segment = 1 if name == "E2-prime dataset" else 0
-        measured = _time_component(streams[name], probe_segment, probe_size)
-        if name == "E2-prime dataset":
-            total_count = count
-        else:
-            total_count = count * 2
-        component_seconds = measured * total_count
-        projected_seconds += component_seconds
-        print(f"{name}: mean {measured:.6f} s x {total_count} = {component_seconds / 3600:.3f} h")
+        segments = ("tc",) if name == "E2-prime dataset" else ("cl", "tc")
+        per_segment_count = count if name == "E2-prime dataset" else count
+        for segment_name in segments:
+            segment_index = 0 if segment_name == "cl" else 1
+            measured = _time_component(
+                streams[name],
+                segment_index,
+                probe_size,
+                prepared=preparations[segment_name],
+            )
+            component_seconds = measured * per_segment_count
+            projected_seconds += component_seconds
+            print(
+                f"{name} [{segment_name}]: mean {measured:.6f} s x {per_segment_count} = "
+                f"{component_seconds / 3600:.3f} h"
+            )
     projected_hours = projected_seconds / 3600.0
     print(f"Projected total over both segments: {projected_hours:.3f} h")
     if projected_hours > 24.0:

@@ -17,7 +17,7 @@ from lgi.powersim import (
     simulate,
     simulate_e2prime,
 )
-from scripts.prereg0d1 import _bootstrap_probe, _run_component_dataset
+from scripts.prereg0d1 import _bootstrap_probe, _prepare_probe, _run_component_dataset
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(
@@ -51,6 +51,34 @@ def test_component_dataset_scopes_request_specified_methods_and_schemes(
         (("B1",), ("LOAO",), False),
         (("B1",), ("LOAO",), True),
         (("B1", "B1g"), ("LOAO",), False),
+    ]
+
+
+def test_timing_probe_prepares_one_table_and_lattice_per_lookup_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-3: probe setup builds one shared table and one cached lattice per key."""
+    monkeypatch.setattr(
+        "scripts.prereg0d1._segment_inputs",
+        lambda segment, *, anchor_set: {"segment": segment, "anchor_set": anchor_set},
+    )
+    prepared = _prepare_probe("cl")
+    assert prepared["data"] == {"segment": "cl", "anchor_set": "candidate"}
+    assert prepared["table_build_seconds"] >= 0.0
+    assert prepared["lattice_build_seconds"] >= 0.0
+    assert prepared["lattice_keys"] == [
+        ("B0", "cl", "LOAO"),
+        ("B0", "cl", "LOCO"),
+        ("B0", "cl", "LOBO"),
+        ("B0", "cl", "stage"),
+        ("B1", "cl", "LOAO"),
+        ("B1", "cl", "LOCO"),
+        ("B1", "cl", "LOBO"),
+        ("B1", "cl", "stage"),
+        ("B1g", "cl", "LOAO"),
+        ("B1g", "cl", "LOCO"),
+        ("B1g", "cl", "LOBO"),
+        ("B1g", "cl", "stage"),
     ]
 
 
