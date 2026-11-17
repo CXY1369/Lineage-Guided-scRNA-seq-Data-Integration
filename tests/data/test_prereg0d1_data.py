@@ -8,7 +8,7 @@ import pytest
 
 from lgi.paths import DERIVED_DIR
 from scripts.phase1_d7 import _rebuild_lobo_eligibility
-from scripts.prereg0d1 import _write_design_and_folds
+from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
 
 def _bool(values: pd.Series) -> pd.Series:
@@ -43,6 +43,23 @@ def test_p14_design_matches_the_frozen_0c2_windows() -> None:
             == n_target
         )
         assert subset.groupby(["dataset", "unit_id"])["replicate"].nunique().min() >= 2
+
+
+@pytest.mark.data
+def test_fr2_1_segment_inputs_require_matching_anchor_sets() -> None:
+    """FR2-1: the simulation inputs use candidate/primary windows and matching sigma."""
+    cl = _segment_inputs("cl", anchor_set="candidate")
+    tc = _segment_inputs("tc", anchor_set="primary")
+    cl_anchors = cl["anchors"]
+    tc_anchors = tc["anchors"]
+    assert len(cl_anchors) == 11
+    assert len({label for row in cl["design"]["source_replicates"] for label in row}) == 12
+    assert len({label for row in cl["design"]["target_replicates"] for label in row}) == 5
+    assert len(tc_anchors) == 8
+    assert len({label for row in tc["design"]["source_replicates"] for label in row}) == 15
+    assert len({label for row in tc["design"]["target_replicates"] for label in row}) == 10
+    with pytest.raises(TypeError):
+        _segment_inputs("cl")
 
 
 @pytest.mark.data

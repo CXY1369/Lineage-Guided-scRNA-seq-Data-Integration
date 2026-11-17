@@ -27,6 +27,7 @@ import pandas as pd
 
 from lgi.b1 import founder_group
 from lgi.endpoint import _clade_from_cells, e2prime, folds, hierarchical_bootstrap
+from lgi.errors import DataContractError
 from lgi.paths import DERIVED_DIR
 from lgi.powersim import (
     PREREG_SEED,
@@ -74,7 +75,7 @@ def _truth_group(cells: str) -> str:
     return next(iter(groups))
 
 
-def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, object]:
+def _segment_inputs(segment: str, *, anchor_set: str) -> dict[str, object]:
     """Load one segment's observed means, variances, sigma and fold metadata."""
     expr_dir = DERIVED_DIR / "expr0c2"
     census_dir = DERIVED_DIR / "census0c1"
@@ -82,24 +83,31 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
     groups = _read_tsv(expr_dir / "gene_groups.tsv")
     ceiling = _read_tsv(expr_dir / "noise_ceiling.tsv")
     if segment == "cl":
+        if anchor_set not in {"candidate", "with_sensitivity"}:
+            raise DataContractError(
+                f"anchor_set {anchor_set!r} is invalid for cl; expected candidate or "
+                "with_sensitivity"
+            )
         flag = "in_cl_candidate" if anchor_set == "candidate" else "in_cl_with_sensitivity"
         source_name, target_name = "cole", "large"
         source_path = expr_dir / "pseudobulk_cl_cole.tsv"
         target_path = expr_dir / "pseudobulk_cl_large.tsv"
         unitwin_path = census_dir / "unitwin_cole_large.tsv"
     elif segment == "tc":
+        if anchor_set != "primary":
+            raise DataContractError("anchor_set for tc must be primary")
         flag = "in_tc_primary"
         source_name, target_name = "tintori", "cole"
         source_path = expr_dir / "pseudobulk_tc_tintori.tsv"
         target_path = expr_dir / "pseudobulk_tc_cole.tsv"
         unitwin_path = census_dir / "unitwin_tintori_cole.tsv"
     else:
-        raise ValueError(f"Unknown segment {segment!r}")
+        raise DataContractError(f"Unknown segment {segment!r}")
     anchor_rows = anchors.loc[
         anchors["segment"].astype(str).eq(segment) & _flag(anchors[flag])
     ].copy()
     if anchor_rows.empty:
-        raise ValueError(f"No frozen anchors for {segment!r}/{anchor_set!r}")
+        raise DataContractError(f"No frozen anchors for {segment!r}/{anchor_set!r}")
     unitwin = pd.read_csv(
         unitwin_path,
         sep="\t",
@@ -122,7 +130,7 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
     genes = [str(value) for value in groups.loc[expressed, "wbgene"]]
     genes = [gene for gene in genes if gene in source.columns and gene in target.columns]
     if not genes:
-        raise ValueError(f"No common expressed genes for segment {segment!r}")
+        raise DataContractError(f"No common expressed genes for segment {segment!r}")
     source_means: list[np.ndarray] = []
     target_means: list[np.ndarray] = []
     source_variances: list[np.ndarray] = []
@@ -133,7 +141,7 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
         source_rows = source.loc[source["unit_id"].astype(str).eq(str(row.unit_id))]
         target_rows = target.loc[target["unit_id"].astype(str).eq(str(row.unit_id))]
         if source_rows.empty or target_rows.empty:
-            raise ValueError(f"Missing pseudobulk rows for {segment}/{row.unit_id}")
+            raise DataContractError(f"Missing pseudobulk rows for {segment}/{row.unit_id}")
         source_values = source_rows[genes].to_numpy(float)
         target_values = target_rows[genes].to_numpy(float)
         source_means.append(source_values.mean(axis=0))
@@ -177,7 +185,7 @@ def _segment_inputs(segment: str, anchor_set: str = "primary") -> dict[str, obje
         .to_numpy(float)
     )
     if not np.isfinite(sigma_source).all() or not np.isfinite(sigma_target).all():
-        raise ValueError(f"Frozen sigma is incomplete for segment {segment!r}")
+        raise DataContractError(f"Frozen sigma is incomplete for segment {segment!r}")
     gene_rows = groups.set_index("wbgene").reindex(genes)
     estimation_mask = gene_rows[f"group_{segment}"].astype(str).eq("estimation").to_numpy()
     evaluation_mask = (
@@ -373,7 +381,10 @@ def _bootstrap_probe(
 def _time_component(stream: int, segment: int, probe_size: int) -> float:
     """Time the actual §5.2 component path on one frozen-design segment."""
     segment_name = "cl" if segment == 0 else "tc"
-    data = _segment_inputs(segment_name)
+    data = _segment_inputs(
+        segment_name,
+        anchor_set="candidate" if segment_name == "cl" else "primary",
+    )
     table = _synthetic_r0_lookup()
     availability = _probe_availability()
     started = time.perf_counter()
@@ -822,7 +833,13 @@ def full_run() -> int:
     paths = _write_design_and_folds(output)
     for path in paths:
         run.add_output(path)
-    inputs = {segment: _segment_inputs(segment) for segment in ("cl", "tc")}
+    inputs = {
+        segment: _segment_inputs(
+            segment,
+            anchor_set="candidate" if segment == "cl" else "primary",
+        )
+        for segment in ("cl", "tc")
+    }
     r0 = pd.concat(
         [_r0_grid_component(inputs[segment], segment) for segment in ("cl", "tc")],
         ignore_index=True,
