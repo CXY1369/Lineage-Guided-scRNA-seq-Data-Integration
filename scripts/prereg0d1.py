@@ -986,7 +986,9 @@ def _parallel_decision_component(
             "availability": availability,
         },
     )
-    return _power_table(results, segment)
+    output = _power_table(results, segment)
+    output.attrs["records"] = results
+    return output
 
 
 def _parallel_margin_evaluate(
@@ -1757,7 +1759,9 @@ def _decision_component(
         margin_c=margin_c,
         availability=availability,
     )
-    return _power_table(records, segment)
+    output = _power_table(records, segment)
+    output.attrs["records"] = records
+    return output
 
 
 def _reported_records(
@@ -2135,6 +2139,9 @@ def _full_run_components(
             )
         null_frames.append(null_power)
         margin_frames.append(margin_power)
+        d2_q99 = _powersim.null_d2_quantile(
+            null_power.attrs.get("records", []), segment=segment
+        )
         if {"tau", "kappa", "ell0"}.issubset(null_power.columns):
             for point in points:
                 tau, kappa, ell0 = point
@@ -2164,7 +2171,7 @@ def _full_run_components(
                         "adverse_upper": null_row["p_clearly_upper"],
                         "power_min": POWER_MIN,
                         "validity_max": VALIDITY_MAX,
-                        "d2_q99": null_row["d2_q99"],
+                        "d2_q99": d2_q99,
                     }
                 )
     for segment in segments:

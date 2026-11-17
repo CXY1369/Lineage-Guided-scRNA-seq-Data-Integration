@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from lgi.paths import DERIVED_DIR
+from lgi.powersim import null_d2_quantile
 from scripts.phase1_d7 import _rebuild_lobo_eligibility
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
@@ -149,7 +150,7 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
         pytest.skip(
             "Full prereg0d1 run was not started after the timing projection exceeded 24 hours"
         )
-    r0 = pd.read_csv(output / "r0.tsv", sep="\t")
+    r0 = pd.read_csv(output / "r0.tsv", sep="\t", keep_default_na=False)
     assert np.isfinite(
         r0[
             [
@@ -170,8 +171,8 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
     assert set(sensitivity["method"]) == {"B1"}
     assert set(sensitivity["segment"]) == {"cl"}
     assert set(sensitivity["scheme"]) == {"LOAO"}
-    power = pd.read_csv(output / "power.tsv", sep="\t")
-    availability = pd.read_csv(output / "availability.tsv", sep="\t")
+    power = pd.read_csv(output / "power.tsv", sep="\t", keep_default_na=False)
+    availability = pd.read_csv(output / "availability.tsv", sep="\t", keep_default_na=False)
     assert {"d2_median", "d2_q99", "n_no_p"}.issubset(power.columns)
     assert {"sufficient", "adverse_valid"}.issubset(availability.columns)
     assert power.groupby("segment").size().to_dict() == {"cl": 81, "tc": 81}
@@ -179,9 +180,12 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
     for segment, cells in availability.groupby("segment", sort=False):
         null = power[(power["segment"] == segment) & (power["scenario"] == "null")]
         margin = power[(power["segment"] == segment) & (power["scenario"] == "at_margin")]
+        assert len(null) == 36
+        assert len(margin) == 36
+        assert availability.loc[availability.segment == segment, "d2_q99"].nunique() == 1
         merged = cells.merge(
-            null[["tau", "kappa", "ell0", "p_sufficient_lower", "p_clearly_upper", "d2_q99"]],
-            on=["tau", "kappa", "ell0", "d2_q99"],
+            null[["tau", "kappa", "ell0", "p_sufficient_lower", "p_clearly_upper"]],
+            on=["tau", "kappa", "ell0"],
             validate="one_to_one",
         ).merge(
             margin[["tau", "kappa", "ell0", "p_sufficient_upper"]],
