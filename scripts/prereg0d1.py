@@ -1238,6 +1238,27 @@ def _bootstrap_probe(
     )
 
 
+def _probe_mean_time(elapsed: float, component: str, probe_size: int) -> float:
+    """Convert a probe batch duration to the component's reported unit."""
+    repetitions = probe_size * probe_size if component == "bootstrap_null" else probe_size
+    return float(elapsed) / float(repetitions)
+
+
+def _probe_projection_seconds(
+    parent_one_time: float,
+    parallel_one_time: float,
+    serial_seconds: Sequence[float],
+    speedups: Sequence[float],
+) -> float:
+    """Add the disjoint probe setup and speedup-adjusted component terms."""
+    if len(serial_seconds) != len(speedups) or any(float(value) <= 0 for value in speedups):
+        raise DataContractError("probe projection terms are not aligned and positive")
+    return float(parent_one_time) + float(parallel_one_time) + sum(
+        float(seconds) / float(speedup)
+        for seconds, speedup in zip(serial_seconds, speedups, strict=True)
+    )
+
+
 def _time_component(
     stream: int,
     segment: int,
@@ -1314,7 +1335,11 @@ def _time_component(
                 segment_name,
                 with_jackknife=False,
             )
-    return (time.perf_counter() - started) / float(probe_size)
+    return _probe_mean_time(
+        time.perf_counter() - started,
+        "bootstrap_null" if stream == 6 else "dataset",
+        probe_size,
+    )
 
 
 def timing_probe() -> float:
@@ -1341,7 +1366,8 @@ def timing_probe() -> float:
         float(preparation["table_build_seconds"]) for preparation in preparations.values()
     )
     parallel_one_time = 0.0
-    projected_seconds = parent_one_time
+    serial_terms: list[float] = []
+    speedup_terms: list[float] = []
     for segment in ("cl", "tc"):
         preparation = preparations[segment]
         context = _probe_worker_context(preparation)
@@ -1386,7 +1412,8 @@ def timing_probe() -> float:
                 _pool_results(executor, tasks)
                 parallel_batch = time.perf_counter() - parallel_started
                 speedup = serial_batch / parallel_batch if parallel_batch > 0 else 1.0
-                projected_seconds += serial_seconds / speedup
+                serial_terms.append(serial_seconds)
+                speedup_terms.append(speedup)
                 print(
                     f"{name} [{segment}]: mean {measured:.6f} s x {count} = "
                     f"{serial_seconds / 3600:.3f} h; pool speedup {speedup:.3f}; "
@@ -1394,7 +1421,14 @@ def timing_probe() -> float:
                 )
     print(f"Parent one-time cost: {parent_one_time:.6f} s")
     print(f"Parallel one-time cost: {parallel_one_time:.6f} s")
+    component_projection = sum(
+        seconds / speedup for seconds, speedup in zip(serial_terms, speedup_terms, strict=True)
+    )
+    print(f"Serial/speedup component total: {component_projection:.6f} s")
     print("Projection terms: parent + parallel + serial/speedup")
+    projected_seconds = _probe_projection_seconds(
+        parent_one_time, parallel_one_time, serial_terms, speedup_terms
+    )
     projected_hours = projected_seconds / 3600.0
     print(f"Projected total over both segments: {projected_hours:.3f} h")
     if projected_hours > 24.0:

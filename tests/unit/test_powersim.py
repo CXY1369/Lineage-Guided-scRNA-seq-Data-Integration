@@ -30,6 +30,8 @@ from scripts.prereg0d1 import (
     _parallel_decision_component,
     _parallel_margin_evaluate,
     _power_table,
+    _probe_mean_time,
+    _probe_projection_seconds,
     _prepare_probe,
     _probe_worker_context,
     _r0_grid_component,
@@ -89,6 +91,13 @@ def test_e2prime_dataset_reads_ea_states_and_fits_primary_tc_windows(
     assert np.isfinite(value)
     assert read_calls == [(3, 4, 4)]
     assert fit_calls == [((2, 2), (2, 2))]
+
+
+def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units() -> None:
+    """P32: projection terms add disjoint setup and bootstrap time is per resample."""
+    assert _probe_mean_time(40.0, "bootstrap_null", 20) == pytest.approx(0.1)
+    assert _probe_mean_time(15.0, "decision", 5) == pytest.approx(3.0)
+    assert _probe_projection_seconds(2.0, 3.0, (10.0, 20.0), (2.0, 4.0)) == pytest.approx(15.0)
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(
