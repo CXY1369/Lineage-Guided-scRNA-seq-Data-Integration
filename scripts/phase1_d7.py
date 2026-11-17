@@ -135,6 +135,16 @@ def _lobo_refit(
     exclude_batches: Sequence[str] = (),
 ) -> dict[str, object]:
     """Run the six-step LOBO timing and eligibility refit for one unit-window."""
+    if (
+        "dataset" not in intervals_cole
+        or not intervals_cole["dataset"].astype(str).eq("cole").all()
+    ):
+        raise DataContractError("LOBO intervals_cole must be labelled dataset=cole")
+    if (
+        "dataset" not in intervals_large_a
+        or not intervals_large_a["dataset"].astype(str).eq("large").all()
+    ):
+        raise DataContractError("LOBO intervals_large_a must be labelled dataset=large")
     band = timing.large_time_band(obs_large, times, exclude_batches=tuple(exclude_batches))
     intervals_large_b = timing.member_intervals(
         obs_large,

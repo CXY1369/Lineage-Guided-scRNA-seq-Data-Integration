@@ -424,6 +424,73 @@ def test_shared_effect_keeps_window_variance_and_creates_stage_correlation() -> 
     assert np.corrcoef(first, second)[0, 1] == pytest.approx(0.25, abs=0.03)
 
 
+def test_lobo_with_fewer_than_three_training_windows_is_not_computed() -> None:
+    """P28b: a LOBO fold with fewer than three training windows has no pooled statistic."""
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3"],
+                "clade": ["ABal", "ABar", "C"],
+                "group": ["AB", "AB", "C"],
+                "stage": ["15", "28", "51"],
+                "batch": ["b1", "b2", "b3"],
+            }
+        ),
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+        "evaluation_mask": np.array([True]),
+    }
+    draw = simulate(
+        design,
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        0.0,
+        0.0,
+        0.0,
+        None,
+        rng=np.random.default_rng(22),
+    )
+    r0 = pd.DataFrame(
+        [
+            {
+                "method": "B1",
+                "segment": "cl",
+                "scheme": "LOBO",
+                "tau_sim": 0.0,
+                "kappa_sim": 0.0,
+                "ell0": 0.0,
+                "r0": 1.0,
+                "tau_hat_mean": 0.0,
+                "kappa_hat_mean": 0.0,
+                "ell_hat_mean": 0.0,
+                "tau_hat_sd": 1.0,
+                "kappa_hat_sd": 1.0,
+                "ell_hat_sd": 1.0,
+            }
+        ]
+    )
+    result = _run_dataset(
+        design,
+        draw,
+        np.ones(1),
+        np.ones(1),
+        np.ones(1, dtype=bool),
+        r0,
+        pd.DataFrame(
+            [{"tau": 0.0, "kappa": 0.0, "ell0": 0.0, "sufficient": True, "adverse_valid": True}]
+        ),
+        "cl",
+        schemes=("LOBO",),
+        methods=("B1",),
+    )
+    assert len(result) == 1
+    assert result[0]["reason"] == "no_test_term"
+    assert np.isnan(result[0]["r_tilde"])
+
+
 def test_simulate_e2prime_uses_the_fixed_interpolation_truth() -> None:
     """Check P26's zero-noise Tintori interpolation draw."""
     design = {"n_target": [2]}

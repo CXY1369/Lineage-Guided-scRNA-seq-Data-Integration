@@ -250,8 +250,8 @@ def test_decile_priors_and_borrowed_map_use_estimation_levels() -> None:
 
 def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
     """Check P20/P24's centered bracket offset and shared-cluster deletion variance."""
-    interpolated = np.array([[2.0, 4.0], [3.0, 5.0]])
-    tintori = np.array([[1.0, 2.0], [1.0, 2.0]])
+    interpolated = np.array([[2.0, 4.0], [4.0, 6.0], [6.0, 8.0]])
+    tintori = np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
     result = bracket_offset(
         interpolated,
         tintori,
@@ -259,10 +259,12 @@ def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
         np.zeros(10),
         np.array([1, 1]),
         np.array([True, True]),
-        cluster_ids=np.array(["shared", "other"]),
+        cluster_ids=np.array(["shared", "shared", "other"]),
     )
-    np.testing.assert_allclose(result.gamma_hat, np.array([1.5, 2.5]))
-    np.testing.assert_allclose(result.variance, np.array([0.25, 0.25]))
+    np.testing.assert_allclose(result.gamma_hat, np.array([3.0, 4.0]))
+    np.testing.assert_allclose(result.variance, np.array([2.25, 2.25]))
+    independent_row_variance = np.array([4.0 / 3.0, 4.0 / 3.0])
+    assert np.all(result.variance > independent_row_variance)
     assert result.tau2_br == pytest.approx(0.0)
 
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import norm
 
 from lgi.census import bracket_table
 from lgi.endpoint import (
@@ -152,9 +153,22 @@ def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
 
     def fake_intervals(*args: object, **kwargs: object) -> pd.DataFrame:
         calls.append(("intervals", kwargs.get("rule"), kwargs.get("band")))
-        return pd.DataFrame({"dataset": ["large"], "large_time": [1.0], "l": [0.0], "u": [2.0]})
+        return pd.DataFrame(
+            {
+                "dataset": ["large"],
+                "rule": ["large_band"],
+                "large_time": [1.0],
+                "l": [0.0],
+                "u": [2.0],
+            }
+        )
 
     def fake_eligibility(*args: object, **kwargs: object) -> pd.DataFrame:
+        assert set(args[2]["dataset"].astype(str)) == {"cole"}
+        assert set(args[3]["dataset"].astype(str)) == {"large"}
+        assert {"large_lifespan", "large_band"}.issubset(
+            set(args[3].get("rule", pd.Series(dtype=str)).astype(str))
+        )
         calls.append(("eligibility", args[2], args[3], kwargs["rule"]))
         return pd.DataFrame([{"obs_id": "o1", "batch": "b1", "large_time": 1.0, "eligible": True}])
 
@@ -167,13 +181,23 @@ def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
         times=pd.DataFrame(),
         spread=pd.DataFrame(),
         intervals_cole=pd.DataFrame({"dataset": ["cole"]}),
-        intervals_large_a=pd.DataFrame({"dataset": ["large"]}),
+        intervals_large_a=pd.DataFrame({"dataset": ["large"], "rule": ["large_lifespan"]}),
         exclude_batches=("b1",),
     )
     assert result["test_obs_ids"] == ("o1",)
     assert result["train_obs_ids"] == ()
     assert calls[0] == ("band", ("b1",))
     assert calls[-1][2] is not None
+    with pytest.raises(DataContractError, match="dataset"):
+        _lobo_refit(
+            window="window",
+            obs_large=pd.DataFrame(),
+            times=pd.DataFrame(),
+            spread=pd.DataFrame(),
+            intervals_cole=pd.DataFrame({"dataset": ["large"]}),
+            intervals_large_a=pd.DataFrame({"dataset": ["cole"], "rule": ["large_lifespan"]}),
+            exclude_batches=("b1",),
+        )
 
 
 def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:
@@ -350,6 +374,10 @@ def test_category_and_phase3_boundaries() -> None:
     assert choice.primary == "B1g"
     assert choice.benchmark == "first"
     assert phase3_choice(contrast, [], [], alpha=0.05).primary == "B1g"
+
+    twelve = [{"name": f"b{index}", "lo": -0.2, "hi": -0.01} for index in range(12)]
+    bonferroni = phase3_choice(contrast, twelve, [float(index) for index in range(12)])
+    assert bonferroni.z_m == pytest.approx(norm.ppf(1.0 - 0.05 / 12))
 
 
 def test_jackknife_applies_the_cluster_factor() -> None:
