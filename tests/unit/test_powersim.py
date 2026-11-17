@@ -17,7 +17,12 @@ from lgi.powersim import (
     simulate,
     simulate_e2prime,
 )
-from scripts.prereg0d1 import _bootstrap_probe, _prepare_probe, _run_component_dataset
+from scripts.prereg0d1 import (
+    _bootstrap_probe,
+    _full_run_components,
+    _prepare_probe,
+    _run_component_dataset,
+)
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(
@@ -80,6 +85,100 @@ def test_timing_probe_prepares_one_table_and_lattice_per_lookup_key(
         ("B1g", "cl", "LOBO"),
         ("B1g", "cl", "stage"),
     ]
+
+
+def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-4/P17: reduced script orchestration is ordered and schema-complete."""
+    order: list[str] = []
+    margin_c = 0.375
+
+    def r0(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record the R0-grid component."""
+        del args, kwargs
+        order.append("r0")
+        return pd.DataFrame({"method": ["B1"], "segment": ["cl"], "r0": [1.0]})
+
+    def calibration(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record margin calibration and return one calibrated point."""
+        del kwargs
+        order.append("calibration")
+        return pd.DataFrame({"segment": [args[1]], "tau": [0.0], "kappa": [0.0], "ell0": [0.0], "c_m": [margin_c]})
+
+    def decision(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record decision scenarios and check the margin scale."""
+        del args
+        scenario = str(kwargs["scenario"])
+        order.append(scenario)
+        if scenario == "at_margin":
+            assert kwargs["margin_c"][(0.0, 0.0, 0.0)] == margin_c
+        return pd.DataFrame({"segment": ["cl"], "scenario": [scenario]})
+
+    def reported(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record reported scenarios."""
+        del args, kwargs
+        order.append("reported")
+        return pd.DataFrame({"segment": ["cl"], "scenario": ["reported"]})
+
+    def bootstrap(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record the bootstrap-null check."""
+        del args, kwargs
+        order.append("bootstrap")
+        return pd.DataFrame({"segment": ["cl"], "statistic": ["R_tilde"], "mean_lo": [0.9], "mean_hi": [1.1], "coverage": [1.0]})
+
+    def e2prime(*args: object, **kwargs: object) -> pd.DataFrame:
+        """Record the E2-prime component."""
+        del args, kwargs
+        order.append("e2prime")
+        return pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.1]})
+
+    monkeypatch.setattr("scripts.prereg0d1._r0_grid_component", r0)
+    monkeypatch.setattr("scripts.prereg0d1._calibration_component", calibration)
+    monkeypatch.setattr("scripts.prereg0d1._decision_component", decision)
+    monkeypatch.setattr("scripts.prereg0d1._reported_component", reported)
+    monkeypatch.setattr("scripts.prereg0d1._bootstrap_null_component", bootstrap)
+    monkeypatch.setattr("scripts.prereg0d1._e2prime_component", e2prime)
+    result = _full_run_components(
+        {"cl": object(), "tc": object()},
+        segments=("cl", "tc"),
+        grid_points=((0.0, 0.0, 0.0),),
+        decision_points=((0.0, 0.0, 0.0),),
+        n_r0=5,
+        n_sim=5,
+        n_boot_sim=5,
+    )
+    assert order == [
+        "r0",
+        "r0",
+        "calibration",
+        "calibration",
+        "null",
+        "at_margin",
+        "null",
+        "at_margin",
+        "reported",
+        "reported",
+        "bootstrap",
+        "bootstrap",
+        "e2prime",
+    ]
+    assert set(result) == {
+        "r0.tsv",
+        "power.tsv",
+        "margin_calibration.tsv",
+        "availability.tsv",
+        "bootstrap_null.tsv",
+        "e2prime_r0.tsv",
+        "summary0d1.tsv",
+    }
+    assert {"method", "segment", "r0"}.issubset(result["r0.tsv"].columns)
+    assert {"scenario", "segment"}.issubset(result["power.tsv"].columns)
+    assert {"c_m", "segment"}.issubset(result["margin_calibration.tsv"].columns)
+    assert {"sufficient", "adverse_valid"}.issubset(result["availability.tsv"].columns)
+    assert {"mean_lo", "mean_hi", "coverage"}.issubset(result["bootstrap_null.tsv"].columns)
+    assert {"r0", "r0_se"}.issubset(result["e2prime_r0.tsv"].columns)
+    assert result["summary0d1.tsv"].loc[0, "status"] == "completed"
 
 
 def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
