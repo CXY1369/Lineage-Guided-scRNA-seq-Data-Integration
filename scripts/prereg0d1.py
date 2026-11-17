@@ -316,6 +316,62 @@ def _grid_probe(data: dict[str, object], draw: object, segment: str, table: pd.D
     del table
 
 
+def _run_component_dataset(
+    component: str,
+    *,
+    design: dict[str, object],
+    draw: SimulationResult,
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+    r0_table: pd.DataFrame,
+    availability: pd.DataFrame,
+    segment: str,
+) -> list[dict[str, object]]:
+    """Run one simulated dataset under a §5.2 component's exact scope.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §5.2. The component scope is centralized so the timed,
+    simulated, and parallel paths cannot silently request different methods or folds.
+    """
+    if component == "r0_grid":
+        methods = ("B0", "B1", "B1g")
+        schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else (
+            "LOAO",
+            "LOCO",
+            "stage",
+        )
+        with_jackknife = False
+    elif component in {"decision", "reported"}:
+        methods = ("B1",)
+        schemes = ("LOAO",)
+        with_jackknife = True
+    elif component == "margin":
+        methods = ("B1",)
+        schemes = ("LOAO",)
+        with_jackknife = False
+    elif component == "bootstrap_null":
+        methods = ("B1", "B1g")
+        schemes = ("LOAO",)
+        with_jackknife = False
+    else:
+        raise DataContractError(f"Unknown preregistration component {component!r}")
+    return _run_dataset(
+        design,
+        draw,
+        sigma_source,
+        sigma_target,
+        estimation_mask,
+        r0_table,
+        availability,
+        segment,
+        schemes=schemes,
+        methods=methods,
+        with_jackknife=with_jackknife,
+    )
+
+
 def _bootstrap_probe(
     data: dict[str, object],
     table: pd.DataFrame,
@@ -413,28 +469,28 @@ def _time_component(stream: int, segment: int, probe_size: int) -> float:
         if stream == 1:
             _grid_probe(data, draw, segment_name, table)
         elif stream in {2, 4}:
-            _run_dataset(
-                data["design"],
-                draw,
-                data["sigma_source"],
-                data["sigma_target"],
-                data["estimation_mask"],
-                table,
-                availability,
-                segment_name,
-                with_jackknife=True,
+            _run_component_dataset(
+                "decision" if stream == 2 else "reported",
+                design=data["design"],
+                draw=draw,
+                sigma_source=data["sigma_source"],
+                sigma_target=data["sigma_target"],
+                estimation_mask=data["estimation_mask"],
+                r0_table=table,
+                availability=availability,
+                segment=segment_name,
             )
         elif stream == 3:
-            _run_dataset(
-                data["design"],
-                draw,
-                data["sigma_source"],
-                data["sigma_target"],
-                data["estimation_mask"],
-                table,
-                availability,
-                segment_name,
-                with_jackknife=False,
+            _run_component_dataset(
+                "margin",
+                design=data["design"],
+                draw=draw,
+                sigma_source=data["sigma_source"],
+                sigma_target=data["sigma_target"],
+                estimation_mask=data["estimation_mask"],
+                r0_table=table,
+                availability=availability,
+                segment=segment_name,
             )
         elif stream == 6:
             _bootstrap_probe(
@@ -582,7 +638,11 @@ def _r0_grid_component(data: dict[str, object], segment: str) -> pd.DataFrame:
         grouped: dict[tuple[str, str], list[dict[str, float]]] = {
             (method, scheme): []
             for method in ("B0", "B1", "B1g")
-            for scheme in ("LOAO", "LOCO", "LOBO", "stage")
+            for scheme in (
+                ("LOAO", "LOCO", "LOBO", "stage")
+                if segment == "cl"
+                else ("LOAO", "LOCO", "stage")
+            )
         }
         for dataset_index in range(N_R0):
             rng = np.random.default_rng(
@@ -681,17 +741,16 @@ def _decision_records(
                 eta,
                 rng=rng,
             )
-            dataset_records = _run_dataset(
-                data["design"],
-                draw,
-                data["sigma_source"],
-                data["sigma_target"],
-                data["estimation_mask"],
-                table,
-                _probe_availability(),
-                segment,
-                schemes=("LOAO", "LOCO", "LOBO", "stage"),
-                with_jackknife=True,
+            dataset_records = _run_component_dataset(
+                "decision",
+                design=data["design"],
+                draw=draw,
+                sigma_source=data["sigma_source"],
+                sigma_target=data["sigma_target"],
+                estimation_mask=data["estimation_mask"],
+                r0_table=table,
+                availability=_probe_availability(),
+                segment=segment,
             )
             selected = next(
                 record
@@ -796,17 +855,16 @@ def _evaluate_margin(
         )
         selected = next(
             item
-            for item in _run_dataset(
-                component["design"],
-                draw,
-                component["sigma_source"],
-                component["sigma_target"],
-                component["estimation_mask"],
-                r0,
-                _probe_availability(),
-                segment,
-                schemes=("LOAO",),
-                with_jackknife=True,
+            for item in _run_component_dataset(
+                "margin",
+                design=component["design"],
+                draw=draw,
+                sigma_source=component["sigma_source"],
+                sigma_target=component["sigma_target"],
+                estimation_mask=component["estimation_mask"],
+                r0_table=r0,
+                availability=_probe_availability(),
+                segment=segment,
             )
             if item["method"] == "B1" and item["scheme"] == "LOAO"
         )

@@ -17,7 +17,41 @@ from lgi.powersim import (
     simulate,
     simulate_e2prime,
 )
-from scripts.prereg0d1 import _bootstrap_probe
+from scripts.prereg0d1 import _bootstrap_probe, _run_component_dataset
+
+
+def test_component_dataset_scopes_request_specified_methods_and_schemes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-2: each simulation component requests only its specified paths."""
+    calls: list[tuple[tuple[str, ...], tuple[str, ...], bool]] = []
+
+    def spy(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        """Record the method, scheme, and jackknife request."""
+        del args
+        calls.append((tuple(kwargs["methods"]), tuple(kwargs["schemes"]), kwargs["with_jackknife"]))
+        return []
+
+    monkeypatch.setattr("scripts.prereg0d1._run_dataset", spy)
+    common = {
+        "design": {},
+        "draw": None,
+        "sigma_source": np.array([1.0]),
+        "sigma_target": np.array([1.0]),
+        "estimation_mask": np.array([True]),
+        "r0_table": pd.DataFrame(),
+        "availability": pd.DataFrame(),
+        "segment": "cl",
+    }
+    for component in ("r0_grid", "decision", "margin", "reported", "bootstrap_null"):
+        _run_component_dataset(component, **common)
+    assert calls == [
+        (("B0", "B1", "B1g"), ("LOAO", "LOCO", "LOBO", "stage"), False),
+        (("B1",), ("LOAO",), True),
+        (("B1",), ("LOAO",), False),
+        (("B1",), ("LOAO",), True),
+        (("B1", "B1g"), ("LOAO",), False),
+    ]
 
 
 def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
