@@ -244,7 +244,11 @@ def folds(
                 frame["batch"].astype(str).map(lambda value, held=batch: held in value.split("|"))
             )
             test_ids = tuple(frame.loc[memberships, "unit_id"])
-            train_ids = tuple(unit_id for unit_id in ids if unit_id not in test_ids)
+            train_ids = tuple(
+                unit_id
+                for unit_id, value in zip(ids, frame["batch"].astype(str), strict=True)
+                if any(part and part != batch for part in value.split("|"))
+            )
             result.append(Fold(batch, test_ids, train_ids, batch))
         return result
     if normalized in {"stage", "stageout", "leaveonestageout"}:

@@ -19,11 +19,13 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
+import anndata
 import numpy as np
 import pandas as pd
 
 from lgi import anchors as anchor_module
 from lgi import census, timing
+from lgi import pseudobulk
 from lgi.b1 import (
     fit_b1,
     fit_b1g,
@@ -35,6 +37,7 @@ from lgi.b1 import (
 from lgi.endpoint import (
     _clade_from_cells,
     e2prime,
+    folds,
     hierarchical_bootstrap,
     interpolate_24,
     phase3_choice,
@@ -42,6 +45,7 @@ from lgi.endpoint import (
     v9,
 )
 from lgi.errors import DataContractError
+from lgi.labels import serialize_label_set
 from lgi.powersim import PREREG_SEED, SimulationResult, _run_dataset
 from lgi.tables import write_tsv
 
@@ -174,6 +178,10 @@ def _lobo_refit(
     combined["eligible_a"] = [
         bool(a_lookup.loc[str(obs_id), "eligible"]) for obs_id in combined["obs_id"]
     ]
+    if "unit_id" not in combined and hasattr(window, "unit"):
+        combined.insert(0, "unit_id", str(window.unit.unit_id))
+    if "stage_a" not in combined and hasattr(window, "stage_a"):
+        combined.insert(1, "stage_a", str(window.stage_a))
     if not band.empty and {"large_time", "l", "u"}.issubset(band.columns):
         band_lookup = band.set_index(band["large_time"].astype(float))
         times_float = pd.to_numeric(combined["large_time"], errors="coerce")
@@ -207,6 +215,100 @@ def _lobo_refit(
         "test_obs_ids": test_obs_ids,
         "train_obs_ids": train_obs_ids,
     }
+
+
+def _lobo_refit_draws(root: Path, config: dict[str, object]) -> dict[str, tuple[dict[str, object], SimulationResult]]:
+    """Build one refitted Large draw and design for each held-out LOBO batch."""
+    required = (
+        root / "anchors" / "observations_cole.tsv",
+        root / "anchors" / "observations_large.tsv",
+        root / "ontology" / "sulston_cells.tsv",
+        root / "timing" / "cshaper_spread.tsv",
+        root / "timing" / "intervals_cole.tsv",
+        root / "timing" / "intervals_large_a.tsv",
+        root / "h5ad" / "large.h5ad",
+        root / "h5ad" / "cole.h5ad",
+    )
+    if not all(path.is_file() for path in required):
+        return {}
+    obs_cole = pd.read_csv(required[0], sep="\t", keep_default_na=False)
+    obs_large = pd.read_csv(required[1], sep="\t", keep_default_na=False)
+    obs_cole = anchor_module.observations(anndata.read_h5ad(required[7], backed="r").obs)
+    obs_large = anchor_module.observations(anndata.read_h5ad(required[6], backed="r").obs)
+    times = timing.read_lineage_times(required[2])
+    spread = pd.read_csv(required[3], sep="\t", keep_default_na=False)
+    intervals_cole = pd.read_csv(required[4], sep="\t", keep_default_na=False)
+    intervals_large_a = pd.read_csv(required[5], sep="\t", keep_default_na=False)
+    units = anchor_module.build_units(obs_cole, obs_large)
+    windows = census.unit_windows(units, obs_cole, obs_large, "cole", "large")
+    window_rows: dict[tuple[str, str], tuple[object, dict[str, object]]] = {}
+    intervals_large = pd.concat([intervals_large_a], ignore_index=True)
+    for window in windows:
+        row = census.check_unit_window(
+            window, obs_cole, obs_large, intervals_cole, intervals_large
+        )
+        row.update(
+            {
+                "unit_id": window.unit.unit_id,
+                "stage_a": window.stage_a,
+                "stage_b": window.stage_b,
+                "cells": serialize_label_set(window.unit.cells),
+            }
+        )
+        window_rows[(str(window.unit.unit_id), str(window.stage_a))] = (window, row)
+    large_adata = anndata.read_h5ad(required[6], backed="r")
+    gene_positions = large_adata.var_names.get_indexer([str(gene) for gene in config["genes"]])
+    if (gene_positions < 0).any():
+        raise DataContractError("Large AnnData is missing Phase 1 genes")
+    anchors = config["design"]["anchors"]
+    result: dict[str, tuple[dict[str, object], SimulationResult]] = {}
+    try:
+        for fold in folds("LOBO", anchors, segment="cl"):
+            target_arrays: list[np.ndarray] = []
+            target_labels: list[list[str]] = []
+            for row in anchors.itertuples(index=False):
+                window, window_row = window_rows[(str(row.unit_id), str(row.stage))]
+                refit = _lobo_refit(
+                    window=window,
+                    obs_large=obs_large,
+                    times=times,
+                    spread=spread,
+                    intervals_cole=intervals_cole,
+                    intervals_large_a=intervals_large_a,
+                    exclude_batches=(str(fold.held_out_batch),),
+                )
+                metadata, values = pseudobulk.replicate_pseudobulks(
+                    window_row,
+                    "b",
+                    obs_large,
+                    large_adata,
+                    eligibility=refit["eligibility"],
+                )
+                if metadata.empty:
+                    raise DataContractError(
+                        f"LOBO refit produced no Large replicates for {row.unit_id}/{row.stage}"
+                    )
+                target_arrays.append(values[:, gene_positions])
+                target_labels.append(metadata["replicate"].astype(str).tolist())
+            design = dict(config["design"])
+            design["n_target"] = [len(values) for values in target_arrays]
+            design["target_replicates"] = target_labels
+            source_arrays = config["source_arrays"]
+            source_means = np.asarray([values.mean(axis=0) for values in source_arrays])
+            target_means = np.asarray([values.mean(axis=0) for values in target_arrays])
+            draw = SimulationResult(
+                source_arrays,
+                target_arrays,
+                source_means,
+                target_means,
+                target_means,
+                np.zeros(len(config["genes"])),
+                np.ones(len(config["genes"])),
+            )
+            result[str(fold.held_out_batch)] = (design, draw)
+    finally:
+        large_adata.file.close()
+    return result
 
 
 def _rebuild_lobo_eligibility(derived_dir: Path) -> pd.DataFrame:
@@ -509,6 +611,64 @@ def _bootstrap_summary(
     )
 
 
+def _score_segment(
+    data_root: Path,
+    config: dict[str, object],
+    r0: pd.DataFrame,
+    availability: pd.DataFrame,
+    segment: str,
+) -> list[dict[str, object]]:
+    """Score one segment, refitting Large pseudobulks for every LOBO batch."""
+    schemes = (
+        ("LOAO", "LOCO", "LOBO", "stage")
+        if segment == "cl"
+        else ("LOAO", "LOCO", "stage")
+    )
+    lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
+    if not lobo_refits:
+        return _run_dataset(
+            config["design"],
+            config["draw"],
+            config["sigma_source"],
+            config["sigma_target"],
+            config["estimation_mask"],
+            r0,
+            availability,
+            segment,
+            schemes=schemes,
+            with_jackknife=True,
+        )
+    records = _run_dataset(
+        config["design"],
+        config["draw"],
+        config["sigma_source"],
+        config["sigma_target"],
+        config["estimation_mask"],
+        r0,
+        availability,
+        segment,
+        schemes=tuple(scheme for scheme in schemes if scheme != "LOBO"),
+        with_jackknife=True,
+    )
+    for batch, (lobo_design, lobo_draw) in lobo_refits.items():
+        records.extend(
+            _run_dataset(
+                lobo_design,
+                lobo_draw,
+                config["sigma_source"],
+                config["sigma_target"],
+                config["estimation_mask"],
+                r0,
+                availability,
+                segment,
+                schemes=("LOBO",),
+                with_jackknife=True,
+                fold_label=batch,
+            )
+        )
+    return records
+
+
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
@@ -525,23 +685,7 @@ def run(data_root: Path) -> Path:
                 continue
             raise
         configs[segment] = config
-        schemes = (
-            ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
-        )
-        records.extend(
-            _run_dataset(
-                config["design"],
-                config["draw"],
-                config["sigma_source"],
-                config["sigma_target"],
-                config["estimation_mask"],
-                r0,
-                availability,
-                segment,
-                schemes=schemes,
-                with_jackknife=True,
-            )
-        )
+        records.extend(_score_segment(data_root, config, r0, availability, segment))
     if not records:
         raise DataContractError("Phase 1 found no segment data")
     output_dir = data_root / "phase1"

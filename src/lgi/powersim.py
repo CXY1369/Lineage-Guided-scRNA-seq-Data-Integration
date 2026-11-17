@@ -337,6 +337,7 @@ def _score_method(
     *,
     r0_out_of_range: bool = False,
     unit_ids: Sequence[str] | None = None,
+    fold_label: str | None = None,
 ) -> float:
     """Compute one method/scheme R-tilde using the fold-level prediction path."""
     anchors = design.get("anchors")
@@ -356,6 +357,8 @@ def _score_method(
     errors: list[np.ndarray] = []
     variances: list[np.ndarray] = []
     scheme_folds = folds(scheme, frame, segment=segment)
+    if fold_label is not None:
+        scheme_folds = [fold for fold in scheme_folds if fold.label == fold_label]
     for fold in scheme_folds:
         if scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"} and len(fold.train) < 3:
             continue
@@ -488,6 +491,7 @@ def _run_dataset(
     schemes: Sequence[str] = ("LOAO", "LOCO", "LOBO", "stage"),
     methods: Sequence[str] = ("B0", "B1", "B1g"),
     with_jackknife: bool = False,
+    fold_label: str | None = None,
 ) -> list[dict[str, Any]]:
     """Run one simulated dataset through every requested B-family fold scheme.
 
@@ -544,6 +548,7 @@ def _run_dataset(
                 np.asarray(sigma_target, dtype=float),
                 np.asarray(estimation_mask, dtype=bool),
                 r0_value,
+                fold_label=fold_label,
                 unit_ids=unit_ids,
             )
             if not np.isfinite(r_tilde):
@@ -616,6 +621,7 @@ def _run_dataset(
                         np.asarray(sigma_target, dtype=float),
                         np.asarray(estimation_mask, dtype=bool),
                         r0_value,
+                        fold_label=fold_label,
                         unit_ids=unit_ids,
                     )
                 for label in target_labels:
@@ -630,6 +636,7 @@ def _run_dataset(
                         np.asarray(sigma_target, dtype=float),
                         np.asarray(estimation_mask, dtype=bool),
                         r0_value,
+                        fold_label=fold_label,
                         unit_ids=unit_ids,
                     )
                 result = jackknife(r_tilde, deletion_values, source_labels, target_labels)

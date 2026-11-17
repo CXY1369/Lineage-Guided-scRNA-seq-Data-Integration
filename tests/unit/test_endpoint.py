@@ -34,7 +34,7 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from scripts.phase1_d7 import _lobo_refit
+from scripts.phase1_d7 import _lobo_refit, _score_segment
 
 
 def _anchors() -> pd.DataFrame:
@@ -162,7 +162,6 @@ def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
                 "u": [2.0],
             }
         )
-
     def fake_eligibility(*args: object, **kwargs: object) -> pd.DataFrame:
         assert set(args[2]["dataset"].astype(str)) == {"cole"}
         assert set(args[3]["dataset"].astype(str)) == {"large"}
@@ -198,6 +197,47 @@ def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
             intervals_large_a=pd.DataFrame({"dataset": ["cole"], "rule": ["large_lifespan"]}),
             exclude_batches=("b1",),
         )
+
+
+def test_phase1_scores_a_lobo_fold_with_its_refitted_draw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P13(iv)/M66: the driver passes each refitted Large draw into LOBO scoring."""
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3"],
+                "batch": ["b1", "b2", "b1"],
+            }
+        )
+    }
+    config = {
+        "design": design,
+        "draw": object(),
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+    }
+    refit_draw = object()
+    calls: list[tuple[object, str | None, tuple[str, ...]]] = []
+    monkeypatch.setattr(
+        "scripts.phase1_d7._lobo_refit_draws",
+        lambda _root, _config: {"b1": ({"design": "refit"}, refit_draw)},
+    )
+
+    def fake_run_dataset(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        calls.append((args[1], kwargs.get("fold_label"), tuple(kwargs["schemes"])))
+        return []
+
+    monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
+    _score_segment(
+        Path("/tmp/synthetic-phase1"),
+        config,
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "cl",
+    )
+    assert (refit_draw, "b1", ("LOBO",)) in calls
 
 
 def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:

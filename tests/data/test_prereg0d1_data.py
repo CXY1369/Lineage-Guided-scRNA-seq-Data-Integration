@@ -65,6 +65,9 @@ def test_fr2_1_segment_inputs_require_matching_anchor_sets() -> None:
 @pytest.mark.data
 def test_p15_frozen_fold_membership_from_frozen_inputs(tmp_path) -> None:
     """Check P15 from the frozen cells and replicate membership, not a fixture."""
+    anchors = pd.read_csv(
+        DERIVED_DIR / "expr0c2" / "anchor_sets.tsv", sep="\t", keep_default_na=False
+    )
     _write_design_and_folds(tmp_path)
     folds_frame = pd.read_csv(tmp_path / "folds.tsv", sep="\t", keep_default_na=False)
     assert folds_frame.groupby(["segment", "scheme"]).size().to_dict() == {
@@ -117,6 +120,16 @@ def test_p15_frozen_fold_membership_from_frozen_inputs(tmp_path) -> None:
     assert lobo.set_index("fold").loc["Murray_b02", "test"] == "U0108|U0325|U0340"
     assert lobo.set_index("fold").loc["Waterston_300_minutes", "test"] == "U0353|U0364"
     assert lobo.set_index("fold").loc["Waterston_400_minutes", "test"] == "U0325|U0353"
+    all_cl_windows = set(
+        anchors.loc[
+            anchors["segment"].astype(str).eq("cl") & _bool(anchors["in_cl_candidate"]),
+            "unit_id",
+        ].astype(str)
+    )
+    assert all(
+        set(value for value in row.train.split("|") if value) == all_cl_windows
+        for row in lobo.itertuples()
+    )
 
 
 @pytest.mark.data
