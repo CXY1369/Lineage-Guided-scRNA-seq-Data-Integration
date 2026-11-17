@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import sys
 
 import numpy as np
@@ -26,10 +27,13 @@ from scripts.prereg0d1 import (
     _parallel_component_tasks,
     _parallel_decision_component,
     _parallel_margin_evaluate,
+    _power_table,
     _prepare_probe,
     _probe_worker_context,
+    _r0_grid_component,
     _run_component_dataset,
     main,
+    timing_probe,
 )
 
 
@@ -221,16 +225,16 @@ def test_parallel_workers_are_deterministic_reusable_and_index_ordered(tmp_path)
     assert [row["value"] for row in one] == expected
     reversed_records = [
         {"stream": 1, "segment": 0, "i": index, "j": 0, "value": value}
-        for index, value in reversed(list(enumerate([1.0e16, 1.0, 1.0, -1.0e16])))
+        for index, value in reversed(list(enumerate([1.0e16, 1.0, -1.0e16, 1.0])))
     ]
     ordered_total = 0.0
-    for value in [1.0e16, 1.0, 1.0, -1.0e16]:
+    for value in [1.0e16, 1.0, -1.0e16, 1.0]:
         ordered_total += value
     assert _aggregate_indexed_records(reversed_records) == ordered_total / 4.0
 
 
-def test_parallel_decision_component_tables_match_across_worker_counts(tmp_path) -> None:
-    """P17b(i): a real reduced decision component is byte-identical for 1 and 2 workers."""
+def test_parallel_decision_component_tables_and_worker_reuse(tmp_path) -> None:
+    """P17b(i)/(ii): reduced tables and per-index worker draws are deterministic."""
     design = {
         "anchors": pd.DataFrame(
             {
@@ -304,6 +308,58 @@ def test_parallel_decision_component_tables_match_across_worker_counts(tmp_path)
     one.to_csv(one_path, sep="\t", index=False, lineterminator="\n")
     two.to_csv(two_path, sep="\t", index=False, lineterminator="\n")
     assert one_path.read_bytes() == two_path.read_bytes()
+
+    tasks = [
+        {
+            "component": "decision",
+            "stream": 2,
+            "segment": 0,
+            "segment_name": "cl",
+            "point_index": 0,
+            "dataset_index": dataset_index,
+            "i": dataset_index,
+            "j": dataset_index,
+            "tau": 0.0,
+            "kappa": 0.0,
+            "ell0": 0.0,
+            "scenario": "null",
+            "shared_share": 0.0,
+        }
+        for dataset_index in (0, 1)
+    ]
+    records = _parallel_component_tasks(
+        tasks,
+        workers=1,
+        context={"data": data, "r0": r0, "availability": availability},
+    )
+    for task, record in zip(tasks, records, strict=True):
+        fresh_rng = np.random.default_rng([2, 0, 0, task["dataset_index"], PREREG_SEED])
+        fresh_draw = simulate(
+            data["design"],
+            data["mu"],
+            data["s2_source"],
+            data["s2_target"],
+            0.0,
+            0.0,
+            0.0,
+            np.zeros_like(data["mu"]),
+            rng=fresh_rng,
+        )
+        fresh_records = _run_component_dataset(
+            "decision",
+            design=data["design"],
+            draw=fresh_draw,
+            sigma_source=data["sigma_source"],
+            sigma_target=data["sigma_target"],
+            estimation_mask=data["estimation_mask"],
+            r0_table=r0,
+            availability=availability,
+            segment="cl",
+        )
+        expected = next(
+            item for item in fresh_records if item["method"] == "B1" and item["scheme"] == "LOAO"
+        )
+        assert record["r_tilde"] == pytest.approx(expected["r_tilde"])
 
 
 def test_parallel_components_initialize_their_process_local_lattice_cache(
@@ -791,6 +847,16 @@ def test_r0_and_power_aggregation_keep_no_point_out_of_the_mean() -> None:
 
 def test_timing_probe_counts_include_bisection_endpoints() -> None:
     """Check P32's six component multipliers and the eleven bisection evaluations."""
+    source = inspect.getsource(timing_probe)
+    for expression in (
+        '"R0-grid dataset", "r0_grid", 270 * N_R0, 5',
+        '"decision dataset with jackknife", "decision", 36 * 2 * N_SIM, 5',
+        '"margin-bisection dataset at one c", "margin", 36 * N_R0 * 11, 5',
+        '"reported scenario with jackknife", "reported", 9 * N_SIM, 5',
+        '"bootstrap-null resample", "bootstrap_null", 200 * N_BOOT_SIM, 20',
+        '"E2-prime dataset", "e2prime", N_SIM, 5',
+    ):
+        assert expression in source
     n_sim = 1000
     n_r0 = 200
     n_boot_sim = 200
@@ -810,6 +876,19 @@ def test_timing_probe_counts_include_bisection_endpoints() -> None:
         "bootstrap": 40_000,
         "e2prime": 1_000,
     }
+
+
+def test_r0_and_power_components_keep_the_frozen_output_contract() -> None:
+    """Check P18/P23 source paths retain the full grid and d² output columns."""
+    r0_source = inspect.getsource(_r0_grid_component)
+    power_source = inspect.getsource(_power_table)
+    full_source = inspect.getsource(_full_run_components)
+    assert "product(TAU_GRID, KAPPA_GRID, ELL0_GRID)" in r0_source
+    assert "TAU_DEC" not in r0_source
+    assert "run_scenario" in power_source
+    assert '"d2_q99"' in full_source
+    assert '"d2_q99": null_row["d2_q99"]' in full_source
+    assert '"power.tsv": power' in full_source
 
 
 def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:

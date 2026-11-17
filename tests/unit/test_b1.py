@@ -155,6 +155,25 @@ def test_b1g_uses_global_scale_and_zero_group_effects_equal_b1() -> None:
     assert b1g.tau2_grp == pytest.approx(0.0)
 
 
+def test_b1g_group_variance_uses_the_global_scale_fit() -> None:
+    """Check P4's group variance uses B1's global, not group-specific, scale."""
+    x = np.array([[1.0], [2.0], [10.0], [20.0]])
+    z = np.array([[2.0], [4.0], [40.0], [80.0]])
+    fit = fit_b1g(
+        x,
+        z,
+        np.array(["AB", "AB", "MS", "MS"]),
+        np.array([True]),
+        np.ones(1),
+        np.ones(1),
+        np.ones(4),
+        np.ones(4),
+        scale_eps=0.0,
+    )
+    expected = (1.0 + np.exp(2.0 * fit.b1.ell_star[0])) * (0.5 - 0.25)
+    assert fit.group_v["AB"][0] == pytest.approx(expected)
+
+
 def test_b1g_empty_group_set_is_b1_without_warning() -> None:
     """Check P4 and M55 when no group has a usable partial fold."""
     x = np.array([[1.0], [2.0], [4.0]])
@@ -240,6 +259,10 @@ def test_decile_priors_and_borrowed_map_use_estimation_levels() -> None:
         np.zeros(10),
         np.array([True] * 8 + [False, False]),
     )
+    np.testing.assert_allclose(
+        priors.breakpoints,
+        np.quantile(np.arange(8.0), np.arange(0.1, 1.0, 0.1), method="linear"),
+    )
     assert priors.deciles[0] == 1
     assert priors.deciles[-1] == 10
     mapped = borrowed_map(
@@ -271,8 +294,8 @@ def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
 def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:
     """Check P27's frozen-sigma rule when a refit has one replicate per window."""
     fit = fit_b1(
-        np.array([[1.0], [2.0]]),
-        np.array([[2.0], [3.0]]),
+        np.array([[1.0], [3.0]]),
+        np.array([[2.0], [4.0]]),
         np.array([True]),
         np.array([0.5]),
         np.array([0.5]),
@@ -280,3 +303,5 @@ def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:
         np.ones(2),
     )
     assert np.isfinite(fit.v[0]) and np.isfinite(fit.w[0])
+    assert fit.q_s[0] == pytest.approx(0.25)
+    assert fit.q_t[0] == pytest.approx(0.25)

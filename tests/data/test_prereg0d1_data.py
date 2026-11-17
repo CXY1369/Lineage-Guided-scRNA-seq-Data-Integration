@@ -138,13 +138,53 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
         )
     r0 = pd.read_csv(output / "r0.tsv", sep="\t")
     assert np.isfinite(
-        r0[["r0", "r0_se", "tau_hat_mean", "kappa_hat_mean", "ell_hat_mean"]].to_numpy()
+        r0[
+            [
+                "r0",
+                "r0_se",
+                "tau_hat_mean",
+                "tau_hat_sd",
+                "kappa_hat_mean",
+                "kappa_hat_sd",
+                "ell_hat_mean",
+                "ell_hat_sd",
+            ]
+        ].to_numpy()
     ).all()
-    assert len(r0) >= 3 * 2 * 4 * 270
+    assert len(r0) == 270 * (3 * 4 + 3 * 3 + 1)
+    sensitivity = r0[r0["anchor_set"] == "with_sensitivity"]
+    assert len(sensitivity) == 270
+    assert set(sensitivity["method"]) == {"B1"}
+    assert set(sensitivity["segment"]) == {"cl"}
+    assert set(sensitivity["scheme"]) == {"LOAO"}
     power = pd.read_csv(output / "power.tsv", sep="\t")
     availability = pd.read_csv(output / "availability.tsv", sep="\t")
     assert {"d2_median", "d2_q99", "n_no_p"}.issubset(power.columns)
     assert {"sufficient", "adverse_valid"}.issubset(availability.columns)
+    assert power.groupby("segment").size().to_dict() == {"cl": 81, "tc": 81}
+    assert availability.groupby("segment").size().to_dict() == {"cl": 36, "tc": 36}
+    for segment, cells in availability.groupby("segment", sort=False):
+        null = power[(power["segment"] == segment) & (power["scenario"] == "null")]
+        margin = power[(power["segment"] == segment) & (power["scenario"] == "at_margin")]
+        merged = cells.merge(
+            null[["tau", "kappa", "ell0", "p_sufficient_lower", "p_clearly_upper", "d2_q99"]],
+            on=["tau", "kappa", "ell0", "d2_q99"],
+            validate="one_to_one",
+        ).merge(
+            margin[["tau", "kappa", "ell0", "p_sufficient_upper"]],
+            on=["tau", "kappa", "ell0"],
+            validate="one_to_one",
+        )
+        assert (
+            merged["sufficient"]
+            == (
+                (merged["p_sufficient_lower"] >= merged["power_min"])
+                & (merged["p_sufficient_upper"] <= merged["validity_max"])
+            )
+        ).all()
+        assert (
+            merged["adverse_valid"] == (merged["p_clearly_upper"] <= merged["validity_max"])
+        ).all()
 
 
 @pytest.mark.data

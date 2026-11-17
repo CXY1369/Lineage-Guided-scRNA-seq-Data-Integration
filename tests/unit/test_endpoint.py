@@ -257,6 +257,17 @@ def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
     assert p_star == (0.0, 0.0, 0.0)
     assert r0 == pytest.approx(2.0)
     assert not out and d2 == pytest.approx(0.0)
+    lower_tau = r0_inverse(table, "B1", "cl", "LOAO", (-1.0, 0.0, 0.0))
+    assert not lower_tau[2]
+    upper_tau = r0_inverse(table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0))
+    assert upper_tau[2]
+    envelope_table = table.copy()
+    envelope_table.loc[envelope_table["tau_sim"] == 1.0, "tau_hat_sd"] = 10.0
+    interior_range = r0_inverse(envelope_table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0))
+    assert not interior_range[2]
+    interior = r0_inverse(table, "B1", "cl", "LOAO", (0.5, 0.5, 0.0))
+    assert interior[0] == (0.5, 0.5, 0.0)
+    assert interior[1] == pytest.approx(3.0)
 
     deterministic = table.copy()
     deterministic[["tau_hat_sd", "kappa_hat_sd", "ell_hat_sd"]] = 0.0
@@ -289,6 +300,7 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
                 )
     table = pd.DataFrame(rows)
     lattice = _r0_lattice(table, "B1", "cl", "LOAO")
+    assert 0.3 in set(lattice["points"][:, 0])
     expected = np.asarray(
         [
             [
@@ -303,6 +315,8 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
     assert p_star == (0.0, 0.0, -1.0)
     assert r0 == pytest.approx(1.0)
     assert not out and d2 >= 0
+    large_d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8))
+    assert not large_d2[2] and large_d2[3] > 0
 
 
 def _interp_reference(table: pd.DataFrame, point: tuple[float, float, float], column: str) -> float:
@@ -355,6 +369,17 @@ def test_decision_cell_uses_lower_vertices_and_all_eight() -> None:
     result = decision_cell((1.0, 0.0, 0.0), availability)
     assert result.sufficient and result.adverse_valid
     assert (1.0, 0.0, 0.0) in result.vertices
+    upper_vertex = availability.copy()
+    upper_vertex.loc[
+        (upper_vertex["tau"] == 2.0)
+        & (upper_vertex["kappa"] == 1.0)
+        & (upper_vertex["ell0"] == 1.0),
+        ["sufficient", "adverse_valid"],
+    ] = False
+    face = decision_cell((1.5, 0.5, 0.5), upper_vertex)
+    assert not face.sufficient and not face.adverse_valid
+    boundary = decision_cell((1.0, 0.0, 0.0), upper_vertex)
+    assert boundary.sufficient and boundary.adverse_valid
     outside = decision_cell((2.5, 0.0, 0.0), availability)
     assert not outside.sufficient and not outside.adverse_valid
 
@@ -374,6 +399,12 @@ def test_category_and_phase3_boundaries() -> None:
     assert choice.primary == "B1g"
     assert choice.benchmark == "first"
     assert phase3_choice(contrast, [], [], alpha=0.05).primary == "B1g"
+    assert (
+        phase3_choice(
+            {"hi": -0.5, "jackknife_hi": -0.5, "bootstrap_computed": False}, [], []
+        ).primary
+        == "B1"
+    )
 
     twelve = [{"name": f"b{index}", "lo": -0.2, "hi": -0.01} for index in range(12)]
     bonferroni = phase3_choice(contrast, twelve, [float(index) for index in range(12)])
@@ -418,6 +449,34 @@ def test_hierarchical_bootstrap_resamples_replicates_and_discards_empty_windows(
     assert np.isfinite(result.lo) and np.isfinite(result.hi)
 
 
+def test_hierarchical_bootstrap_uses_the_supplied_replicate_indices() -> None:
+    """Check P9b's index matrix selects replicates within every frozen window."""
+    source = {
+        "u1": np.array([[1.0], [3.0]]),
+        "u2": np.array([[10.0], [30.0]]),
+    }
+    target = {
+        "u1": np.array([[2.0], [4.0]]),
+        "u2": np.array([[20.0], [40.0]]),
+    }
+
+    def statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+        """Return the mean target-minus-source over the resampled windows."""
+        return float(np.mean([right[key].mean() - left[key].mean() for key in left]))
+
+    result = hierarchical_bootstrap(
+        source,
+        target,
+        statistic,
+        rng=np.random.default_rng(1),
+        n_boot=1,
+        index_matrix={"source": [[0, 0]], "target": [[1, 1]]},
+        min_train_windows=1,
+    )
+    assert result.computed
+    assert result.values.tolist() == [16.5]
+
+
 def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> None:
     """Check P28/P28b's discard threshold and per-statistic result."""
     source = {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])}
@@ -431,6 +490,26 @@ def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> Non
         min_train_windows=3,
     )
     assert not result.computed and result.discarded == 10
+
+    calls = 0
+
+    def keep_one_then_discard(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+        """Keep one draw and discard the remaining nine draws."""
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise DataContractError("deliberate discard")
+        return float(left["u1"].mean() - right["u1"].mean())
+
+    partial = hierarchical_bootstrap(
+        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]]), "u3": np.array([[3.0]])},
+        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]]), "u3": np.array([[3.0]])},
+        keep_one_then_discard,
+        rng=np.random.default_rng(3),
+        n_boot=10,
+        min_train_windows=1,
+    )
+    assert not partial.computed and partial.discarded == 9
 
 
 def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
@@ -489,6 +568,15 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
     )
     assert loco.discarded > 0
     assert stage.computed and stage.discarded == 0
+    two_window = hierarchical_bootstrap(
+        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])},
+        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])},
+        lambda left, right: float(left["u1"].mean() - right["u1"].mean()),
+        rng=np.random.default_rng(4),
+        n_boot=1,
+        min_train_windows=1,
+    )
+    assert two_window.computed and two_window.discarded == 0
 
 
 def test_interpolation_e2prime_and_hab_use_fixed_models() -> None:
@@ -516,6 +604,16 @@ def test_hab_drops_non_cl_evaluation_genes() -> None:
     ) == pytest.approx(0.5)
 
 
+def test_hab_uses_only_the_supplied_evaluation_mask() -> None:
+    """Check P31/M52's H-AB fit does not borrow a non-evaluation gene."""
+    predictions = np.array([[1.0, 100.0], [2.0, 100.0]])
+    earlier = np.zeros((2, 2))
+    later = np.array([[3.0, 300.0], [3.0, 300.0]])
+    assert hab_position(
+        predictions, earlier, later, evaluation_mask=np.array([True, False])
+    ) == pytest.approx(0.5)
+
+
 def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
     """Check P12 and P22's maximum drift and tied-peak alignment rules."""
     changes = pd.DataFrame(
@@ -532,17 +630,19 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
 
     frame = pd.DataFrame(
         {
-            "gene": ["g1", "g1", "g1", "g2", "g2", "g2"],
-            "group": ["AB"] * 6,
-            "unit_id": ["u1", "u2", "u3", "u1", "u2", "u3"],
-            "axis": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
-            "value_b0": [1.0, 3.0, 3.0, 1.0, 2.0, 1.0],
-            "value_b1": [2.0, 4.0, 4.0, 2.0, 3.0, 2.0],
+            "gene": ["g1", "g1", "g1", "g2", "g2", "g2", "g3", "g3", "g3", "g3", "g4", "g4", "g4"],
+            "group": ["AB"] * 6 + ["C"] * 4 + ["AB"] * 3,
+            "unit_id": ["u1", "u2", "u3", "u1", "u2", "u3", "u1", "u2", "u3", "u4", "z", "a", "b"],
+            "axis": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 3.0],
+            "value_b0": [1.0, 3.0, 3.0, 1.0, 2.0, 1.0, 1.0, 2.0, 3.0, 4.0, 1.0, 1.0, 1.0],
+            "value_b1": [2.0, 4.0, 4.0, 2.0, 3.0, 2.0, 2.0, 3.0, 4.0, 5.0, 2.0, 2.0, 2.0],
         }
     )
     positions = v6_positions(frame, "value_b0")
     assert positions["AB"]["g1"] == pytest.approx(2.0)
     assert positions["AB"]["g2"] == pytest.approx(2.0)
+    assert positions["AB"]["g4"] == pytest.approx(1.0)
+    assert "C" not in positions
     alignment = v6_alignment(positions, positions)
     assert alignment == pytest.approx(1.0)
 
