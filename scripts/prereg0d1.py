@@ -39,6 +39,8 @@ np = importlib.import_module("numpy")
 pd = importlib.import_module("pandas")
 
 founder_group = importlib.import_module("lgi.b1").founder_group
+fit_b1 = importlib.import_module("lgi.b1").fit_b1
+predict_b1 = importlib.import_module("lgi.b1").predict_b1
 _endpoint = importlib.import_module("lgi.endpoint")
 _clade_from_cells = _endpoint._clade_from_cells
 _r0_lattice = _endpoint._r0_lattice
@@ -49,6 +51,7 @@ DataContractError = importlib.import_module("lgi.errors").DataContractError
 DERIVED_DIR = importlib.import_module("lgi.paths").DERIVED_DIR
 _powersim = importlib.import_module("lgi.powersim")
 PREREG_SEED = _powersim.PREREG_SEED
+LAMBDA_24 = _powersim.LAMBDA_24
 SimulationResult = _powersim.SimulationResult
 _fit_coordinates = _powersim._fit_coordinates
 _run_dataset = _powersim._run_dataset
@@ -209,26 +212,12 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
             "records": records,
         }
     if component == "e2prime":
-        counts = np.asarray(data["design"]["n_target"], dtype=int)
-        draw = simulate_e2prime(
-            {"n_target": counts},
-            data["mu"],
-            data["mu"] * 1.01,
-            data["s2_target"],
-            rng=rng,
-        )
-        means: list[np.ndarray] = []
-        offset = 0
-        for count in counts:
-            means.append(draw[offset : offset + count].mean(axis=0))
-            offset += count
-        variance = data["sigma_target"][None, :] ** 2 / counts[:, None]
         return {
             "stream": stream,
             "segment": segment_index,
             "i": dataset_index,
             "j": int(task["j"]),
-            "r0": float(e2prime(data["mu"], np.asarray(means), variance)),
+            "r0": _e2prime_dataset(data, rng=rng),
         }
     if component == "bootstrap_null":
         units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
@@ -1263,13 +1252,7 @@ def _time_component(
     for index in range(probe_size):
         rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
         if stream == 5:
-            simulate_e2prime(
-                {"n_target": data["design"]["n_target"]},
-                data["mu"],
-                data["mu"] * 1.1,
-                data["s2_target"],
-                rng=rng,
-            )
+            _e2prime_dataset(data, rng=rng)
             continue
         draw = simulate(
             data["design"],
@@ -2279,26 +2262,77 @@ def _full_run_components(
     }
 
 
+def _read_e2prime_unit(genes: list[str]) -> dict[str, np.ndarray]:
+    """Read the frozen U0073 Cole and Tintori replicate states for E2-prime."""
+    expr_dir = DERIVED_DIR / "expr0c2"
+    cole = _read_tsv(expr_dir / "pseudobulk_tc_cole.tsv")
+    tintori = _read_tsv(expr_dir / "pseudobulk_tc_tintori.tsv")
+    cole_unit = cole.loc[cole["unit_id"].astype(str).eq("U0073")]
+    tintori_unit = tintori.loc[tintori["unit_id"].astype(str).eq("U0073")]
+    cole15 = cole_unit.loc[cole_unit["stage_b"].astype(str).eq("15"), genes]
+    cole28 = cole_unit.loc[cole_unit["stage_b"].astype(str).eq("28"), genes]
+    tintori_unique = tintori_unit.drop_duplicates("replicate", keep="first")
+    tintori_values = tintori_unique[genes]
+    if len(cole15) != 3 or len(cole28) != 4 or len(tintori_values) != 4:
+        raise DataContractError("U0073 E2-prime replicate counts are not 3, 4, and 4")
+    return {
+        "cole15": cole15.to_numpy(float),
+        "cole28": cole28.to_numpy(float),
+        "tintori": tintori_values.to_numpy(float),
+    }
+
+
+def _e2prime_dataset(data: dict[str, object], *, rng: np.random.Generator) -> float:
+    """Simulate and score one U0073 E2-prime dataset."""
+    primary = simulate(
+        data["design"],
+        data["mu"],
+        data["s2_source"],
+        data["s2_target"],
+        0.0,
+        0.0,
+        0.0,
+        np.zeros_like(data["mu"]),
+        rng=rng,
+    )
+    states = _read_e2prime_unit(list(data["genes"]))
+    cole15 = states["cole15"]
+    cole28 = states["cole28"]
+    tintori = states["tintori"]
+    mu15 = cole15.mean(axis=0)
+    mu28 = cole28.mean(axis=0)
+    tintori_truth = (1.0 - LAMBDA_24) * mu15 + LAMBDA_24 * mu28
+    cole15_draw = mu15 + rng.normal(0.0, np.sqrt(cole15.var(axis=0, ddof=1)), size=cole15.shape)
+    cole28_draw = mu28 + rng.normal(0.0, np.sqrt(cole28.var(axis=0, ddof=1)), size=cole28.shape)
+    tintori_draw = tintori_truth + rng.normal(
+        0.0, np.sqrt(tintori.var(axis=0, ddof=1)), size=tintori.shape
+    )
+    fit = fit_b1(
+        primary.source_means,
+        primary.target_means,
+        data["estimation_mask"],
+        data["sigma_source"],
+        data["sigma_target"],
+        np.asarray(data["design"]["n_source"]),
+        np.asarray(data["design"]["n_target"]),
+    )
+    predicted = predict_b1(fit, tintori_draw.mean(axis=0, keepdims=True))[0]
+    interpolation = (1.0 - LAMBDA_24) * cole15_draw.mean(axis=0) + LAMBDA_24 * cole28_draw.mean(
+        axis=0
+    )
+    variance = data["sigma_target"] ** 2 * (
+        (1.0 - LAMBDA_24) ** 2 / cole15.shape[0] + LAMBDA_24**2 / cole28.shape[0]
+    )
+    variance += np.exp(2.0 * fit.ell_star) * data["sigma_source"] ** 2 / tintori.shape[0]
+    return float(e2prime(interpolation, predicted, variance))
+
+
 def _e2prime_component(data: dict[str, object], *, n_datasets: int = N_SIM) -> dict[str, float]:
     """Compute the E2-prime null ratio from simulated bracket-state replicates."""
     values: list[float] = []
-    counts = np.asarray(data["design"]["n_target"], dtype=int)
-    variance = data["sigma_target"][None, :] ** 2 / counts[:, None]
     for dataset_index in range(n_datasets):
         rng = np.random.default_rng([5, 1, 0, dataset_index, PREREG_SEED])
-        draw = simulate_e2prime(
-            {"n_target": counts},
-            data["mu"],
-            data["mu"] * 1.01,
-            data["s2_target"],
-            rng=rng,
-        )
-        means: list[np.ndarray] = []
-        offset = 0
-        for count in counts:
-            means.append(draw[offset : offset + count].mean(axis=0))
-            offset += count
-        values.append(float(e2prime(data["mu"], np.asarray(means), variance)))
+        values.append(_e2prime_dataset(data, rng=rng))
     array = np.asarray(values, dtype=float)
     return {
         "segment": "tc",

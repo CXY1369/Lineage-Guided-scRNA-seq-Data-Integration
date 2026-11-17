@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -23,6 +24,7 @@ from lgi.powersim import (
 from scripts.prereg0d1 import (
     _aggregate_indexed_records,
     _bootstrap_probe,
+    _e2prime_dataset,
     _full_run_components,
     _parallel_component_tasks,
     _parallel_decision_component,
@@ -35,6 +37,58 @@ from scripts.prereg0d1 import (
     main,
     timing_probe,
 )
+
+
+def test_e2prime_dataset_reads_ea_states_and_fits_primary_tc_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P26/M65: E2-prime uses U0073's 3/4/4 states and a primary-window B1 fit."""
+    read_calls: list[tuple[int, int, int]] = []
+    fit_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def fake_reader(genes: list[str]) -> dict[str, np.ndarray]:
+        del genes
+        read_calls.append((3, 4, 4))
+        return {
+            "cole15": np.full((3, 2), 1.0),
+            "cole28": np.full((4, 2), 3.0),
+            "tintori": np.full((4, 2), 2.0),
+        }
+
+    def fake_fit(
+        source: np.ndarray,
+        target: np.ndarray,
+        estimation_mask: np.ndarray,
+        sigma_source: np.ndarray,
+        sigma_target: np.ndarray,
+        n_source: np.ndarray,
+        n_target: np.ndarray,
+    ) -> object:
+        del estimation_mask, sigma_source, sigma_target
+        fit_calls.append((source.shape, target.shape))
+        assert n_source.tolist() == [2, 2]
+        assert n_target.tolist() == [2, 2]
+        return SimpleNamespace(ell_star=np.zeros(2))
+
+    monkeypatch.setattr("scripts.prereg0d1._read_e2prime_unit", fake_reader)
+    monkeypatch.setattr("scripts.prereg0d1.fit_b1", fake_fit)
+    monkeypatch.setattr(
+        "scripts.prereg0d1.predict_b1", lambda _fit, values: np.asarray(values)
+    )
+    data = {
+        "genes": ["g1", "g2"],
+        "design": {"n_source": [2, 2], "n_target": [2, 2]},
+        "mu": np.ones((2, 2)),
+        "s2_source": np.ones((2, 2)),
+        "s2_target": np.ones((2, 2)),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "estimation_mask": np.ones(2, dtype=bool),
+    }
+    value = _e2prime_dataset(data, rng=np.random.default_rng(5))
+    assert np.isfinite(value)
+    assert read_calls == [(3, 4, 4)]
+    assert fit_calls == [((2, 2), (2, 2))]
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(
