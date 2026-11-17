@@ -84,18 +84,18 @@ def test_timing_probe_prepares_one_table_and_lattice_per_lookup_key(
     assert prepared["table_build_seconds"] >= 0.0
     assert prepared["lattice_build_seconds"] >= 0.0
     assert prepared["lattice_keys"] == [
-        ("B0", "cl", "LOAO"),
-        ("B0", "cl", "LOCO"),
-        ("B0", "cl", "LOBO"),
-        ("B0", "cl", "stage"),
-        ("B1", "cl", "LOAO"),
-        ("B1", "cl", "LOCO"),
-        ("B1", "cl", "LOBO"),
-        ("B1", "cl", "stage"),
-        ("B1g", "cl", "LOAO"),
-        ("B1g", "cl", "LOCO"),
-        ("B1g", "cl", "LOBO"),
-        ("B1g", "cl", "stage"),
+        ("B0", "cl", "LOAO", "candidate"),
+        ("B0", "cl", "LOCO", "candidate"),
+        ("B0", "cl", "LOBO", "candidate"),
+        ("B0", "cl", "stage", "candidate"),
+        ("B1", "cl", "LOAO", "candidate"),
+        ("B1", "cl", "LOCO", "candidate"),
+        ("B1", "cl", "LOBO", "candidate"),
+        ("B1", "cl", "stage", "candidate"),
+        ("B1g", "cl", "LOAO", "candidate"),
+        ("B1g", "cl", "LOCO", "candidate"),
+        ("B1g", "cl", "LOBO", "candidate"),
+        ("B1g", "cl", "stage", "candidate"),
     ]
     context = _probe_worker_context(prepared)
     assert context["r0"] is prepared["table"]
@@ -267,6 +267,7 @@ def test_parallel_decision_component_tables_and_worker_reuse(tmp_path) -> None:
                 "method": "B1",
                 "segment": "cl",
                 "scheme": "LOAO",
+                "anchor_set": "candidate",
                 "tau_sim": 0.0,
                 "kappa_sim": 0.0,
                 "ell0": 0.0,
@@ -377,7 +378,12 @@ def test_parallel_components_initialize_their_process_local_lattice_cache(
     monkeypatch.setattr("scripts.prereg0d1._power_table", lambda records, segment: pd.DataFrame())
     table = pd.DataFrame(
         [
-            {"method": method, "segment": "cl", "scheme": scheme}
+            {
+                "method": method,
+                "segment": "cl",
+                "scheme": scheme,
+                "anchor_set": "candidate",
+            }
             for method in ("B0", "B1", "B1g")
             for scheme in ("LOAO", "LOCO", "LOBO", "stage")
         ]
@@ -394,7 +400,7 @@ def test_parallel_components_initialize_their_process_local_lattice_cache(
     )
     assert captured["table"] is table
     assert captured["lattice_keys"] == [
-        (method, "cl", scheme)
+        (method, "cl", scheme, "candidate")
         for method in ("B0", "B1", "B1g")
         for scheme in ("LOAO", "LOCO", "LOBO", "stage")
     ]
@@ -449,7 +455,7 @@ def test_parallel_margin_evaluation_can_reuse_one_initialized_executor(
         tau=0.0,
         kappa=0.0,
         ell0=0.0,
-        r0=pd.DataFrame(columns=["method", "segment", "scheme"]),
+        r0=pd.DataFrame(columns=["method", "segment", "scheme", "anchor_set"]),
         workers=1,
         executor=executor,
     )
@@ -493,6 +499,7 @@ def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
                             "method": method,
                             "segment": "cl",
                             "scheme": "LOAO",
+                            "anchor_set": "candidate",
                             "tau_sim": tau,
                             "kappa_sim": kappa,
                             "ell0": ell,
@@ -567,6 +574,7 @@ def test_runner_is_deterministic_with_fresh_generators() -> None:
                             "method": method,
                             "segment": "cl",
                             "scheme": "LOAO",
+                            "anchor_set": "candidate",
                             "tau_sim": tau,
                             "kappa_sim": kappa,
                             "ell0": ell,
@@ -735,6 +743,7 @@ def test_lobo_with_fewer_than_three_training_windows_is_not_computed() -> None:
                 "method": "B1",
                 "segment": "cl",
                 "scheme": "LOBO",
+                "anchor_set": "candidate",
                 "tau_sim": 0.0,
                 "kappa_sim": 0.0,
                 "ell0": 0.0,
@@ -913,6 +922,7 @@ def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
             "method": "B1",
             "segment": "cl",
             "scheme": "LOAO",
+            "anchor_set": "candidate",
             "tau_sim": tau,
             "kappa_sim": kappa,
             "ell0": ell,

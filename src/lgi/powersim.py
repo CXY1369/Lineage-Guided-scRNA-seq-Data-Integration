@@ -502,12 +502,18 @@ def _run_dataset(
     frame["unit_id"] = frame["unit_id"].astype(str)
     unit_ids = frame["unit_id"].tolist()
     coordinates = _fit_coordinates(draw, design, sigma_source, sigma_target, estimation_mask)
+    anchor_set = "candidate" if segment == "cl" else "primary"
     records: list[dict[str, Any]] = []
     for method in methods:
         for scheme in schemes:
             lookup_coordinates = (0.0, 0.0, 0.0) if method == "B0" else coordinates
             p_star, r0_value, out_of_range, d2 = r0_inverse(
-                r0_table, method, segment, scheme, lookup_coordinates
+                r0_table,
+                method,
+                segment,
+                scheme,
+                lookup_coordinates,
+                anchor_set=anchor_set,
             )
             if p_star is None:
                 record: dict[str, Any] = {

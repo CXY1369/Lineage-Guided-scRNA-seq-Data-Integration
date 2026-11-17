@@ -85,8 +85,8 @@ def _initialize_worker(context: dict[str, object]) -> None:
     table = context.get("table")
     lattice_keys = context.get("lattice_keys", ())
     if isinstance(table, pd.DataFrame):
-        for method, segment, scheme in lattice_keys:
-            _r0_lattice(table, method, segment, scheme)
+        for method, segment, scheme, anchor_set in lattice_keys:
+            _r0_lattice(table, method, segment, scheme, anchor_set=anchor_set)
 
 
 def _worker_warmup() -> None:
@@ -454,10 +454,11 @@ def _worker_ready() -> int:
     return 1
 
 
-def _lattice_keys(table: pd.DataFrame, segment: str) -> list[tuple[str, str, str]]:
+def _lattice_keys(table: pd.DataFrame, segment: str) -> list[tuple[str, str, str, str]]:
     """Return available inverse-cache keys in the frozen method/scheme order."""
+    anchor_set = "candidate" if segment == "cl" else "primary"
     expected = [
-        (method, segment, scheme)
+        (method, segment, scheme, anchor_set)
         for method in ("B0", "B1", "B1g")
         for scheme in (
             ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
@@ -468,6 +469,7 @@ def _lattice_keys(table: pd.DataFrame, segment: str) -> list[tuple[str, str, str
             table["method"].astype(str),
             table["segment"].astype(str),
             table["scheme"].astype(str),
+            table["anchor_set"].astype(str),
             strict=True,
         )
     )
@@ -697,6 +699,7 @@ def _synthetic_r0_lookup() -> pd.DataFrame:
                             "method": method,
                             "segment": segment,
                             "scheme": scheme,
+                            "anchor_set": "candidate" if segment == "cl" else "primary",
                             "tau_sim": tau,
                             "kappa_sim": kappa,
                             "ell0": ell,
@@ -813,11 +816,13 @@ def _prepare_probe(segment: str) -> dict[str, object]:
         )
     )
     lattice_keys = [
-        (method, segment, scheme) for method in ("B0", "B1", "B1g") for scheme in schemes
+        (method, segment, scheme, "candidate" if segment == "cl" else "primary")
+        for method in ("B0", "B1", "B1g")
+        for scheme in schemes
     ]
     lattice_started = time.perf_counter()
-    for method, lattice_segment, scheme in lattice_keys:
-        _r0_lattice(table, method, lattice_segment, scheme)
+    for method, lattice_segment, scheme, anchor_set in lattice_keys:
+        _r0_lattice(table, method, lattice_segment, scheme, anchor_set=anchor_set)
     lattice_build_seconds = time.perf_counter() - lattice_started
     return {
         "data": data,

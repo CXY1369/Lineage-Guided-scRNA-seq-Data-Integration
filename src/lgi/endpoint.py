@@ -346,15 +346,33 @@ def _column(table: pd.DataFrame, names: Sequence[str], default: float | None = N
     return next((name for name in names if name in table.columns), default)
 
 
-def _r0_rows(table: pd.DataFrame, method: str, segment: str, scheme: str) -> pd.DataFrame:
+def _r0_rows(
+    table: pd.DataFrame,
+    method: str,
+    segment: str,
+    scheme: str,
+    *,
+    anchor_set: str,
+) -> pd.DataFrame:
     """Filter and validate one R0 method/segment/scheme table."""
+    allowed = {"candidate", "with_sensitivity"} if segment == "cl" else {"primary"}
+    if anchor_set not in allowed:
+        raise DataContractError(
+            f"anchor_set {anchor_set!r} is invalid for segment {segment!r}"
+        )
     result = table.copy()
     for column, value in (("method", method), ("segment", segment), ("scheme", scheme)):
         if column in result.columns:
             result = result.loc[result[column].astype(str) == value]
+    if "anchor_set" not in result.columns:
+        raise DataContractError("R0 table is missing anchor_set")
+    result = result.loc[result["anchor_set"].astype(str) == anchor_set]
     required = {"tau_sim", "kappa_sim", "ell0", "r0"}
     if not required.issubset(result.columns) or result.empty:
         raise DataContractError("R0 table is missing the requested method/segment/scheme grid")
+    coordinate_columns = ["tau_sim", "kappa_sim", "ell0"]
+    if result.duplicated(coordinate_columns).any():
+        raise DataContractError("R0 table has duplicate simulation coordinates")
     return result.reset_index(drop=True)
 
 
@@ -409,18 +427,25 @@ def _interp_regular(
     return float(result)
 
 
-_R0_LATTICE_CACHE: dict[tuple[int, str, str, str], tuple[pd.DataFrame, dict[str, np.ndarray]]] = {}
+_R0_LATTICE_CACHE: dict[
+    tuple[int, str, str, str, str], tuple[pd.DataFrame, dict[str, np.ndarray]]
+] = {}
 
 
 def _r0_lattice(
-    table: pd.DataFrame, method: str, segment: str, scheme: str
+    table: pd.DataFrame,
+    method: str,
+    segment: str,
+    scheme: str,
+    *,
+    anchor_set: str,
 ) -> dict[str, np.ndarray]:
     """Build and cache the vectorized R0 inverse lattice for one lookup key."""
-    key = (id(table), str(method), str(segment), str(scheme))
+    key = (id(table), str(method), str(segment), str(scheme), str(anchor_set))
     cached = _R0_LATTICE_CACHE.get(key)
     if cached is not None and cached[0] is table:
         return cached[1]
-    selected = _r0_rows(table, method, segment, scheme)
+    selected = _r0_rows(table, method, segment, scheme, anchor_set=anchor_set)
     axes = tuple(
         np.asarray(sorted(selected[column].astype(float).unique()), dtype=float)
         for column in ("tau_sim", "kappa_sim", "ell0")
@@ -495,6 +520,8 @@ def r0_inverse(
     segment: str,
     scheme: str,
     h: Sequence[float],
+    *,
+    anchor_set: str,
 ) -> tuple[tuple[float, float, float] | None, float, bool, float]:
     """Invert the frozen R0 calibration in fitted hyperparameter coordinates.
 
@@ -506,6 +533,9 @@ def r0_inverse(
         Frozen lookup keys.
     h : sequence of float
         Observed fitted ``(tau_hat, kappa_hat, ell_bar)``.
+    anchor_set : str, keyword-only
+        Frozen R0 calibration tier, ``candidate`` or ``with_sensitivity`` for cl and
+        ``primary`` for tc.
 
     Returns
     -------
@@ -526,7 +556,7 @@ def r0_inverse(
     observed = np.asarray(h, dtype=float)
     if observed.shape != (3,) or not np.isfinite(observed).all():
         raise DataContractError("R0 inverse h must be three finite fitted coordinates")
-    lattice = _r0_lattice(table, method, segment, scheme)
+    lattice = _r0_lattice(table, method, segment, scheme, anchor_set=anchor_set)
     points = lattice["points"]
     fitted_array = lattice["fitted"]
     sd_array = lattice["fitted_sd"]

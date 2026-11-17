@@ -240,6 +240,7 @@ def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
                         "method": "B1",
                         "segment": "cl",
                         "scheme": "LOAO",
+                        "anchor_set": "candidate",
                         "tau_sim": tau,
                         "kappa_sim": kappa,
                         "ell0": ell,
@@ -253,25 +254,31 @@ def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
                     }
                 )
     table = pd.DataFrame(rows)
-    p_star, r0, out, d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0))
+    p_star, r0, out, d2 = r0_inverse(
+        table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="candidate"
+    )
     assert p_star == (0.0, 0.0, 0.0)
     assert r0 == pytest.approx(2.0)
     assert not out and d2 == pytest.approx(0.0)
-    lower_tau = r0_inverse(table, "B1", "cl", "LOAO", (-1.0, 0.0, 0.0))
+    lower_tau = r0_inverse(table, "B1", "cl", "LOAO", (-1.0, 0.0, 0.0), anchor_set="candidate")
     assert not lower_tau[2]
-    upper_tau = r0_inverse(table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0))
+    upper_tau = r0_inverse(table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0), anchor_set="candidate")
     assert upper_tau[2]
     envelope_table = table.copy()
     envelope_table.loc[envelope_table["tau_sim"] == 1.0, "tau_hat_sd"] = 10.0
-    interior_range = r0_inverse(envelope_table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0))
+    interior_range = r0_inverse(
+        envelope_table, "B1", "cl", "LOAO", (2.0, 0.0, 0.0), anchor_set="candidate"
+    )
     assert not interior_range[2]
-    interior = r0_inverse(table, "B1", "cl", "LOAO", (0.5, 0.5, 0.0))
+    interior = r0_inverse(table, "B1", "cl", "LOAO", (0.5, 0.5, 0.0), anchor_set="candidate")
     assert interior[0] == (0.5, 0.5, 0.0)
     assert interior[1] == pytest.approx(3.0)
 
     deterministic = table.copy()
     deterministic[["tau_hat_sd", "kappa_hat_sd", "ell_hat_sd"]] = 0.0
-    no_point = r0_inverse(deterministic, "B1", "cl", "LOAO", (0.5, 0.5, 0.25))
+    no_point = r0_inverse(
+        deterministic, "B1", "cl", "LOAO", (0.5, 0.5, 0.25), anchor_set="candidate"
+    )
     assert no_point[0] is None and np.isnan(no_point[1]) and no_point[2] and np.isinf(no_point[3])
 
 
@@ -286,6 +293,7 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
                         "method": "B1",
                         "segment": "cl",
                         "scheme": "LOAO",
+                        "anchor_set": "candidate",
                         "tau_sim": tau,
                         "kappa_sim": kappa,
                         "ell0": ell,
@@ -299,7 +307,7 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
                     }
                 )
     table = pd.DataFrame(rows)
-    lattice = _r0_lattice(table, "B1", "cl", "LOAO")
+    lattice = _r0_lattice(table, "B1", "cl", "LOAO", anchor_set="candidate")
     assert 0.3 in set(lattice["points"][:, 0])
     expected = np.asarray(
         [
@@ -311,12 +319,58 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
         ]
     )
     np.testing.assert_allclose(lattice["fitted"], expected)
-    p_star, r0, out, d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, -1.0))
+    p_star, r0, out, d2 = r0_inverse(
+        table, "B1", "cl", "LOAO", (0.0, 0.0, -1.0), anchor_set="candidate"
+    )
     assert p_star == (0.0, 0.0, -1.0)
     assert r0 == pytest.approx(1.0)
     assert not out and d2 >= 0
-    large_d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8))
+    large_d2 = r0_inverse(
+        table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8), anchor_set="candidate"
+    )
     assert not large_d2[2] and large_d2[3] > 0
+
+
+def test_r0_inverse_selects_the_requested_anchor_tier_and_rejects_duplicates() -> None:
+    """P7e: the inverse must never mix candidate and sensitivity calibration rows."""
+    rows = []
+    for anchor_set, r0 in (("candidate", 2.0), ("with_sensitivity", 9.0)):
+        for tau in (0.0, 1.0):
+            for kappa in (0.0, 1.0):
+                for ell in (-1.0, 1.0):
+                    rows.append(
+                        {
+                            "method": "B1",
+                            "segment": "cl",
+                            "scheme": "LOAO",
+                            "anchor_set": anchor_set,
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell,
+                            "r0": r0,
+                            "tau_hat_mean": tau,
+                            "kappa_hat_mean": kappa,
+                            "ell_hat_mean": ell,
+                            "tau_hat_sd": 0.1,
+                            "kappa_hat_sd": 0.1,
+                            "ell_hat_sd": 0.1,
+                        }
+                    )
+    table = pd.DataFrame(rows)
+    with pytest.raises(TypeError):
+        r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0))
+    candidate = r0_inverse(
+        table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="candidate"
+    )
+    sensitivity = r0_inverse(
+        table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="with_sensitivity"
+    )
+    assert candidate[1] == pytest.approx(2.0)
+    assert sensitivity[1] == pytest.approx(9.0)
+
+    duplicate = pd.concat([table, table.iloc[[0]]], ignore_index=True)
+    with pytest.raises(DataContractError, match="duplicate"):
+        r0_inverse(duplicate, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="candidate")
 
 
 def _interp_reference(table: pd.DataFrame, point: tuple[float, float, float], column: str) -> float:
@@ -719,6 +773,7 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
                                 "method": method,
                                 "segment": "cl",
                                 "scheme": scheme,
+                                    "anchor_set": "candidate",
                                 "tau_sim": tau,
                                 "kappa_sim": kappa,
                                 "ell0": ell,
