@@ -13,6 +13,7 @@ import pytest
 from lgi.errors import DataContractError
 from lgi.powersim import (
     PREREG_SEED,
+    SimulationResult,
     _run_dataset,
     calibrate_margin,
     null_d2_quantile,
@@ -24,15 +25,17 @@ from lgi.powersim import (
 from scripts.prereg0d1 import (
     _aggregate_indexed_records,
     _bootstrap_probe,
+    _dataset_worker,
     _e2prime_dataset,
     _full_run_components,
+    _initialize_worker,
     _parallel_component_tasks,
     _parallel_decision_component,
     _parallel_margin_evaluate,
     _power_table,
+    _prepare_probe,
     _probe_mean_time,
     _probe_projection_seconds,
-    _prepare_probe,
     _probe_worker_context,
     _r0_grid_component,
     _run_component_dataset,
@@ -74,9 +77,7 @@ def test_e2prime_dataset_reads_ea_states_and_fits_primary_tc_windows(
 
     monkeypatch.setattr("scripts.prereg0d1._read_e2prime_unit", fake_reader)
     monkeypatch.setattr("scripts.prereg0d1.fit_b1", fake_fit)
-    monkeypatch.setattr(
-        "scripts.prereg0d1.predict_b1", lambda _fit, values: np.asarray(values)
-    )
+    monkeypatch.setattr("scripts.prereg0d1.predict_b1", lambda _fit, values: np.asarray(values))
     data = {
         "genes": ["g1", "g2"],
         "design": {"n_source": [2, 2], "n_target": [2, 2]},
@@ -98,6 +99,74 @@ def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units()
     assert _probe_mean_time(40.0, "bootstrap_null", 20) == pytest.approx(0.1)
     assert _probe_mean_time(15.0, "decision", 5) == pytest.approx(3.0)
     assert _probe_projection_seconds(2.0, 3.0, (10.0, 20.0), (2.0, 4.0)) == pytest.approx(15.0)
+
+
+def test_stream6_reuses_one_generator_for_draw_and_both_bootstraps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P17/M stream-6: draw, R-tilde bootstrap, and contrast share one generator."""
+    rng_ids: list[int] = []
+    design = {
+        "anchors": pd.DataFrame({"unit_id": ["u1", "u2", "u3"], "batch": ["b1", "b2", "b3"]}),
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+    }
+    data = {
+        "design": design,
+        "mu": np.ones((3, 1)),
+        "s2_source": np.ones((3, 1)),
+        "s2_target": np.ones((3, 1)),
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+        "genes": ["g1"],
+    }
+    simulated = SimulationResult(
+        [np.ones((2, 1))] * 3,
+        [np.ones((2, 1))] * 3,
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.zeros(1),
+        np.ones(1),
+    )
+
+    def fake_simulate(*args: object, **kwargs: object) -> SimulationResult:
+        del args
+        rng_ids.append(id(kwargs["rng"]))
+        return simulated
+
+    def fake_bootstrap(*args: object, **kwargs: object) -> object:
+        del args
+        rng_ids.append(id(kwargs["rng"]))
+        return SimpleNamespace(lo=0.9, hi=1.1, discarded=0, computed=True)
+
+    monkeypatch.setattr("scripts.prereg0d1.simulate", fake_simulate)
+    monkeypatch.setattr(
+        "scripts.prereg0d1._run_component_dataset",
+        lambda *args, **kwargs: [
+            {"method": "B1", "r_tilde": 1.0},
+            {"method": "B1g", "r_tilde": 1.0},
+        ],
+    )
+    monkeypatch.setattr("scripts.prereg0d1.hierarchical_bootstrap", fake_bootstrap)
+    _initialize_worker({"data": data, "r0": pd.DataFrame(), "availability": pd.DataFrame()})
+    _dataset_worker(
+        {
+            "component": "bootstrap_null",
+            "stream": 6,
+            "segment": 0,
+            "segment_name": "cl",
+            "i": 0,
+            "j": 0,
+            "dataset_index": 0,
+            "n_boot_sim": 1,
+        }
+    )
+    assert len(rng_ids) == 3
+    assert len(set(rng_ids)) == 1
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(
@@ -183,17 +252,41 @@ def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
         del kwargs
         order.append("calibration")
         return pd.DataFrame(
-            {"segment": [args[1]], "tau": [0.0], "kappa": [0.0], "ell0": [0.0], "c_m": [margin_c]}
+            {
+                "segment": [args[1]],
+                "tau": [0.0],
+                "kappa": [0.0],
+                "ell0": [0.0],
+                "c_m": [margin_c],
+                "p_sufficient": [0.8],
+                "no_p_count": [0],
+            }
         )
 
     def decision(*args: object, **kwargs: object) -> pd.DataFrame:
         """Record decision scenarios and check the margin scale."""
-        del args
+        segment = str(args[1])
         scenario = str(kwargs["scenario"])
         order.append(scenario)
         if scenario == "at_margin":
             assert kwargs["margin_c"][(0.0, 0.0, 0.0)] == margin_c
-        return pd.DataFrame({"segment": ["cl"], "scenario": [scenario]})
+        result = pd.DataFrame(
+            {
+                "segment": [segment],
+                "scenario": [scenario],
+                "tau": [0.0],
+                "kappa": [0.0],
+                "ell0": [0.0],
+                "p_sufficient": [0.8],
+                "p_sufficient_lower": [0.8],
+                "p_sufficient_upper": [0.01],
+                "p_clearly_upper": [0.01],
+            }
+        )
+        result.attrs["records"] = [
+            {"segment": segment, "scenario": scenario, "d2": 1.0, "no_p": False}
+        ]
+        return result
 
     def reported(*args: object, **kwargs: object) -> pd.DataFrame:
         """Record reported scenarios."""
@@ -262,11 +355,85 @@ def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
     }
     assert {"method", "segment", "r0"}.issubset(result["r0.tsv"].columns)
     assert {"scenario", "segment"}.issubset(result["power.tsv"].columns)
-    assert {"c_m", "segment"}.issubset(result["margin_calibration.tsv"].columns)
+    assert {"c_m", "p_sufficient", "no_p_count", "segment"}.issubset(
+        result["margin_calibration.tsv"].columns
+    )
+    assert result["margin_calibration.tsv"].loc[0, "p_sufficient"] == pytest.approx(0.8)
     assert {"sufficient", "adverse_valid"}.issubset(result["availability.tsv"].columns)
     assert {"mean_lo", "mean_hi", "coverage"}.issubset(result["bootstrap_null.tsv"].columns)
     assert {"r0", "r0_se"}.issubset(result["e2prime_r0.tsv"].columns)
+    assert {
+        "n_sufficient_points",
+        "n_adverse_points",
+        "n_sufficient_cells",
+        "n_adverse_valid_cells",
+    }.issubset(result["summary0d1.tsv"].columns)
+    assert result["summary0d1.tsv"]["n_sufficient_points"].tolist() == [1, 1]
     assert result["summary0d1.tsv"].loc[0, "status"] == "completed"
+
+
+def test_reduced_component_runner_is_byte_deterministic(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """P17: the script component runner repeats every reduced table byte-for-byte."""
+    anchors = pd.DataFrame(
+        {
+            "unit_id": [f"u{index}" for index in range(5)],
+            "clade": ["ABal", "ABar", "C", "MS", "E"],
+            "group": ["AB", "AB", "C", "MS", "E"],
+            "stage": ["15", "28", "51", "51", "51"],
+            "batch": ["b1|b2"] * 5,
+        }
+    )
+    design = {
+        "anchors": anchors,
+        "n_source": [2] * 5,
+        "n_target": [2] * 5,
+        "source_replicates": [["s1", "s2"]] * 5,
+        "target_replicates": [["b1", "b2"]] * 5,
+    }
+    data = {
+        "design": design,
+        "mu": np.arange(10, dtype=float).reshape(5, 2) + 1.0,
+        "s2_source": np.ones((5, 2)),
+        "s2_target": np.ones((5, 2)),
+        "sigma_source": np.ones(2) * 0.1,
+        "sigma_target": np.ones(2) * 0.1,
+        "estimation_mask": np.ones(2, dtype=bool),
+        "genes": ["g1", "g2"],
+        "anchor_set": "candidate",
+    }
+    monkeypatch.setattr(
+        "scripts.prereg0d1._segment_inputs",
+        lambda _segment, *, anchor_set: {**data, "anchor_set": anchor_set},
+    )
+    monkeypatch.setattr("scripts.prereg0d1._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+    monkeypatch.setattr("lgi.powersim._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(
+        "scripts.prereg0d1.calibrate_margin",
+        lambda _evaluate, *, base_draws: SimpleNamespace(
+            c_m=0.5, steps=9, evaluations=11, no_p_count=0
+        ),
+    )
+    outputs: list[dict[str, bytes]] = []
+    for run_index in (1, 2):
+        frames = _full_run_components(
+            {"cl": data},
+            segments=("cl",),
+            grid_points=((0.0, 0.0, 0.0),),
+            decision_points=((0.0, 0.0, 0.0),),
+            n_r0=5,
+            n_sim=5,
+            n_boot_sim=5,
+        )
+        directory = tmp_path / f"run{run_index}"
+        directory.mkdir()
+        outputs.append({})
+        for name, frame in frames.items():
+            path = directory / name
+            frame.to_csv(path, sep="\t", index=False, lineterminator="\n")
+            outputs[-1][name] = path.read_bytes()
+    assert outputs[0] == outputs[1]
 
 
 def test_parallel_workers_are_deterministic_reusable_and_index_ordered(tmp_path) -> None:
@@ -959,7 +1126,7 @@ def test_r0_and_power_components_keep_the_frozen_output_contract() -> None:
     assert "TAU_DEC" not in r0_source
     assert "run_scenario" in power_source
     assert '"d2_q99"' in full_source
-    assert '"d2_q99": null_row["d2_q99"]' in full_source
+    assert '"d2_q99": d2_q99' in full_source
     assert '"power.tsv": power' in full_source
 
 

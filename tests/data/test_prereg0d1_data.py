@@ -7,7 +7,6 @@ import pandas as pd
 import pytest
 
 from lgi.paths import DERIVED_DIR
-from lgi.powersim import null_d2_quantile
 from scripts.phase1_d7 import _rebuild_lobo_eligibility
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
@@ -172,9 +171,18 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
     assert set(sensitivity["segment"]) == {"cl"}
     assert set(sensitivity["scheme"]) == {"LOAO"}
     power = pd.read_csv(output / "power.tsv", sep="\t", keep_default_na=False)
+    calibration = pd.read_csv(output / "margin_calibration.tsv", sep="\t", keep_default_na=False)
     availability = pd.read_csv(output / "availability.tsv", sep="\t", keep_default_na=False)
+    summary = pd.read_csv(output / "summary0d1.tsv", sep="\t", keep_default_na=False)
     assert {"d2_median", "d2_q99", "n_no_p"}.issubset(power.columns)
+    assert {"p_sufficient", "no_p_count"}.issubset(calibration.columns)
     assert {"sufficient", "adverse_valid"}.issubset(availability.columns)
+    assert {
+        "n_sufficient_points",
+        "n_adverse_points",
+        "n_sufficient_cells",
+        "n_adverse_valid_cells",
+    }.issubset(summary.columns)
     assert power.groupby("segment").size().to_dict() == {"cl": 81, "tc": 81}
     assert availability.groupby("segment").size().to_dict() == {"cl": 36, "tc": 36}
     for segment, cells in availability.groupby("segment", sort=False):

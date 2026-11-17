@@ -24,8 +24,7 @@ import numpy as np
 import pandas as pd
 
 from lgi import anchors as anchor_module
-from lgi import census, timing
-from lgi import pseudobulk
+from lgi import census, pseudobulk, timing
 from lgi.b1 import (
     fit_b1,
     fit_b1g,
@@ -217,7 +216,9 @@ def _lobo_refit(
     }
 
 
-def _lobo_refit_draws(root: Path, config: dict[str, object]) -> dict[str, tuple[dict[str, object], SimulationResult]]:
+def _lobo_refit_draws(
+    root: Path, config: dict[str, object]
+) -> dict[str, tuple[dict[str, object], SimulationResult]]:
     """Build one refitted Large draw and design for each held-out LOBO batch."""
     required = (
         root / "anchors" / "observations_cole.tsv",
@@ -244,9 +245,7 @@ def _lobo_refit_draws(root: Path, config: dict[str, object]) -> dict[str, tuple[
     window_rows: dict[tuple[str, str], tuple[object, dict[str, object]]] = {}
     intervals_large = pd.concat([intervals_large_a], ignore_index=True)
     for window in windows:
-        row = census.check_unit_window(
-            window, obs_cole, obs_large, intervals_cole, intervals_large
-        )
+        row = census.check_unit_window(window, obs_cole, obs_large, intervals_cole, intervals_large)
         row.update(
             {
                 "unit_id": window.unit.unit_id,
@@ -619,11 +618,7 @@ def _score_segment(
     segment: str,
 ) -> list[dict[str, object]]:
     """Score one segment, refitting Large pseudobulks for every LOBO batch."""
-    schemes = (
-        ("LOAO", "LOCO", "LOBO", "stage")
-        if segment == "cl"
-        else ("LOAO", "LOCO", "stage")
-    )
+    schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
     lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
     if not lobo_refits:
         return _run_dataset(
@@ -669,6 +664,26 @@ def _score_segment(
     return records
 
 
+def _availability_d2_q99(availability: pd.DataFrame, segment: str) -> float:
+    """Read the one frozen null d² reference for a Phase 1 segment."""
+    required = {"segment", "d2_q99"}
+    if not required.issubset(availability.columns):
+        raise DataContractError("availability lacks the segment d2_q99 reference")
+    values = (
+        pd.to_numeric(
+            availability.loc[availability["segment"].astype(str).eq(segment), "d2_q99"],
+            errors="coerce",
+        )
+        .dropna()
+        .unique()
+    )
+    if len(values) != 1:
+        raise DataContractError(
+            f"availability must contain one finite d2_q99 for segment {segment!r}"
+        )
+    return float(values[0])
+
+
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
@@ -691,6 +706,8 @@ def run(data_root: Path) -> Path:
     output_dir = data_root / "phase1"
     output_dir.mkdir(parents=True, exist_ok=True)
     d7_results = pd.DataFrame(records)
+    d2_references = {segment: _availability_d2_q99(availability, segment) for segment in configs}
+    d7_results["d2_q99"] = d7_results["segment"].map(d2_references)
     write_tsv(d7_results, output_dir / "d7_results.tsv")
     if "cl" in configs and (data_root / "anchors" / "observations_large.tsv").is_file():
         lobo = _rebuild_lobo_eligibility(data_root)

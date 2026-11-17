@@ -162,6 +162,7 @@ def test_lobo_refit_uses_refit_intervals_and_reports_test_train(
                 "u": [2.0],
             }
         )
+
     def fake_eligibility(*args: object, **kwargs: object) -> pd.DataFrame:
         assert set(args[2]["dataset"].astype(str)) == {"cole"}
         assert set(args[3]["dataset"].astype(str)) == {"large"}
@@ -365,9 +366,7 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
     assert p_star == (0.0, 0.0, -1.0)
     assert r0 == pytest.approx(1.0)
     assert not out and d2 >= 0
-    large_d2 = r0_inverse(
-        table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8), anchor_set="candidate"
-    )
+    large_d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8), anchor_set="candidate")
     assert not large_d2[2] and large_d2[3] > 0
 
 
@@ -399,9 +398,7 @@ def test_r0_inverse_selects_the_requested_anchor_tier_and_rejects_duplicates() -
     table = pd.DataFrame(rows)
     with pytest.raises(TypeError):
         r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0))
-    candidate = r0_inverse(
-        table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="candidate"
-    )
+    candidate = r0_inverse(table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="candidate")
     sensitivity = r0_inverse(
         table, "B1", "cl", "LOAO", (0.0, 0.0, 0.0), anchor_set="with_sensitivity"
     )
@@ -813,7 +810,7 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
                                 "method": method,
                                 "segment": "cl",
                                 "scheme": scheme,
-                                    "anchor_set": "candidate",
+                                "anchor_set": "candidate",
                                 "tau_sim": tau,
                                 "kappa_sim": kappa,
                                 "ell0": ell,
@@ -829,7 +826,15 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
     pd.DataFrame(r0_rows).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
     pd.DataFrame(
         [
-            {"tau": tau, "kappa": kappa, "ell0": ell, "sufficient": "true", "adverse_valid": "true"}
+            {
+                "segment": "cl",
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell,
+                "sufficient": "true",
+                "adverse_valid": "true",
+                "d2_q99": 7.5,
+            }
             for tau in (0.0, 1.0)
             for kappa in (0.0, 1.0)
             for ell in (-1.0, 1.0)
@@ -864,3 +869,6 @@ def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) 
     assert (result["method"] == "B0").any()
     assert {"jackknife_lo", "jackknife_hi"}.issubset(result.columns)
     assert result["jackknife_lo"].notna().any()
+    d7_results = pd.read_csv(phase1_dir / "d7_results.tsv", sep="\t", keep_default_na=False)
+    assert {"d2", "d2_q99"}.issubset(d7_results.columns)
+    assert d7_results["d2_q99"].astype(float).eq(7.5).all()

@@ -44,6 +44,7 @@ predict_b1 = importlib.import_module("lgi.b1").predict_b1
 _endpoint = importlib.import_module("lgi.endpoint")
 _clade_from_cells = _endpoint._clade_from_cells
 _r0_lattice = _endpoint._r0_lattice
+decision_cell = _endpoint.decision_cell
 e2prime = _endpoint.e2prime
 folds = _endpoint.folds
 hierarchical_bootstrap = _endpoint.hierarchical_bootstrap
@@ -285,20 +286,11 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
 
         output: list[dict[str, object]] = []
         for statistic_name, null_value in (("R_tilde", 1.0), ("contrast", 0.0)):
-            bootstrap_rng = np.random.default_rng(
-                [
-                    6,
-                    segment_index,
-                    dataset_index,
-                    1 if statistic_name == "contrast" else 0,
-                    PREREG_SEED,
-                ]
-            )
             result = hierarchical_bootstrap(
                 base_source,
                 base_target,
                 lambda left, right, name=statistic_name: statistic(left, right, name),
-                rng=bootstrap_rng,
+                rng=rng,
                 n_boot=int(task["n_boot_sim"]),
                 min_train_windows=3,
             )
@@ -659,7 +651,11 @@ def _synthetic_r0_table() -> pd.DataFrame:
 
 
 def _probe_availability() -> pd.DataFrame:
-    """Return a fully available decision lattice for timing-only execution."""
+    """Return the all-available lattice used while simulation determines availability.
+
+    The real run uses this non-circular lattice while it computes the power and validity
+    tables; the simulated rates, not this helper, determine the final availability table.
+    """
     return pd.DataFrame(
         [
             {
@@ -1253,9 +1249,13 @@ def _probe_projection_seconds(
     """Add the disjoint probe setup and speedup-adjusted component terms."""
     if len(serial_seconds) != len(speedups) or any(float(value) <= 0 for value in speedups):
         raise DataContractError("probe projection terms are not aligned and positive")
-    return float(parent_one_time) + float(parallel_one_time) + sum(
-        float(seconds) / float(speedup)
-        for seconds, speedup in zip(serial_seconds, speedups, strict=True)
+    return (
+        float(parent_one_time)
+        + float(parallel_one_time)
+        + sum(
+            float(seconds) / float(speedup)
+            for seconds, speedup in zip(serial_seconds, speedups, strict=True)
+        )
     )
 
 
@@ -1686,6 +1686,38 @@ def _power_table(records: list[dict[str, object]], segment: str) -> pd.DataFrame
     return pd.concat(output, ignore_index=True)
 
 
+def _decision_summary(availability: pd.DataFrame, segments: Sequence[str]) -> pd.DataFrame:
+    """Count passing decision points and locally certified cells per segment."""
+    rows: list[dict[str, object]] = []
+    for segment in segments:
+        frame = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
+        if frame.empty:
+            raise DataContractError(f"availability is missing segment {segment!r}")
+        sufficient_points = int(frame["sufficient"].astype(bool).sum())
+        adverse_points = int(frame["adverse_valid"].astype(bool).sum())
+        axes = tuple(
+            sorted(frame[column].astype(float).unique()) for column in ("tau", "kappa", "ell0")
+        )
+        sufficient_cells = 0
+        adverse_cells = 0
+        if all(len(axis) >= 2 for axis in axes):
+            for point in product(*(axis[:-1] for axis in axes)):
+                cell = decision_cell(point, frame)
+                sufficient_cells += int(cell.sufficient)
+                adverse_cells += int(cell.adverse_valid)
+        rows.append(
+            {
+                "segment": segment,
+                "n_sufficient_points": sufficient_points,
+                "n_adverse_points": adverse_points,
+                "n_sufficient_cells": sufficient_cells,
+                "n_adverse_valid_cells": adverse_cells,
+                "status": "completed",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def _calibration_component(
     data: dict[str, object],
     segment: str,
@@ -1989,20 +2021,11 @@ def _bootstrap_null_component(
 
         bootstrap_results: list[tuple[str, object, float]] = []
         for statistic_name, null_value in (("R_tilde", 1.0), ("contrast", 0.0)):
-            bootstrap_rng = np.random.default_rng(
-                [
-                    6,
-                    segment_index,
-                    dataset_index,
-                    1 if statistic_name == "contrast" else 0,
-                    PREREG_SEED,
-                ]
-            )
             result = hierarchical_bootstrap(
                 base_source,
                 base_target,
                 lambda left, right, name=statistic_name: statistic(left, right, name),
-                rng=bootstrap_rng,
+                rng=draw_rng,
                 n_boot=n_boot_sim,
                 min_train_windows=3,
             )
@@ -2173,9 +2196,7 @@ def _full_run_components(
             )
         null_frames.append(null_power)
         margin_frames.append(margin_power)
-        d2_q99 = _powersim.null_d2_quantile(
-            null_power.attrs.get("records", []), segment=segment
-        )
+        d2_q99 = _powersim.null_d2_quantile(null_power.attrs.get("records", []), segment=segment)
         if {"tau", "kappa", "ell0"}.issubset(null_power.columns):
             for point in points:
                 tau, kappa, ell0 = point
@@ -2229,6 +2250,14 @@ def _full_run_components(
         )
 
     power = pd.concat([*null_frames, *margin_frames, *reported_frames], ignore_index=True)
+    margin_power = pd.concat(margin_frames, ignore_index=True)
+    if "p_sufficient" not in calibration.columns:
+        calibration = calibration.merge(
+            margin_power[["segment", "tau", "kappa", "ell0", "p_sufficient"]],
+            on=["segment", "tau", "kappa", "ell0"],
+            how="left",
+            validate="one_to_one",
+        )
     bootstrap_frames = [
         (
             _bootstrap_null_component(
@@ -2266,16 +2295,10 @@ def _full_run_components(
         )
     else:
         e2prime = pd.DataFrame(columns=["segment", "r0", "r0_se"])
-    summary = pd.DataFrame(
-        [
-            {
-                "status": "completed",
-                "n_r0_rows": len(r0),
-                "n_power_rows": len(power),
-                "n_availability_rows": len(availability_rows),
-            }
-        ]
-    )
+    summary = _decision_summary(pd.DataFrame(availability_rows), segments)
+    summary.insert(1, "n_r0_rows", len(r0))
+    summary.insert(2, "n_power_rows", len(power))
+    summary.insert(3, "n_availability_rows", len(availability_rows))
     return {
         "r0.tsv": r0,
         "power.tsv": power,
