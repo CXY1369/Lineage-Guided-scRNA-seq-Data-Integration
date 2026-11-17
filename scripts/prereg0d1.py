@@ -17,39 +17,55 @@ Phase 0d1 task spec §§5.2–5.3 and implementation charter §§2.7–2.8.
 from __future__ import annotations
 
 import argparse
+import importlib
+import multiprocessing as mp
+import os
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from functools import partial
 from itertools import product
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
+for _thread_variable in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+):
+    os.environ[_thread_variable] = "1"
 
-from lgi.b1 import founder_group
-from lgi.endpoint import _clade_from_cells, _r0_lattice, e2prime, folds, hierarchical_bootstrap
-from lgi.errors import DataContractError
-from lgi.paths import DERIVED_DIR
-from lgi.powersim import (
-    PREREG_SEED,
-    SimulationResult,
-    _fit_coordinates,
-    _run_dataset,
-    _score_method,
-    calibrate_margin,
-    null_d2_quantile,
-    r0_grid,
-    run_scenario,
-    simulate,
-    simulate_e2prime,
-)
-from lgi.provenance import start_run
-from lgi.tables import write_tsv
+np = importlib.import_module("numpy")
+pd = importlib.import_module("pandas")
+
+founder_group = importlib.import_module("lgi.b1").founder_group
+_endpoint = importlib.import_module("lgi.endpoint")
+_clade_from_cells = _endpoint._clade_from_cells
+_r0_lattice = _endpoint._r0_lattice
+e2prime = _endpoint.e2prime
+folds = _endpoint.folds
+hierarchical_bootstrap = _endpoint.hierarchical_bootstrap
+DataContractError = importlib.import_module("lgi.errors").DataContractError
+DERIVED_DIR = importlib.import_module("lgi.paths").DERIVED_DIR
+_powersim = importlib.import_module("lgi.powersim")
+PREREG_SEED = _powersim.PREREG_SEED
+SimulationResult = _powersim.SimulationResult
+_fit_coordinates = _powersim._fit_coordinates
+_run_dataset = _powersim._run_dataset
+_score_method = _powersim._score_method
+calibrate_margin = _powersim.calibrate_margin
+r0_grid = _powersim.r0_grid
+run_scenario = _powersim.run_scenario
+simulate = _powersim.simulate
+simulate_e2prime = _powersim.simulate_e2prime
+start_run = importlib.import_module("lgi.provenance").start_run
+write_tsv = importlib.import_module("lgi.tables").write_tsv
 
 N_BOOT_SIM = 200
 N_R0 = 200
 N_SIM = 1000
 N_BOOT = 2000
+PREREG_WORKERS = os.cpu_count() or 1
 POWER_MIN = 0.80
 VALIDITY_MAX = 0.05
 TAU_GRID = (0.0, 0.25, 0.5, 1.0, 2.0, 3.0)
@@ -58,6 +74,404 @@ ELL0_GRID = (-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0)
 TAU_DEC = (0.0, 0.5, 1.0, 2.0)
 KAPPA_DEC = (0.0, 0.5, 1.0)
 ELL0_DEC = (-1.0, 0.0, 1.0)
+
+_WORKER_CONTEXT: dict[str, object] = {}
+
+
+def _initialize_worker(context: dict[str, object]) -> None:
+    """Initialize one process with its private preregistration context and cache."""
+    global _WORKER_CONTEXT
+    _WORKER_CONTEXT = context
+    table = context.get("table")
+    lattice_keys = context.get("lattice_keys", ())
+    if isinstance(table, pd.DataFrame):
+        for method, segment, scheme in lattice_keys:
+            _r0_lattice(table, method, segment, scheme)
+
+
+def _worker_warmup() -> None:
+    """Force one submitted task through an initialized worker process."""
+
+
+def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
+    """Execute one importable worker task using only its own indexed generator."""
+    component = str(task["component"])
+    if component == "random_probe":
+        rng = np.random.default_rng(
+            [int(task["stream"]), int(task["segment"]), int(task["i"]), int(task["j"]), PREREG_SEED]
+        )
+        return {
+            "stream": int(task["stream"]),
+            "segment": int(task["segment"]),
+            "i": int(task["i"]),
+            "j": int(task["j"]),
+            "value": float(rng.normal()),
+        }
+    context = _WORKER_CONTEXT
+    data = context.get("data")
+    if not isinstance(data, Mapping):
+        raise DataContractError("worker context is missing simulation data")
+    segment = str(task["segment_name"])
+    segment_index = int(task["segment"])
+    point_index = int(task.get("point_index", task["i"]))
+    dataset_index = int(task.get("dataset_index", task["j"]))
+    stream = int(task["stream"])
+    rng = np.random.default_rng([stream, segment_index, point_index, dataset_index, PREREG_SEED])
+    tau = float(task.get("tau", 0.0))
+    kappa = float(task.get("kappa", 0.0))
+    ell0 = float(task.get("ell0", 0.0))
+    eta = np.zeros_like(data["mu"])
+    if component == "reported" and float(task.get("c", 0.0)):
+        variance = (
+            data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
+        )
+        variance += (
+            data["sigma_source"][None, :] ** 2 / np.asarray(data["design"]["n_source"])[:, None]
+        )
+        if str(task.get("reported_kind")) == "group":
+            groups = data["design"]["anchors"]["group"].astype(str).tolist()
+            group_noise = {
+                group: rng.normal(0.0, np.sqrt(variance[0])) for group in dict.fromkeys(groups)
+            }
+            xi = np.asarray([group_noise[group] for group in groups])
+        else:
+            xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
+        eta = float(task["c"]) * xi
+    if component in {"decision", "margin"} and str(task.get("scenario")) == "at_margin":
+        variance = (
+            data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
+        )
+        variance += (
+            np.exp(2.0 * ell0)
+            * data["sigma_source"][None, :] ** 2
+            / np.asarray(data["design"]["n_source"])[:, None]
+        )
+        eta = float(task["margin_c"]) * rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
+    if component == "r0_grid":
+        draw = simulate(
+            data["design"],
+            data["mu"],
+            data["s2_source"],
+            data["s2_target"],
+            tau,
+            kappa,
+            ell0,
+            eta,
+            rng=rng,
+        )
+        coordinates = _fit_coordinates(
+            draw,
+            data["design"],
+            data["sigma_source"],
+            data["sigma_target"],
+            data["estimation_mask"],
+        )
+        schemes = (
+            ("LOAO", "LOCO", "LOBO", "stage")
+            if segment == "cl"
+            else (
+                "LOAO",
+                "LOCO",
+                "stage",
+            )
+        )
+        records = [
+            {
+                "method": method,
+                "scheme": scheme,
+                "r_raw": _score_method(
+                    draw,
+                    data["design"],
+                    segment,
+                    scheme,
+                    method,
+                    data["sigma_source"],
+                    data["sigma_target"],
+                    data["estimation_mask"],
+                    1.0,
+                ),
+                "tau_hat": coordinates[0],
+                "kappa_hat": coordinates[1],
+                "ell_bar": coordinates[2],
+            }
+            for method in ("B0", "B1", "B1g")
+            for scheme in schemes
+        ]
+        return {
+            "stream": stream,
+            "segment": segment_index,
+            "i": dataset_index,
+            "j": int(task["j"]),
+            "point_index": point_index,
+            "tau": tau,
+            "kappa": kappa,
+            "ell0": ell0,
+            "records": records,
+        }
+    if component == "e2prime":
+        counts = np.asarray(data["design"]["n_target"], dtype=int)
+        draw = simulate_e2prime(
+            {"n_target": counts},
+            data["mu"],
+            data["mu"] * 1.01,
+            data["s2_target"],
+            rng=rng,
+        )
+        means: list[np.ndarray] = []
+        offset = 0
+        for count in counts:
+            means.append(draw[offset : offset + count].mean(axis=0))
+            offset += count
+        variance = data["sigma_target"][None, :] ** 2 / counts[:, None]
+        return {
+            "stream": stream,
+            "segment": segment_index,
+            "i": dataset_index,
+            "j": int(task["j"]),
+            "r0": float(e2prime(data["mu"], np.asarray(means), variance)),
+        }
+    if component == "bootstrap_null":
+        units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
+        draw = simulate(
+            data["design"],
+            data["mu"],
+            data["s2_source"],
+            data["s2_target"],
+            0.0,
+            0.0,
+            0.0,
+            np.zeros_like(data["mu"]),
+            rng=rng,
+        )
+        base_source = {
+            unit: values for unit, values in zip(units, draw.source_replicates, strict=True)
+        }
+        base_target = {
+            unit: values for unit, values in zip(units, draw.target_replicates, strict=True)
+        }
+
+        def statistic(
+            source_draw: dict[str, np.ndarray],
+            target_draw: dict[str, np.ndarray],
+            statistic_name: str,
+        ) -> float:
+            """Score one resampled null dataset under one bootstrap statistic."""
+            design = dict(data["design"])
+            design["n_source"] = [source_draw[unit].shape[0] for unit in units]
+            design["n_target"] = [target_draw[unit].shape[0] for unit in units]
+            design["source_replicates"] = [
+                [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])]
+                for unit in units
+            ]
+            design["target_replicates"] = [
+                [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])]
+                for unit in units
+            ]
+            resampled = SimulationResult(
+                [source_draw[unit] for unit in units],
+                [target_draw[unit] for unit in units],
+                np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
+                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
+                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
+                np.zeros(len(data["genes"])),
+                np.ones(len(data["genes"])),
+            )
+            records = _run_component_dataset(
+                "bootstrap_null",
+                design=design,
+                draw=resampled,
+                sigma_source=data["sigma_source"],
+                sigma_target=data["sigma_target"],
+                estimation_mask=data["estimation_mask"],
+                r0_table=context["r0"],
+                availability=context["availability"],
+                segment=segment,
+            )
+            values = {
+                str(item["method"]): float(item["r_tilde"])
+                for item in records
+                if np.isfinite(item["r_tilde"])
+            }
+            return values["B1"] if statistic_name == "R_tilde" else values["B1g"] - values["B1"]
+
+        output: list[dict[str, object]] = []
+        for statistic_name, null_value in (("R_tilde", 1.0), ("contrast", 0.0)):
+            bootstrap_rng = np.random.default_rng(
+                [
+                    6,
+                    segment_index,
+                    dataset_index,
+                    1 if statistic_name == "contrast" else 0,
+                    PREREG_SEED,
+                ]
+            )
+            result = hierarchical_bootstrap(
+                base_source,
+                base_target,
+                lambda left, right, name=statistic_name: statistic(left, right, name),
+                rng=bootstrap_rng,
+                n_boot=int(task["n_boot_sim"]),
+                min_train_windows=3,
+            )
+            output.append(
+                {
+                    "segment": segment,
+                    "statistic": statistic_name,
+                    "dataset_index": dataset_index,
+                    "mean_lo": result.lo,
+                    "mean_hi": result.hi,
+                    "coverage": float(result.lo <= null_value <= result.hi)
+                    if result.computed
+                    else np.nan,
+                    "discarded": result.discarded,
+                    "computed": result.computed,
+                }
+            )
+        return {
+            "stream": stream,
+            "segment": segment_index,
+            "i": dataset_index,
+            "j": int(task["j"]),
+            "bootstrap_rows": output,
+        }
+    if component in {"decision", "margin", "reported"}:
+        draw = simulate(
+            data["design"],
+            data["mu"],
+            data["s2_source"],
+            data["s2_target"],
+            tau,
+            kappa,
+            ell0,
+            eta,
+            rng=rng,
+            shared_share=float(task.get("shared_share", 0.0)),
+        )
+        records = _run_component_dataset(
+            component,
+            design=data["design"],
+            draw=draw,
+            sigma_source=data["sigma_source"],
+            sigma_target=data["sigma_target"],
+            estimation_mask=data["estimation_mask"],
+            r0_table=context["r0"],
+            availability=context["availability"],
+            segment=segment,
+        )
+        selected = next(
+            item for item in records if item["method"] == "B1" and item["scheme"] == "LOAO"
+        )
+        result = dict(selected)
+        result.update(
+            {
+                "stream": stream,
+                "segment_index": segment_index,
+                "segment": segment_index,
+                "segment_name": segment,
+                "i": int(task["i"]),
+                "j": int(task["j"]),
+                "scenario": str(task.get("scenario", "")),
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell0,
+                "dataset_index": dataset_index,
+            }
+        )
+        return result
+    raise DataContractError(f"Unknown worker component {component!r}")
+
+
+def _parallel_component_tasks(
+    tasks: Sequence[Mapping[str, object]],
+    *,
+    workers: int,
+    context: dict[str, object],
+) -> list[dict[str, object]]:
+    """Run indexed tasks in processes and return them in preregistration order."""
+    if workers < 1:
+        raise DataContractError("workers must be positive")
+    task_list = [dict(task) for task in tasks]
+    process_context = mp.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=process_context,
+        initializer=_initialize_worker,
+        initargs=(context,),
+    ) as executor:
+        futures = [executor.submit(_dataset_worker, task) for task in task_list]
+        results = [future.result() for future in as_completed(futures)]
+    return sorted(
+        results,
+        key=lambda row: (
+            int(row["stream"]),
+            int(row["segment"]),
+            int(row["i"]),
+            int(row["j"]),
+        ),
+    )
+
+
+def _pool_results(
+    executor: ProcessPoolExecutor, tasks: Sequence[Mapping[str, object]]
+) -> list[dict[str, object]]:
+    """Collect pool results and sort them by the frozen task index."""
+    futures = [executor.submit(_dataset_worker, dict(task)) for task in tasks]
+    results = [future.result() for future in as_completed(futures)]
+    return sorted(
+        results,
+        key=lambda row: (
+            int(row["stream"]),
+            int(row["segment"]),
+            int(row["i"]),
+            int(row["j"]),
+        ),
+    )
+
+
+def _aggregate_indexed_records(
+    records: Sequence[Mapping[str, object]], *, value_key: str = "value"
+) -> float:
+    """Aggregate records in fixed stream/segment/index order."""
+    ordered = sorted(
+        records,
+        key=lambda row: (
+            int(row["stream"]),
+            int(row["segment"]),
+            int(row["i"]),
+            int(row["j"]),
+        ),
+    )
+    if not ordered:
+        raise DataContractError("cannot aggregate an empty record sequence")
+    total = 0.0
+    for row in ordered:
+        total += float(row[value_key])
+    return total / len(ordered)
+
+
+def _worker_ready() -> int:
+    """Return after a pool worker initializer has completed."""
+    return 1
+
+
+def _lattice_keys(table: pd.DataFrame, segment: str) -> list[tuple[str, str, str]]:
+    """Return available inverse-cache keys in the frozen method/scheme order."""
+    expected = [
+        (method, segment, scheme)
+        for method in ("B0", "B1", "B1g")
+        for scheme in (
+            ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+        )
+    ]
+    available = set(
+        zip(
+            table["method"].astype(str),
+            table["segment"].astype(str),
+            table["scheme"].astype(str),
+            strict=True,
+        )
+    )
+    return [key for key in expected if key in available]
 
 
 def _read_tsv(path: Path) -> pd.DataFrame:
@@ -341,10 +755,14 @@ def _run_component_dataset(
     """
     if component == "r0_grid":
         methods = ("B0", "B1", "B1g")
-        schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else (
-            "LOAO",
-            "LOCO",
-            "stage",
+        schemes = (
+            ("LOAO", "LOCO", "LOBO", "stage")
+            if segment == "cl"
+            else (
+                "LOAO",
+                "LOCO",
+                "stage",
+            )
         )
         with_jackknife = False
     elif component in {"decision", "reported"}:
@@ -385,15 +803,17 @@ def _prepare_probe(segment: str) -> dict[str, object]:
     table_started = time.perf_counter()
     table = _synthetic_r0_lookup()
     table_build_seconds = time.perf_counter() - table_started
-    schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else (
-        "LOAO",
-        "LOCO",
-        "stage",
+    schemes = (
+        ("LOAO", "LOCO", "LOBO", "stage")
+        if segment == "cl"
+        else (
+            "LOAO",
+            "LOCO",
+            "stage",
+        )
     )
     lattice_keys = [
-        (method, segment, scheme)
-        for method in ("B0", "B1", "B1g")
-        for scheme in schemes
+        (method, segment, scheme) for method in ("B0", "B1", "B1g") for scheme in schemes
     ]
     lattice_started = time.perf_counter()
     for method, lattice_segment, scheme in lattice_keys:
@@ -406,6 +826,357 @@ def _prepare_probe(segment: str) -> dict[str, object]:
         "table_build_seconds": table_build_seconds,
         "lattice_build_seconds": lattice_build_seconds,
         "lattice_keys": lattice_keys,
+    }
+
+
+def _probe_worker_context(preparation: Mapping[str, object]) -> dict[str, object]:
+    """Build the complete process context for one prepared timing-probe segment."""
+    return {
+        "data": preparation["data"],
+        "table": preparation["table"],
+        "r0": preparation["table"],
+        "availability": preparation["availability"],
+        "lattice_keys": preparation["lattice_keys"],
+    }
+
+
+def _probe_tasks(
+    component: str,
+    segment: str,
+    count: int,
+    *,
+    bootstrap_resamples: int = N_BOOT_SIM,
+) -> list[dict[str, object]]:
+    """Build the indexed worker tasks used for one component speedup measurement."""
+    segment_index = 0 if segment == "cl" else 1
+    stream = {
+        "r0_grid": 1,
+        "decision": 2,
+        "margin": 3,
+        "reported": 4,
+        "e2prime": 5,
+        "bootstrap_null": 6,
+    }[component]
+    tasks: list[dict[str, object]] = []
+    for index in range(count):
+        task: dict[str, object] = {
+            "component": component,
+            "stream": stream,
+            "segment": segment_index,
+            "segment_name": segment,
+            "i": index if component == "bootstrap_null" else 0,
+            "j": index if component != "bootstrap_null" else 0,
+            "point_index": 0,
+            "dataset_index": index,
+            "tau": 0.5,
+            "kappa": 0.25,
+            "ell0": 0.0,
+            "scenario": "null",
+        }
+        if component == "margin":
+            task.update({"scenario": "at_margin", "margin_c": 0.5})
+        elif component == "reported":
+            task.update({"scenario": "reported_anchor_0.5", "c": 0.5, "reported_kind": "anchor"})
+        elif component == "bootstrap_null":
+            task["n_boot_sim"] = bootstrap_resamples
+        tasks.append(task)
+    return tasks
+
+
+def _parallel_r0_grid_component(
+    data: dict[str, object],
+    segment: str,
+    *,
+    grid_points: tuple[tuple[float, float, float], ...],
+    n_datasets: int,
+    workers: int,
+    anchor_set: str,
+) -> pd.DataFrame:
+    """Compute the R0 grid with one process task per simulated dataset."""
+    tasks = [
+        {
+            "component": "r0_grid",
+            "stream": 1,
+            "segment": 0 if segment == "cl" else 1,
+            "segment_name": segment,
+            "i": point_index,
+            "j": dataset_index,
+            "point_index": point_index,
+            "tau": tau,
+            "kappa": kappa,
+            "ell0": ell0,
+            "dataset_index": dataset_index,
+        }
+        for point_index, (tau, kappa, ell0) in enumerate(grid_points)
+        for dataset_index in range(n_datasets)
+    ]
+    results = _parallel_component_tasks(tasks, workers=workers, context={"data": data})
+    grouped: dict[tuple[int, str, str], list[dict[str, object]]] = {}
+    for result in results:
+        for record in result["records"]:
+            grouped.setdefault(
+                (int(result["point_index"]), str(record["method"]), str(record["scheme"])), []
+            ).append(record)
+    rows: list[pd.DataFrame] = []
+    for point_index, (tau, kappa, ell0) in enumerate(grid_points):
+        for method in ("B0", "B1", "B1g"):
+            schemes = (
+                ("LOAO", "LOCO", "LOBO", "stage")
+                if segment == "cl"
+                else (
+                    "LOAO",
+                    "LOCO",
+                    "stage",
+                )
+            )
+            for scheme in schemes:
+                rows.append(
+                    r0_grid(
+                        grouped[(point_index, method, scheme)],
+                        method=method,
+                        segment=segment,
+                        scheme=scheme,
+                        tau_sim=tau,
+                        kappa_sim=kappa,
+                        ell0=ell0,
+                    )
+                )
+    result = pd.concat(rows, ignore_index=True)
+    result.insert(3, "anchor_set", anchor_set)
+    return result
+
+
+def _parallel_decision_component(
+    data: dict[str, object],
+    segment: str,
+    r0: pd.DataFrame,
+    availability: pd.DataFrame,
+    *,
+    decision_points: tuple[tuple[float, float, float], ...],
+    scenario: str,
+    n_datasets: int,
+    workers: int,
+    margin_c: Mapping[tuple[float, float, float], float] | None = None,
+) -> pd.DataFrame:
+    """Compute null or at-margin decision records in indexed worker tasks."""
+    tasks = []
+    for point_index, (tau, kappa, ell0) in enumerate(decision_points):
+        for dataset_index in range(n_datasets):
+            task: dict[str, object] = {
+                "component": "decision",
+                "stream": 2,
+                "segment": 0 if segment == "cl" else 1,
+                "segment_name": segment,
+                "i": point_index,
+                "j": dataset_index,
+                "point_index": point_index,
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell0,
+                "scenario": scenario,
+                "dataset_index": dataset_index,
+            }
+            if scenario == "at_margin":
+                if margin_c is None:
+                    raise DataContractError("at-margin worker tasks need calibrated c_m")
+                task["margin_c"] = margin_c[(tau, kappa, ell0)]
+            tasks.append(task)
+    results = _parallel_component_tasks(
+        tasks,
+        workers=workers,
+        context={
+            "data": data,
+            "r0": r0,
+            "table": r0,
+            "lattice_keys": _lattice_keys(r0, segment),
+            "availability": availability,
+        },
+    )
+    return _power_table(results, segment)
+
+
+def _parallel_margin_evaluate(
+    c: float,
+    indices: Sequence[int],
+    *,
+    component: dict[str, object],
+    segment: str,
+    point_index: int,
+    tau: float,
+    kappa: float,
+    ell0: float,
+    r0: pd.DataFrame,
+    workers: int,
+    executor: ProcessPoolExecutor | None = None,
+) -> tuple[float, int]:
+    """Evaluate one bisection ordinate with indexed no-jackknife workers."""
+    tasks = [
+        {
+            "component": "margin",
+            "stream": 3,
+            "segment": 0 if segment == "cl" else 1,
+            "segment_name": segment,
+            "i": point_index,
+            "j": dataset_index,
+            "point_index": point_index,
+            "dataset_index": dataset_index,
+            "tau": tau,
+            "kappa": kappa,
+            "ell0": ell0,
+            "scenario": "at_margin",
+            "margin_c": c,
+        }
+        for dataset_index in indices
+    ]
+    context = {
+        "data": component,
+        "r0": r0,
+        "table": r0,
+        "lattice_keys": _lattice_keys(r0, segment),
+        "availability": _probe_availability(),
+    }
+    if executor is None:
+        results = _parallel_component_tasks(tasks, workers=workers, context=context)
+    else:
+        results = _pool_results(executor, tasks)
+    summary = run_scenario(results, scenario="margin", segment=segment).iloc[0]
+    return float(summary["mean_r_tilde"]), int(summary["n_no_p"])
+
+
+def _parallel_reported_component(
+    data: dict[str, object],
+    segment: str,
+    r0: pd.DataFrame,
+    availability: pd.DataFrame,
+    *,
+    n_datasets: int,
+    workers: int,
+) -> pd.DataFrame:
+    """Compute all reported sensitivity curves with indexed worker tasks."""
+    tasks: list[dict[str, object]] = []
+    scenario_index = 0
+    for reported_kind, prefix in (("anchor", "reported_anchor"), ("group", "reported_group")):
+        for c in (0.25, 0.5, 0.75, 1.0):
+            for dataset_index in range(n_datasets):
+                tasks.append(
+                    {
+                        "component": "reported",
+                        "stream": 4,
+                        "segment": 0 if segment == "cl" else 1,
+                        "segment_name": segment,
+                        "i": scenario_index,
+                        "j": dataset_index,
+                        "point_index": scenario_index,
+                        "dataset_index": dataset_index,
+                        "scenario": f"{prefix}_{c:g}",
+                        "c": c,
+                        "reported_kind": reported_kind,
+                    }
+                )
+            scenario_index += 1
+    for dataset_index in range(n_datasets):
+        tasks.append(
+            {
+                "component": "reported",
+                "stream": 4,
+                "segment": 0 if segment == "cl" else 1,
+                "segment_name": segment,
+                "i": scenario_index,
+                "j": dataset_index,
+                "point_index": scenario_index,
+                "dataset_index": dataset_index,
+                "scenario": "reported_shared_replicate",
+                "c": 0.0,
+                "shared_share": 0.25,
+                "reported_kind": "anchor",
+            }
+        )
+    results = _parallel_component_tasks(
+        tasks,
+        workers=workers,
+        context={
+            "data": data,
+            "r0": r0,
+            "table": r0,
+            "lattice_keys": _lattice_keys(r0, segment),
+            "availability": availability,
+        },
+    )
+    return _power_table(results, segment)
+
+
+def _parallel_bootstrap_null_component(
+    data: dict[str, object],
+    segment: str,
+    r0: pd.DataFrame,
+    availability: pd.DataFrame,
+    *,
+    n_datasets: int,
+    n_boot_sim: int,
+    workers: int,
+) -> pd.DataFrame:
+    """Compute the bootstrap-null rows with one worker task per null dataset."""
+    tasks = [
+        {
+            "component": "bootstrap_null",
+            "stream": 6,
+            "segment": 0 if segment == "cl" else 1,
+            "segment_name": segment,
+            "i": dataset_index,
+            "j": 0,
+            "dataset_index": dataset_index,
+            "n_boot_sim": n_boot_sim,
+        }
+        for dataset_index in range(min(200, n_datasets))
+    ]
+    results = _parallel_component_tasks(
+        tasks,
+        workers=workers,
+        context={
+            "data": data,
+            "r0": r0,
+            "table": r0,
+            "lattice_keys": _lattice_keys(r0, segment),
+            "availability": availability,
+        },
+    )
+    rows = [row for result in results for row in result["bootstrap_rows"]]
+    return (
+        pd.DataFrame(rows)
+        .groupby(["segment", "statistic"], sort=True)
+        .agg(
+            n=("dataset_index", "size"),
+            mean_lo=("mean_lo", "mean"),
+            mean_hi=("mean_hi", "mean"),
+            coverage=("coverage", "mean"),
+            discarded=("discarded", "sum"),
+        )
+        .reset_index()
+    )
+
+
+def _parallel_e2prime_component(
+    data: dict[str, object], *, n_datasets: int, workers: int
+) -> dict[str, float]:
+    """Compute E2-prime null draws in indexed workers."""
+    tasks = [
+        {
+            "component": "e2prime",
+            "stream": 5,
+            "segment": 1,
+            "segment_name": "tc",
+            "i": dataset_index,
+            "j": 0,
+            "dataset_index": dataset_index,
+        }
+        for dataset_index in range(n_datasets)
+    ]
+    results = _parallel_component_tasks(tasks, workers=workers, context={"data": data})
+    values = np.asarray([float(result["r0"]) for result in results], dtype=float)
+    return {
+        "segment": "tc",
+        "r0": float(values.mean()),
+        "r0_se": float(values.std(ddof=0) / np.sqrt(values.size)),
     }
 
 
@@ -558,54 +1329,82 @@ def _time_component(
 
 def timing_probe() -> float:
     """Print the §5.2 component projection and return projected hours."""
-    counts = {
-        "R0-grid dataset": 270 * N_R0,
-        "decision dataset with jackknife": 36 * 2 * N_SIM,
-        "margin-bisection dataset at one c": 36 * N_R0 * 11,
-        "reported scenario with jackknife": 9 * N_SIM,
-        "bootstrap-null resample": 200 * N_BOOT_SIM,
-        "E2-prime dataset": N_SIM,
-    }
-    streams = {
-        "R0-grid dataset": 1,
-        "decision dataset with jackknife": 2,
-        "margin-bisection dataset at one c": 3,
-        "reported scenario with jackknife": 4,
-        "bootstrap-null resample": 6,
-        "E2-prime dataset": 5,
-    }
-    preparations = {segment: _prepare_probe(segment) for segment in ("cl", "tc")}
-    one_time_seconds = sum(
-        float(preparation["table_build_seconds"])
-        + float(preparation["lattice_build_seconds"])
-        for preparation in preparations.values()
+    specs = (
+        ("R0-grid dataset", "r0_grid", 270 * N_R0, 5, 1, ("cl", "tc")),
+        ("decision dataset with jackknife", "decision", 36 * 2 * N_SIM, 5, 2, ("cl", "tc")),
+        ("margin-bisection dataset at one c", "margin", 36 * N_R0 * 11, 5, 3, ("cl", "tc")),
+        ("reported scenario with jackknife", "reported", 9 * N_SIM, 5, 4, ("cl", "tc")),
+        ("bootstrap-null resample", "bootstrap_null", 200 * N_BOOT_SIM, 20, 6, ("cl", "tc")),
+        ("E2-prime dataset", "e2prime", N_SIM, 5, 5, ("tc",)),
     )
+    preparations = {segment: _prepare_probe(segment) for segment in ("cl", "tc")}
     for segment, preparation in preparations.items():
+        total_setup = float(preparation["table_build_seconds"]) + float(
+            preparation["lattice_build_seconds"]
+        )
         print(
-            f"{segment} one-time table/lattice cost: "
-            f"{float(preparation['table_build_seconds']) + float(preparation['lattice_build_seconds']):.6f} s "
+            f"{segment} one-time table/lattice cost: {total_setup:.6f} s "
             f"(table {float(preparation['table_build_seconds']):.6f} s, "
             f"lattices {float(preparation['lattice_build_seconds']):.6f} s)"
         )
-    projected_seconds = one_time_seconds
-    for name, count in counts.items():
-        probe_size = 20 if name == "bootstrap-null resample" else 5
-        segments = ("tc",) if name == "E2-prime dataset" else ("cl", "tc")
-        per_segment_count = count if name == "E2-prime dataset" else count
-        for segment_name in segments:
-            segment_index = 0 if segment_name == "cl" else 1
-            measured = _time_component(
-                streams[name],
-                segment_index,
-                probe_size,
-                prepared=preparations[segment_name],
-            )
-            component_seconds = measured * per_segment_count
-            projected_seconds += component_seconds
+    parent_one_time = sum(
+        float(preparation["table_build_seconds"]) for preparation in preparations.values()
+    )
+    parallel_one_time = 0.0
+    projected_seconds = parent_one_time
+    for segment in ("cl", "tc"):
+        preparation = preparations[segment]
+        context = _probe_worker_context(preparation)
+        pool_started = time.perf_counter()
+        with ProcessPoolExecutor(
+            max_workers=PREREG_WORKERS,
+            mp_context=mp.get_context("spawn"),
+            initializer=_initialize_worker,
+            initargs=(context,),
+        ) as executor:
+            ready = [executor.submit(_worker_ready) for _ in range(PREREG_WORKERS)]
+            for future in ready:
+                future.result()
+            segment_parallel_one_time = time.perf_counter() - pool_started
+            parallel_one_time += segment_parallel_one_time
             print(
-                f"{name} [{segment_name}]: mean {measured:.6f} s x {per_segment_count} = "
-                f"{component_seconds / 3600:.3f} h"
+                f"{segment} parallel one-time worker/lattice cost: "
+                f"{segment_parallel_one_time:.6f} s"
             )
+            for name, component, count, probe_size, stream, segments in specs:
+                if segment not in segments:
+                    continue
+                measured = _time_component(
+                    stream,
+                    0 if segment == "cl" else 1,
+                    probe_size,
+                    prepared=preparation,
+                )
+                serial_seconds = measured * count
+                tasks = _probe_tasks(
+                    component,
+                    segment,
+                    4 * PREREG_WORKERS,
+                    bootstrap_resamples=probe_size if component == "bootstrap_null" else N_BOOT_SIM,
+                )
+                _initialize_worker(context)
+                serial_started = time.perf_counter()
+                for task in tasks:
+                    _dataset_worker(task)
+                serial_batch = time.perf_counter() - serial_started
+                parallel_started = time.perf_counter()
+                _pool_results(executor, tasks)
+                parallel_batch = time.perf_counter() - parallel_started
+                speedup = serial_batch / parallel_batch if parallel_batch > 0 else 1.0
+                projected_seconds += serial_seconds / speedup
+                print(
+                    f"{name} [{segment}]: mean {measured:.6f} s x {count} = "
+                    f"{serial_seconds / 3600:.3f} h; pool speedup {speedup:.3f}; "
+                    f"serial_k {serial_seconds:.3f} s; parallel_k {serial_seconds / speedup:.3f} s"
+                )
+    print(f"Parent one-time cost: {parent_one_time:.6f} s")
+    print(f"Parallel one-time cost: {parallel_one_time:.6f} s")
+    print("Projection terms: parent + parallel + serial/speedup")
     projected_hours = projected_seconds / 3600.0
     print(f"Projected total over both segments: {projected_hours:.3f} h")
     if projected_hours > 24.0:
@@ -707,9 +1506,7 @@ def _r0_grid_component(
             (method, scheme): []
             for method in ("B0", "B1", "B1g")
             for scheme in (
-                ("LOAO", "LOCO", "LOBO", "stage")
-                if segment == "cl"
-                else ("LOAO", "LOCO", "stage")
+                ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
             )
         }
         for dataset_index in range(n_datasets):
@@ -872,35 +1669,79 @@ def _calibration_component(
     decision_points: tuple[tuple[float, float, float], ...],
     *,
     n_datasets: int,
+    workers: int | None = None,
 ) -> pd.DataFrame:
     """Calibrate c_m for every requested decision point before margin simulation."""
     rows: list[dict[str, object]] = []
-    for point_index, (tau, kappa, ell0) in enumerate(decision_points):
-        calibration = calibrate_margin(
-            partial(
-                _evaluate_margin,
-                component=data,
-                segment=segment,
-                point_index=point_index,
-                tau=tau,
-                kappa=kappa,
-                ell0=ell0,
-                r0=r0,
-            ),
-            base_draws=list(range(n_datasets)),
+    if workers is None:
+        executor_context = None
+        executor = None
+    else:
+        executor_context = {
+            "data": data,
+            "r0": r0,
+            "table": r0,
+            "lattice_keys": _lattice_keys(r0, segment),
+            "availability": _probe_availability(),
+        }
+        executor = ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=mp.get_context("spawn"),
+            initializer=_initialize_worker,
+            initargs=(executor_context,),
         )
-        rows.append(
-            {
-                "segment": segment,
-                "tau": tau,
-                "kappa": kappa,
-                "ell0": ell0,
-                "c_m": calibration.c_m,
-                "steps": calibration.steps,
-                "evaluations": calibration.evaluations,
-                "no_p_count": calibration.no_p_count,
-            }
-        )
+    try:
+        if executor is not None:
+            # Make the pool's per-process lattice caches part of the setup cost,
+            # not an unmeasured cost of the first bisection ordinate.
+            warmup = [executor.submit(_worker_warmup) for _ in range(workers)]
+            for future in warmup:
+                future.result()
+        for point_index, (tau, kappa, ell0) in enumerate(decision_points):
+            evaluator = (
+                partial(
+                    _parallel_margin_evaluate,
+                    component=data,
+                    segment=segment,
+                    point_index=point_index,
+                    tau=tau,
+                    kappa=kappa,
+                    ell0=ell0,
+                    r0=r0,
+                    workers=workers,
+                    executor=executor,
+                )
+                if workers is not None
+                else partial(
+                    _evaluate_margin,
+                    component=data,
+                    segment=segment,
+                    point_index=point_index,
+                    tau=tau,
+                    kappa=kappa,
+                    ell0=ell0,
+                    r0=r0,
+                )
+            )
+            calibration = calibrate_margin(
+                evaluator,
+                base_draws=list(range(n_datasets)),
+            )
+            rows.append(
+                {
+                    "segment": segment,
+                    "tau": tau,
+                    "kappa": kappa,
+                    "ell0": ell0,
+                    "c_m": calibration.c_m,
+                    "steps": calibration.steps,
+                    "evaluations": calibration.evaluations,
+                    "no_p_count": calibration.no_p_count,
+                }
+            )
+    finally:
+        if executor is not None:
+            executor.shutdown()
     return pd.DataFrame(rows)
 
 
@@ -947,17 +1788,14 @@ def _reported_records(
     records: list[dict[str, object]] = []
     groups = data["design"]["anchors"]["group"].astype(str).tolist()
     unique_groups = list(dict.fromkeys(groups))
-    variance = (
-        data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
-    )
+    variance = data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
     variance += data["sigma_source"][None, :] ** 2 / np.asarray(data["design"]["n_source"])[:, None]
     for dataset_index in range(count):
-        rng = np.random.default_rng([4, 0 if segment == "cl" else 1, scenario_index, dataset_index, PREREG_SEED])
+        rng = np.random.default_rng(
+            [4, 0 if segment == "cl" else 1, scenario_index, dataset_index, PREREG_SEED]
+        )
         if scenario.startswith("reported_group"):
-            group_noise = {
-                group: rng.normal(0.0, np.sqrt(variance[0]))
-                for group in unique_groups
-            }
+            group_noise = {group: rng.normal(0.0, np.sqrt(variance[0])) for group in unique_groups}
             xi = np.asarray([group_noise[group] for group in groups])
         else:
             xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
@@ -1055,8 +1893,6 @@ def _bootstrap_null_component(
 ) -> pd.DataFrame:
     """Check the reported bootstrap for B1 R-tilde and the B1g contrast."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
-    source = {unit: value for unit, value in zip(units, data["source_arrays"], strict=True)}
-    target = {unit: value for unit, value in zip(units, data["target_arrays"], strict=True)}
     rows: list[dict[str, object]] = []
     segment_index = 0 if segment == "cl" else 1
     for dataset_index in range(min(200, n_datasets)):
@@ -1072,8 +1908,12 @@ def _bootstrap_null_component(
             np.zeros_like(data["mu"]),
             rng=draw_rng,
         )
-        base_source = {unit: values for unit, values in zip(units, draw.source_replicates, strict=True)}
-        base_target = {unit: values for unit, values in zip(units, draw.target_replicates, strict=True)}
+        base_source = {
+            unit: values for unit, values in zip(units, draw.source_replicates, strict=True)
+        }
+        base_target = {
+            unit: values for unit, values in zip(units, draw.target_replicates, strict=True)
+        }
 
         def statistic(
             source_draw: dict[str, np.ndarray],
@@ -1124,7 +1964,13 @@ def _bootstrap_null_component(
         bootstrap_results: list[tuple[str, object, float]] = []
         for statistic_name, null_value in (("R_tilde", 1.0), ("contrast", 0.0)):
             bootstrap_rng = np.random.default_rng(
-                [6, segment_index, dataset_index, 1 if statistic_name == "contrast" else 0, PREREG_SEED]
+                [
+                    6,
+                    segment_index,
+                    dataset_index,
+                    1 if statistic_name == "contrast" else 0,
+                    PREREG_SEED,
+                ]
             )
             result = hierarchical_bootstrap(
                 base_source,
@@ -1173,6 +2019,7 @@ def _full_run_components(
     n_r0: int = N_R0,
     n_sim: int = N_SIM,
     n_boot_sim: int = N_BOOT_SIM,
+    workers: int | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Compute every §5.2 component before any §5.3 table is written."""
     points = decision_points or tuple(product(TAU_DEC, KAPPA_DEC, ELL0_DEC))
@@ -1180,24 +2027,45 @@ def _full_run_components(
     for segment in segments:
         data = inputs[segment]
         if isinstance(data, Mapping):
-            r0_frames.append(
-                _r0_grid_component(
+            anchor_set = str(data.get("anchor_set", "candidate" if segment == "cl" else "primary"))
+            points_for_r0 = grid_points or tuple(product(TAU_GRID, KAPPA_GRID, ELL0_GRID))
+            if workers is None:
+                primary_r0 = _r0_grid_component(
                     data,
                     segment,
                     grid_points=grid_points,
                     n_datasets=n_r0,
-                    anchor_set=str(data.get("anchor_set", "candidate" if segment == "cl" else "primary")),
+                    anchor_set=anchor_set,
                 )
-            )
+            else:
+                primary_r0 = _parallel_r0_grid_component(
+                    data,
+                    segment,
+                    grid_points=points_for_r0,
+                    n_datasets=n_r0,
+                    workers=workers,
+                    anchor_set=anchor_set,
+                )
+            r0_frames.append(primary_r0)
             if segment == "cl" and str(data.get("anchor_set")) == "candidate":
                 sensitivity = _segment_inputs("cl", anchor_set="with_sensitivity")
-                sensitivity_r0 = _r0_grid_component(
-                    sensitivity,
-                    segment,
-                    grid_points=grid_points,
-                    n_datasets=n_r0,
-                    anchor_set="with_sensitivity",
-                )
+                if workers is None:
+                    sensitivity_r0 = _r0_grid_component(
+                        sensitivity,
+                        segment,
+                        grid_points=grid_points,
+                        n_datasets=n_r0,
+                        anchor_set="with_sensitivity",
+                    )
+                else:
+                    sensitivity_r0 = _parallel_r0_grid_component(
+                        sensitivity,
+                        segment,
+                        grid_points=points_for_r0,
+                        n_datasets=n_r0,
+                        workers=workers,
+                        anchor_set="with_sensitivity",
+                    )
                 sensitivity_r0 = sensitivity_r0.loc[
                     sensitivity_r0["method"].eq("B1") & sensitivity_r0["scheme"].eq("LOAO")
                 ]
@@ -1216,6 +2084,7 @@ def _full_run_components(
                 r0,
                 points,
                 n_datasets=n_r0,
+                workers=workers,
             )
         )
     calibration = pd.concat(calibration_frames, ignore_index=True)
@@ -1231,30 +2100,51 @@ def _full_run_components(
     for segment in segments:
         data = inputs[segment]
         availability = _probe_availability()
-        segment_margin = {
-            point: margin_lookup[(segment, *point)] for point in points
-        }
-        null_power = _decision_component(
-            data,
-            segment,
-            r0,
-            availability,
-            calibration,
-            points,
-            scenario="null",
-            n_datasets=n_sim,
-        )
-        margin_power = _decision_component(
-            data,
-            segment,
-            r0,
-            availability,
-            calibration,
-            points,
-            scenario="at_margin",
-            n_datasets=n_sim,
-            margin_c=segment_margin,
-        )
+        segment_margin = {point: margin_lookup[(segment, *point)] for point in points}
+        if workers is None:
+            null_power = _decision_component(
+                data,
+                segment,
+                r0,
+                availability,
+                calibration,
+                points,
+                scenario="null",
+                n_datasets=n_sim,
+            )
+            margin_power = _decision_component(
+                data,
+                segment,
+                r0,
+                availability,
+                calibration,
+                points,
+                scenario="at_margin",
+                n_datasets=n_sim,
+                margin_c=segment_margin,
+            )
+        else:
+            null_power = _parallel_decision_component(
+                data,
+                segment,
+                r0,
+                availability,
+                decision_points=points,
+                scenario="null",
+                n_datasets=n_sim,
+                workers=workers,
+            )
+            margin_power = _parallel_decision_component(
+                data,
+                segment,
+                r0,
+                availability,
+                decision_points=points,
+                scenario="at_margin",
+                n_datasets=n_sim,
+                workers=workers,
+                margin_c=segment_margin,
+            )
         null_frames.append(null_power)
         margin_frames.append(margin_power)
         if {"tau", "kappa", "ell0"}.issubset(null_power.columns):
@@ -1280,9 +2170,7 @@ def _full_run_components(
                             null_row["p_sufficient_lower"] >= POWER_MIN
                             and margin_row["p_sufficient_upper"] <= VALIDITY_MAX
                         ),
-                        "adverse_valid": bool(
-                            null_row["p_clearly_upper"] <= VALIDITY_MAX
-                        ),
+                        "adverse_valid": bool(null_row["p_clearly_upper"] <= VALIDITY_MAX),
                         "power_lower": null_row["p_sufficient_lower"],
                         "validity_upper": margin_row["p_sufficient_upper"],
                         "adverse_upper": null_row["p_clearly_upper"],
@@ -1300,23 +2188,48 @@ def _full_run_components(
                 _probe_availability(),
                 n_datasets=n_sim,
             )
+            if workers is None
+            else _parallel_reported_component(
+                inputs[segment],
+                segment,
+                r0,
+                _probe_availability(),
+                n_datasets=n_sim,
+                workers=workers,
+            )
         )
 
     power = pd.concat([*null_frames, *margin_frames, *reported_frames], ignore_index=True)
     bootstrap_frames = [
-        _bootstrap_null_component(
-            inputs[segment],
-            segment,
-            r0,
-            _probe_availability(),
-            n_datasets=n_sim,
-            n_boot_sim=n_boot_sim,
+        (
+            _bootstrap_null_component(
+                inputs[segment],
+                segment,
+                r0,
+                _probe_availability(),
+                n_datasets=n_sim,
+                n_boot_sim=n_boot_sim,
+            )
+            if workers is None
+            else _parallel_bootstrap_null_component(
+                inputs[segment],
+                segment,
+                r0,
+                _probe_availability(),
+                n_datasets=n_sim,
+                n_boot_sim=n_boot_sim,
+                workers=workers,
+            )
         )
         for segment in segments
     ]
     bootstrap = pd.concat(bootstrap_frames, ignore_index=True)
     if "tc" in segments:
-        e2prime_result = _e2prime_component(inputs["tc"], n_datasets=n_sim)
+        e2prime_result = (
+            _e2prime_component(inputs["tc"], n_datasets=n_sim)
+            if workers is None
+            else _parallel_e2prime_component(inputs["tc"], n_datasets=n_sim, workers=workers)
+        )
         e2prime = (
             e2prime_result
             if isinstance(e2prime_result, pd.DataFrame)
@@ -1361,9 +2274,7 @@ def _full_run_components(
     }
 
 
-def _e2prime_component(
-    data: dict[str, object], *, n_datasets: int = N_SIM
-) -> dict[str, float]:
+def _e2prime_component(data: dict[str, object], *, n_datasets: int = N_SIM) -> dict[str, float]:
     """Compute the E2-prime null ratio from simulated bracket-state replicates."""
     values: list[float] = []
     counts = np.asarray(data["design"]["n_target"], dtype=int)
@@ -1463,6 +2374,8 @@ def full_run() -> int:
             "N_R0": N_R0,
             "N_BOOT_SIM": N_BOOT_SIM,
             "N_BOOT": N_BOOT,
+            "PREREG_WORKERS": PREREG_WORKERS,
+            "start_method": mp.get_start_method(allow_none=True) or "spawn",
         },
     )
     inputs = {
@@ -1472,7 +2385,7 @@ def full_run() -> int:
         )
         for segment in ("cl", "tc")
     }
-    frames = _full_run_components(inputs)
+    frames = _full_run_components(inputs, workers=PREREG_WORKERS)
     paths = _write_design_and_folds(output)
     for name, frame in frames.items():
         path = output / name
@@ -1491,8 +2404,6 @@ def main() -> int:
     args = parser.parse_args()
     if args.timing_probe:
         timing_probe()
-        return 0
-    if timing_probe() > 24.0:
         return 0
     return full_run()
 

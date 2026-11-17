@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -18,10 +20,16 @@ from lgi.powersim import (
     simulate_e2prime,
 )
 from scripts.prereg0d1 import (
+    _aggregate_indexed_records,
     _bootstrap_probe,
     _full_run_components,
+    _parallel_component_tasks,
+    _parallel_decision_component,
+    _parallel_margin_evaluate,
     _prepare_probe,
+    _probe_worker_context,
     _run_component_dataset,
+    main,
 )
 
 
@@ -85,6 +93,9 @@ def test_timing_probe_prepares_one_table_and_lattice_per_lookup_key(
         ("B1g", "cl", "LOBO"),
         ("B1g", "cl", "stage"),
     ]
+    context = _probe_worker_context(prepared)
+    assert context["r0"] is prepared["table"]
+    assert context["availability"] is prepared["availability"]
 
 
 def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
@@ -104,7 +115,9 @@ def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
         """Record margin calibration and return one calibrated point."""
         del kwargs
         order.append("calibration")
-        return pd.DataFrame({"segment": [args[1]], "tau": [0.0], "kappa": [0.0], "ell0": [0.0], "c_m": [margin_c]})
+        return pd.DataFrame(
+            {"segment": [args[1]], "tau": [0.0], "kappa": [0.0], "ell0": [0.0], "c_m": [margin_c]}
+        )
 
     def decision(*args: object, **kwargs: object) -> pd.DataFrame:
         """Record decision scenarios and check the margin scale."""
@@ -125,7 +138,15 @@ def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
         """Record the bootstrap-null check."""
         del args, kwargs
         order.append("bootstrap")
-        return pd.DataFrame({"segment": ["cl"], "statistic": ["R_tilde"], "mean_lo": [0.9], "mean_hi": [1.1], "coverage": [1.0]})
+        return pd.DataFrame(
+            {
+                "segment": ["cl"],
+                "statistic": ["R_tilde"],
+                "mean_lo": [0.9],
+                "mean_hi": [1.1],
+                "coverage": [1.0],
+            }
+        )
 
     def e2prime(*args: object, **kwargs: object) -> pd.DataFrame:
         """Record the E2-prime component."""
@@ -179,6 +200,205 @@ def test_reduced_full_run_orders_components_and_uses_calibrated_margin(
     assert {"mean_lo", "mean_hi", "coverage"}.issubset(result["bootstrap_null.tsv"].columns)
     assert {"r0", "r0_se"}.issubset(result["e2prime_r0.tsv"].columns)
     assert result["summary0d1.tsv"].loc[0, "status"] == "completed"
+
+
+def test_parallel_workers_are_deterministic_reusable_and_index_ordered(tmp_path) -> None:
+    """P17b: worker counts, worker reuse, and aggregation preserve fixed results."""
+    tasks = [
+        {"component": "random_probe", "stream": 9, "segment": 1, "i": index, "j": 0}
+        for index in range(5)
+    ]
+    one = _parallel_component_tasks(tasks, workers=1, context={})
+    two = _parallel_component_tasks(tasks, workers=2, context={})
+    one_path = tmp_path / "one.tsv"
+    two_path = tmp_path / "two.tsv"
+    pd.DataFrame(one).to_csv(one_path, sep="\t", index=False, lineterminator="\n")
+    pd.DataFrame(two).to_csv(two_path, sep="\t", index=False, lineterminator="\n")
+    assert one_path.read_bytes() == two_path.read_bytes()
+    expected = [
+        float(np.random.default_rng([9, 1, index, 0, PREREG_SEED]).normal()) for index in range(5)
+    ]
+    assert [row["value"] for row in one] == expected
+    reversed_records = [
+        {"stream": 1, "segment": 0, "i": index, "j": 0, "value": value}
+        for index, value in reversed(list(enumerate([1.0e16, 1.0, 1.0, -1.0e16])))
+    ]
+    ordered_total = 0.0
+    for value in [1.0e16, 1.0, 1.0, -1.0e16]:
+        ordered_total += value
+    assert _aggregate_indexed_records(reversed_records) == ordered_total / 4.0
+
+
+def test_parallel_decision_component_tables_match_across_worker_counts(tmp_path) -> None:
+    """P17b(i): a real reduced decision component is byte-identical for 1 and 2 workers."""
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3"],
+                "clade": ["ABal", "ABar", "C"],
+                "group": ["AB", "AB", "C"],
+                "stage": ["15", "28", "51"],
+                "batch": ["b1", "b2", "b3"],
+            }
+        ),
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+        "evaluation_mask": np.array([True, True]),
+    }
+    data = {
+        "design": design,
+        "mu": np.ones((3, 2)),
+        "s2_source": np.ones((3, 2)),
+        "s2_target": np.ones((3, 2)),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "estimation_mask": np.array([True, True]),
+        "genes": ["g1", "g2"],
+    }
+    r0 = pd.DataFrame(
+        [
+            {
+                "method": "B1",
+                "segment": "cl",
+                "scheme": "LOAO",
+                "tau_sim": 0.0,
+                "kappa_sim": 0.0,
+                "ell0": 0.0,
+                "r0": 1.0,
+                "tau_hat_mean": 0.0,
+                "kappa_hat_mean": 0.0,
+                "ell_hat_mean": 0.0,
+                "tau_hat_sd": 1.0,
+                "kappa_hat_sd": 1.0,
+                "ell_hat_sd": 1.0,
+            }
+        ]
+    )
+    availability = pd.DataFrame(
+        [{"tau": 0.0, "kappa": 0.0, "ell0": 0.0, "sufficient": True, "adverse_valid": True}]
+    )
+    one = _parallel_decision_component(
+        data,
+        "cl",
+        r0,
+        availability,
+        decision_points=((0.0, 0.0, 0.0),),
+        scenario="null",
+        n_datasets=5,
+        workers=1,
+    )
+    two = _parallel_decision_component(
+        data,
+        "cl",
+        r0,
+        availability,
+        decision_points=((0.0, 0.0, 0.0),),
+        scenario="null",
+        n_datasets=5,
+        workers=2,
+    )
+    one_path = tmp_path / "one.tsv"
+    two_path = tmp_path / "two.tsv"
+    one.to_csv(one_path, sep="\t", index=False, lineterminator="\n")
+    two.to_csv(two_path, sep="\t", index=False, lineterminator="\n")
+    assert one_path.read_bytes() == two_path.read_bytes()
+
+
+def test_parallel_components_initialize_their_process_local_lattice_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-7: parallel inverse workers receive one table and its segment keys."""
+    captured: dict[str, object] = {}
+
+    def spy(tasks: object, *, workers: int, context: dict[str, object]) -> list[dict[str, object]]:
+        del tasks, workers
+        captured.update(context)
+        return []
+
+    monkeypatch.setattr("scripts.prereg0d1._parallel_component_tasks", spy)
+    monkeypatch.setattr("scripts.prereg0d1._power_table", lambda records, segment: pd.DataFrame())
+    table = pd.DataFrame(
+        [
+            {"method": method, "segment": "cl", "scheme": scheme}
+            for method in ("B0", "B1", "B1g")
+            for scheme in ("LOAO", "LOCO", "LOBO", "stage")
+        ]
+    )
+    _parallel_decision_component(
+        {},
+        "cl",
+        table,
+        pd.DataFrame(),
+        decision_points=((0.0, 0.0, 0.0),),
+        scenario="null",
+        n_datasets=1,
+        workers=1,
+    )
+    assert captured["table"] is table
+    assert captured["lattice_keys"] == [
+        (method, "cl", scheme)
+        for method in ("B0", "B1", "B1g")
+        for scheme in ("LOAO", "LOCO", "LOBO", "stage")
+    ]
+
+
+def test_no_argument_main_runs_full_run_without_a_second_timing_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-8: the probe flag is probe-only; the no-argument path runs §5."""
+    calls: list[str] = []
+    monkeypatch.setattr(sys, "argv", ["prereg0d1.py"])
+    monkeypatch.setattr(
+        "scripts.prereg0d1.timing_probe",
+        lambda: pytest.fail("no-argument execution must not run the timing probe"),
+    )
+    monkeypatch.setattr("scripts.prereg0d1.full_run", lambda: calls.append("full") or 0)
+    assert main() == 0
+    assert calls == ["full"]
+
+
+def test_parallel_margin_evaluation_can_reuse_one_initialized_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR2-7: bisection ordinates use the component's existing worker pool."""
+    calls: list[object] = []
+
+    def pool_results(executor: object, tasks: object) -> list[dict[str, object]]:
+        calls.append(executor)
+        del tasks
+        return [
+            {
+                "r_tilde": 1.0,
+                "no_p": False,
+                "d2": 0.0,
+                "sufficient": False,
+                "clearly_insufficient": False,
+            }
+        ]
+
+    monkeypatch.setattr("scripts.prereg0d1._pool_results", pool_results)
+    monkeypatch.setattr(
+        "scripts.prereg0d1._parallel_component_tasks",
+        lambda *args, **kwargs: pytest.fail("calibration must reuse the supplied executor"),
+    )
+    executor = object()
+    mean, no_p = _parallel_margin_evaluate(
+        0.5,
+        [0],
+        component={},
+        segment="cl",
+        point_index=0,
+        tau=0.0,
+        kappa=0.0,
+        ell0=0.0,
+        r0=pd.DataFrame(columns=["method", "segment", "scheme"]),
+        workers=1,
+        executor=executor,
+    )
+    assert mean == 1.0 and no_p == 0
+    assert calls == [executor]
 
 
 def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
