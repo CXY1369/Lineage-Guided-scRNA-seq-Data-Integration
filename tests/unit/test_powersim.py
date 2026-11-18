@@ -25,6 +25,7 @@ from lgi.powersim import (
 from scripts.prereg0d1 import (
     _aggregate_indexed_records,
     _bootstrap_probe,
+    _decision_summary,
     _dataset_worker,
     _e2prime_dataset,
     _full_run_components,
@@ -42,6 +43,62 @@ from scripts.prereg0d1 import (
     main,
     timing_probe,
 )
+
+
+def _cell_count_availability(
+    *,
+    sufficient_vertices: set[tuple[float, float, float]],
+    adverse_vertices: set[tuple[float, float, float]] | None = None,
+) -> pd.DataFrame:
+    """Build a complete 4 x 3 x 3 decision lattice for P35."""
+    if adverse_vertices is None:
+        adverse_vertices = sufficient_vertices
+    return pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell0,
+                "sufficient": (tau, kappa, ell0) in sufficient_vertices,
+                "adverse_valid": (tau, kappa, ell0) in adverse_vertices,
+            }
+            for tau in (0.0, 0.5, 1.0, 2.0)
+            for kappa in (0.0, 0.5, 1.0)
+            for ell0 in (-1.0, 0.0, 1.0)
+        ]
+    )
+
+
+def test_decision_summary_enumerates_12_cells_from_their_vertices() -> None:
+    """Check P35/M67's direct vertex enumeration on the decision lattice."""
+    axes = ((0.0, 0.5, 1.0, 2.0), (0.0, 0.5, 1.0), (-1.0, 0.0, 1.0))
+    top_vertices = {
+        (tau, kappa, ell0)
+        for tau in axes[0][2:4]
+        for kappa in axes[1][1:3]
+        for ell0 in axes[2][1:3]
+    }
+    top = _decision_summary(_cell_count_availability(sufficient_vertices=top_vertices), ("cl",))
+    assert int(top.loc[0, "n_sufficient_cells"]) == 1
+
+    all_points = {
+        (tau, kappa, ell0) for tau in axes[0] for kappa in axes[1] for ell0 in axes[2]
+    }
+    every = _decision_summary(_cell_count_availability(sufficient_vertices=all_points), ("cl",))
+    assert int(every.loc[0, "n_sufficient_cells"]) == 12
+
+    failing_vertex = {
+        (tau, kappa, ell0)
+        for tau in axes[0]
+        for kappa in axes[1]
+        for ell0 in axes[2]
+        if (tau, kappa, ell0) != (0.5, 0.5, 0.0)
+    }
+    one_inner_failure = _decision_summary(
+        _cell_count_availability(sufficient_vertices=failing_vertex), ("cl",)
+    )
+    assert int(one_inner_failure.loc[0, "n_sufficient_cells"]) == 4
 
 
 def test_e2prime_dataset_reads_ea_states_and_fits_primary_tc_windows(

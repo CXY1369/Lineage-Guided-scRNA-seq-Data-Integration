@@ -1701,10 +1701,28 @@ def _decision_summary(availability: pd.DataFrame, segments: Sequence[str]) -> pd
         sufficient_cells = 0
         adverse_cells = 0
         if all(len(axis) >= 2 for axis in axes):
-            for point in product(*(axis[:-1] for axis in axes)):
-                cell = decision_cell(point, frame)
-                sufficient_cells += int(cell.sufficient)
-                adverse_cells += int(cell.adverse_valid)
+            lookup = {
+                (float(row["tau"]), float(row["kappa"]), float(row["ell0"])): row
+                for row in frame.to_dict("records")
+            }
+            for i in range(len(axes[0]) - 1):
+                for j in range(len(axes[1]) - 1):
+                    for k in range(len(axes[2]) - 1):
+                        vertices = product(axes[0][i : i + 2], axes[1][j : j + 2], axes[2][k : k + 2])
+                        vertex_rows = []
+                        for vertex in vertices:
+                            key = tuple(float(value) for value in vertex)
+                            if key not in lookup:
+                                raise DataContractError(
+                                    f"availability is missing vertex {key} for segment {segment!r}"
+                                )
+                            vertex_rows.append(lookup[key])
+                        sufficient_cells += int(
+                            all(bool(row["sufficient"]) for row in vertex_rows)
+                        )
+                        adverse_cells += int(
+                            all(bool(row["adverse_valid"]) for row in vertex_rows)
+                        )
         rows.append(
             {
                 "segment": segment,
