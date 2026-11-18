@@ -107,7 +107,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         return {
             "stream": int(task["stream"]),
             "segment": int(task["segment"]),
-            "i": int(task["i"]),
+            "i": dataset_index,
             "j": int(task["j"]),
             "value": float(rng.normal()),
         }
@@ -218,7 +218,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
             "segment": segment_index,
             "i": dataset_index,
             "j": int(task["j"]),
-            "r0": _e2prime_dataset(data, rng=rng),
+            "r0": _e2prime_dataset(data, rng=rng, states=context.get("e2prime_states")),
         }
     if component == "bootstrap_null":
         units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
@@ -809,7 +809,7 @@ def _prepare_probe(segment: str) -> dict[str, object]:
     for method, lattice_segment, scheme, anchor_set in lattice_keys:
         _r0_lattice(table, method, lattice_segment, scheme, anchor_set=anchor_set)
     lattice_build_seconds = time.perf_counter() - lattice_started
-    return {
+    preparation = {
         "data": data,
         "table": table,
         "availability": _probe_availability(),
@@ -817,6 +817,9 @@ def _prepare_probe(segment: str) -> dict[str, object]:
         "lattice_build_seconds": lattice_build_seconds,
         "lattice_keys": lattice_keys,
     }
+    if segment == "tc":
+        preparation["e2prime_states"] = _read_e2prime_unit(list(data["genes"]))
+    return preparation
 
 
 def _probe_worker_context(preparation: Mapping[str, object]) -> dict[str, object]:
@@ -827,6 +830,7 @@ def _probe_worker_context(preparation: Mapping[str, object]) -> dict[str, object
         "r0": preparation["table"],
         "availability": preparation["availability"],
         "lattice_keys": preparation["lattice_keys"],
+        "e2prime_states": preparation.get("e2prime_states"),
     }
 
 
@@ -1275,7 +1279,7 @@ def _time_component(
     for index in range(probe_size):
         rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
         if stream == 5:
-            _e2prime_dataset(data, rng=rng)
+            _e2prime_dataset(data, rng=rng, states=prepared.get("e2prime_states"))
             continue
         draw = simulate(
             data["design"],
@@ -2368,7 +2372,12 @@ def _read_e2prime_unit(genes: list[str]) -> dict[str, np.ndarray]:
     }
 
 
-def _e2prime_dataset(data: dict[str, object], *, rng: np.random.Generator) -> float:
+def _e2prime_dataset(
+    data: dict[str, object],
+    *,
+    rng: np.random.Generator,
+    states: Mapping[str, np.ndarray] | None = None,
+) -> float:
     """Simulate and score one U0073 E2-prime dataset."""
     primary = simulate(
         data["design"],
@@ -2381,7 +2390,8 @@ def _e2prime_dataset(data: dict[str, object], *, rng: np.random.Generator) -> fl
         np.zeros_like(data["mu"]),
         rng=rng,
     )
-    states = _read_e2prime_unit(list(data["genes"]))
+    if states is None:
+        states = _read_e2prime_unit(list(data["genes"]))
     cole15 = states["cole15"]
     cole28 = states["cole28"]
     tintori = states["tintori"]
@@ -2410,15 +2420,19 @@ def _e2prime_dataset(data: dict[str, object], *, rng: np.random.Generator) -> fl
         (1.0 - LAMBDA_24) ** 2 / cole15.shape[0] + LAMBDA_24**2 / cole28.shape[0]
     )
     variance += np.exp(2.0 * fit.ell_star) * data["sigma_source"] ** 2 / tintori.shape[0]
-    return float(e2prime(interpolation, predicted, variance))
+    evaluation_mask = np.asarray(data["evaluation_mask"], dtype=bool)
+    if evaluation_mask.shape != (len(data["genes"]),) or not evaluation_mask.any():
+        raise DataContractError("E2-prime evaluation_mask is invalid")
+    return float(e2prime(interpolation[evaluation_mask], predicted[evaluation_mask], variance[evaluation_mask]))
 
 
 def _e2prime_component(data: dict[str, object], *, n_datasets: int = N_SIM) -> dict[str, float]:
     """Compute the E2-prime null ratio from simulated bracket-state replicates."""
+    states = _read_e2prime_unit(list(data["genes"]))
     values: list[float] = []
     for dataset_index in range(n_datasets):
         rng = np.random.default_rng([5, 1, 0, dataset_index, PREREG_SEED])
-        values.append(_e2prime_dataset(data, rng=rng))
+        values.append(_e2prime_dataset(data, rng=rng, states=states))
     array = np.asarray(values, dtype=float)
     return {
         "segment": "tc",

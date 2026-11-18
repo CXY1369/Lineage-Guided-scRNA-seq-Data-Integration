@@ -27,6 +27,7 @@ from scripts.prereg0d1 import (
     _bootstrap_probe,
     _decision_summary,
     _dataset_worker,
+    _e2prime_component,
     _e2prime_dataset,
     _full_run_components,
     _initialize_worker,
@@ -144,11 +145,90 @@ def test_e2prime_dataset_reads_ea_states_and_fits_primary_tc_windows(
         "sigma_source": np.ones(2),
         "sigma_target": np.ones(2),
         "estimation_mask": np.ones(2, dtype=bool),
+        "evaluation_mask": np.ones(2, dtype=bool),
     }
     value = _e2prime_dataset(data, rng=np.random.default_rng(5))
     assert np.isfinite(value)
     assert read_calls == [(3, 4, 4)]
     assert fit_calls == [((2, 2), (2, 2))]
+
+
+def test_e2prime_dataset_ignores_non_primary_genes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check P26/M68 that non-primary genes do not enter E2-prime's sums."""
+    monkeypatch.setattr(
+        "scripts.prereg0d1.fit_b1",
+        lambda *args, **kwargs: SimpleNamespace(ell_star=np.zeros(2)),
+    )
+    monkeypatch.setattr(
+        "scripts.prereg0d1.predict_b1",
+        lambda _fit, values: np.asarray(values),
+    )
+    data = {
+        "genes": ["g_primary", "g_non_primary"],
+        "design": {"n_source": [2, 2], "n_target": [2, 2]},
+        "mu": np.ones((2, 2)),
+        "s2_source": np.ones((2, 2)),
+        "s2_target": np.ones((2, 2)),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "estimation_mask": np.ones(2, dtype=bool),
+        "evaluation_mask": np.array([True, False]),
+    }
+    states = {
+        "cole15": np.ones((3, 2)),
+        "cole28": np.full((4, 2), 3.0),
+        "tintori": np.full((4, 2), 2.0),
+    }
+    baseline = _e2prime_dataset(data, rng=np.random.default_rng(5), states=states)
+    altered = {key: value.copy() for key, value in states.items()}
+    altered["tintori"][:, 1] += 1_000_000.0
+    changed_non_primary = _e2prime_dataset(
+        data,
+        rng=np.random.default_rng(5),
+        states=altered,
+    )
+    assert changed_non_primary == pytest.approx(baseline)
+
+
+def test_e2prime_component_reads_ea_states_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check P26's component-level reuse of the frozen U0073 states."""
+    calls = 0
+
+    def fake_reader(genes: list[str]) -> dict[str, np.ndarray]:
+        nonlocal calls
+        calls += 1
+        assert genes == ["g1", "g2"]
+        return {
+            "cole15": np.ones((3, 2)),
+            "cole28": np.full((4, 2), 3.0),
+            "tintori": np.full((4, 2), 2.0),
+        }
+
+    monkeypatch.setattr("scripts.prereg0d1._read_e2prime_unit", fake_reader)
+    monkeypatch.setattr(
+        "scripts.prereg0d1.fit_b1",
+        lambda *args, **kwargs: SimpleNamespace(ell_star=np.zeros(2)),
+    )
+    monkeypatch.setattr(
+        "scripts.prereg0d1.predict_b1",
+        lambda _fit, values: np.asarray(values),
+    )
+    data = {
+        "genes": ["g1", "g2"],
+        "design": {"n_source": [2, 2], "n_target": [2, 2]},
+        "mu": np.ones((2, 2)),
+        "s2_source": np.ones((2, 2)),
+        "s2_target": np.ones((2, 2)),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "estimation_mask": np.ones(2, dtype=bool),
+        "evaluation_mask": np.ones(2, dtype=bool),
+    }
+    result = _e2prime_component(data, n_datasets=3)
+    assert np.isfinite(result["r0"])
+    assert calls == 1
 
 
 def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units() -> None:
