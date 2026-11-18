@@ -33,6 +33,8 @@ from scripts.prereg0d1 import (
     _initialize_worker,
     _parallel_component_tasks,
     _parallel_decision_component,
+    _parallel_bootstrap_null_component,
+    _parallel_e2prime_component,
     _parallel_margin_evaluate,
     _power_table,
     _prepare_probe,
@@ -229,6 +231,92 @@ def test_e2prime_component_reads_ea_states_once(monkeypatch: pytest.MonkeyPatch)
     result = _e2prime_component(data, n_datasets=3)
     assert np.isfinite(result["r0"])
     assert calls == 1
+
+
+def test_worker_uses_task_i_and_j_for_stream_five_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check P17b/M69 that stream 5 ignores label-only task fields for its seed."""
+    monkeypatch.setattr(
+        "scripts.prereg0d1._e2prime_dataset",
+        lambda _data, *, rng, states: float(rng.normal()),
+    )
+    _initialize_worker({"data": {"mu": np.zeros((1, 1))}})
+    result = _dataset_worker(
+        {
+            "component": "e2prime",
+            "stream": 5,
+            "segment": 1,
+            "segment_name": "tc",
+            "i": 0,
+            "j": 1,
+            "point_index": 99,
+            "dataset_index": 1,
+        }
+    )
+    expected = np.random.default_rng([5, 1, 0, 1, PREREG_SEED]).normal()
+    assert result["r0"] == pytest.approx(expected)
+
+
+def test_stream_five_and_six_component_tasks_use_table_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check P17b/M69 that stream-5 and stream-6 constructors use their table rows."""
+    captured: dict[str, list[tuple[int, int]]] = {}
+
+    def fake_parallel(
+        tasks: list[dict[str, object]], *, workers: int, context: dict[str, object]
+    ) -> list[dict[str, object]]:
+        del workers, context
+        component = str(tasks[0]["component"])
+        captured[component] = [(int(task["i"]), int(task["j"])) for task in tasks]
+        if component == "e2prime":
+            return [
+                {"stream": 5, "segment": 1, "i": int(task["i"]), "j": int(task["j"]), "r0": 1.0}
+                for task in tasks
+            ]
+        return [
+            {
+                "stream": 6,
+                "segment": 0,
+                "i": int(task["i"]),
+                "j": int(task["j"]),
+                "bootstrap_rows": [
+                    {
+                        "segment": "cl",
+                        "statistic": "R_tilde",
+                        "dataset_index": int(task["dataset_index"]),
+                        "mean_lo": 0.9,
+                        "mean_hi": 1.1,
+                        "coverage": 1.0,
+                        "discarded": 0,
+                        "computed": True,
+                    }
+                ],
+            }
+            for task in tasks
+        ]
+
+    monkeypatch.setattr("scripts.prereg0d1._parallel_component_tasks", fake_parallel)
+    monkeypatch.setattr("scripts.prereg0d1._lattice_keys", lambda _table, _segment: [])
+    monkeypatch.setattr(
+        "scripts.prereg0d1._read_e2prime_unit",
+        lambda genes: {
+            "cole15": np.ones((3, len(genes))),
+            "cole28": np.ones((4, len(genes))),
+            "tintori": np.ones((4, len(genes))),
+        },
+    )
+    _parallel_e2prime_component({"genes": ["g1"]}, n_datasets=2, workers=1)
+    _parallel_bootstrap_null_component(
+        {"design": {}, "genes": []},
+        "cl",
+        pd.DataFrame(),
+        pd.DataFrame(),
+        n_datasets=2,
+        n_boot_sim=1,
+        workers=1,
+    )
+    assert captured["e2prime"] == [(0, 0), (0, 1)]
+    assert captured["bootstrap_null"] == [(0, 0), (1, 0)]
 
 
 def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units() -> None:

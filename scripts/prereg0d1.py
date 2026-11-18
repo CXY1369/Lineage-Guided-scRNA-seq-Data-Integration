@@ -117,10 +117,12 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         raise DataContractError("worker context is missing simulation data")
     segment = str(task["segment_name"])
     segment_index = int(task["segment"])
-    point_index = int(task.get("point_index", task["i"]))
-    dataset_index = int(task.get("dataset_index", task["j"]))
+    point_index = int(task["point_index"])
+    dataset_index = int(task["dataset_index"])
     stream = int(task["stream"])
-    rng = np.random.default_rng([stream, segment_index, point_index, dataset_index, PREREG_SEED])
+    rng = np.random.default_rng(
+        [stream, segment_index, int(task["i"]), int(task["j"]), PREREG_SEED]
+    )
     tau = float(task.get("tau", 0.0))
     kappa = float(task.get("kappa", 0.0))
     ell0 = float(task.get("ell0", 0.0))
@@ -216,7 +218,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         return {
             "stream": stream,
             "segment": segment_index,
-            "i": dataset_index,
+            "i": int(task["i"]),
             "j": int(task["j"]),
             "r0": _e2prime_dataset(data, rng=rng, states=context.get("e2prime_states")),
         }
@@ -311,7 +313,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         return {
             "stream": stream,
             "segment": segment_index,
-            "i": dataset_index,
+            "i": int(task["i"]),
             "j": int(task["j"]),
             "bootstrap_rows": output,
         }
@@ -1120,6 +1122,7 @@ def _parallel_bootstrap_null_component(
             "segment_name": segment,
             "i": dataset_index,
             "j": 0,
+            "point_index": dataset_index,
             "dataset_index": dataset_index,
             "n_boot_sim": n_boot_sim,
         }
@@ -1161,13 +1164,19 @@ def _parallel_e2prime_component(
             "stream": 5,
             "segment": 1,
             "segment_name": "tc",
-            "i": dataset_index,
-            "j": 0,
+            "i": 0,
+            "j": dataset_index,
+            "point_index": 0,
             "dataset_index": dataset_index,
         }
         for dataset_index in range(n_datasets)
     ]
-    results = _parallel_component_tasks(tasks, workers=workers, context={"data": data})
+    states = _read_e2prime_unit(list(data["genes"]))
+    results = _parallel_component_tasks(
+        tasks,
+        workers=workers,
+        context={"data": data, "e2prime_states": states},
+    )
     values = np.asarray([float(result["r0"]) for result in results], dtype=float)
     return {
         "segment": "tc",
