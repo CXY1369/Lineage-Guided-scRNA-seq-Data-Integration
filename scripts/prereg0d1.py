@@ -107,7 +107,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         return {
             "stream": int(task["stream"]),
             "segment": int(task["segment"]),
-            "i": dataset_index,
+            "i": int(task["i"]),
             "j": int(task["j"]),
             "value": float(rng.normal()),
         }
@@ -117,8 +117,8 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         raise DataContractError("worker context is missing simulation data")
     segment = str(task["segment_name"])
     segment_index = int(task["segment"])
-    point_index = int(task["point_index"])
-    dataset_index = int(task["dataset_index"])
+    point_index = int(task.get("point_index", 0))
+    dataset_index = int(task.get("dataset_index", task["i"]))
     stream = int(task["stream"])
     rng = np.random.default_rng(
         [stream, segment_index, int(task["i"]), int(task["j"]), PREREG_SEED]
@@ -235,55 +235,42 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
             np.zeros_like(data["mu"]),
             rng=rng,
         )
-        base_source = {
-            unit: values for unit, values in zip(units, draw.source_replicates, strict=True)
-        }
-        base_target = {
-            unit: values for unit, values in zip(units, draw.target_replicates, strict=True)
+        base_source = _labelled_windows(
+            draw.source_replicates, data["design"]["source_replicates"], units
+        )
+        base_target = _labelled_windows(
+            draw.target_replicates, data["design"]["target_replicates"], units
+        )
+        full_records = _run_component_dataset(
+            "bootstrap_null",
+            design=data["design"],
+            draw=draw,
+            sigma_source=data["sigma_source"],
+            sigma_target=data["sigma_target"],
+            estimation_mask=data["estimation_mask"],
+            r0_table=context["r0"],
+            availability=context["availability"],
+            segment=segment,
+        )
+        fixed_r0 = {
+            str(item["method"]): float(item["r0"])
+            for item in full_records
+            if str(item["method"]) in {"B1", "B1g"}
         }
 
         def statistic(
-            source_draw: dict[str, np.ndarray],
-            target_draw: dict[str, np.ndarray],
+            source_draw: dict[str, tuple[list[str], np.ndarray]],
+            target_draw: dict[str, tuple[list[str], np.ndarray]],
             statistic_name: str,
         ) -> float:
             """Score one resampled null dataset under one bootstrap statistic."""
-            design = dict(data["design"])
-            design["n_source"] = [source_draw[unit].shape[0] for unit in units]
-            design["n_target"] = [target_draw[unit].shape[0] for unit in units]
-            design["source_replicates"] = [
-                [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])]
-                for unit in units
-            ]
-            design["target_replicates"] = [
-                [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])]
-                for unit in units
-            ]
-            resampled = SimulationResult(
-                [source_draw[unit] for unit in units],
-                [target_draw[unit] for unit in units],
-                np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
-                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-                np.zeros(len(data["genes"])),
-                np.ones(len(data["genes"])),
+            values = _fixed_bootstrap_values(
+                data,
+                segment,
+                source_draw,
+                target_draw,
+                fixed_r0,
             )
-            records = _run_component_dataset(
-                "bootstrap_null",
-                design=design,
-                draw=resampled,
-                sigma_source=data["sigma_source"],
-                sigma_target=data["sigma_target"],
-                estimation_mask=data["estimation_mask"],
-                r0_table=context["r0"],
-                availability=context["availability"],
-                segment=segment,
-            )
-            values = {
-                str(item["method"]): float(item["r_tilde"])
-                for item in records
-                if np.isfinite(item["r_tilde"])
-            }
             return values["B1"] if statistic_name == "R_tilde" else values["B1g"] - values["B1"]
 
         output: list[dict[str, object]] = []
@@ -1185,6 +1172,71 @@ def _parallel_e2prime_component(
     }
 
 
+def _labelled_windows(
+    arrays: Sequence[np.ndarray], labels: Sequence[Sequence[str]], units: Sequence[str]
+) -> dict[str, dict[str, np.ndarray]]:
+    """Attach each replicate row to its frozen label for bootstrap resampling."""
+    if len(arrays) != len(labels) or len(arrays) != len(units):
+        raise DataContractError("bootstrap arrays, labels and windows are not aligned")
+    result: dict[str, dict[str, np.ndarray]] = {}
+    for unit, values, row_labels in zip(units, arrays, labels, strict=True):
+        if len(row_labels) != values.shape[0] or len(set(row_labels)) != len(row_labels):
+            raise DataContractError(f"bootstrap labels are invalid for window {unit!r}")
+        result[str(unit)] = {
+            str(label): np.asarray(values[index : index + 1], dtype=float)
+            for index, label in enumerate(row_labels)
+        }
+    return result
+
+
+def _fixed_bootstrap_values(
+    data: Mapping[str, object],
+    segment: str,
+    source_draw: Mapping[str, tuple[list[str], np.ndarray]],
+    target_draw: Mapping[str, tuple[list[str], np.ndarray]],
+    fixed_r0: Mapping[str, float],
+) -> dict[str, float]:
+    """Score B1 and B1g on labelled draws with the full-data R0 values."""
+    units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
+    if set(source_draw) != set(units) or set(target_draw) != set(units):
+        raise DataContractError("bootstrap dropped a window needed by LOAO")
+    source_arrays = [source_draw[unit][1] for unit in units]
+    target_arrays = [target_draw[unit][1] for unit in units]
+    design = dict(data["design"])
+    design["n_source"] = [array.shape[0] for array in source_arrays]
+    design["n_target"] = [array.shape[0] for array in target_arrays]
+    design["source_replicates"] = [source_draw[unit][0] for unit in units]
+    design["target_replicates"] = [target_draw[unit][0] for unit in units]
+    draw = SimulationResult(
+        source_arrays,
+        target_arrays,
+        np.asarray([array.mean(axis=0) for array in source_arrays]),
+        np.asarray([array.mean(axis=0) for array in target_arrays]),
+        np.asarray([array.mean(axis=0) for array in target_arrays]),
+        np.zeros(len(data["genes"])),
+        np.ones(len(data["genes"])),
+    )
+    values: dict[str, float] = {}
+    for method in ("B1", "B1g"):
+        if method not in fixed_r0:
+            raise DataContractError(f"full-data R0 is missing for bootstrap method {method!r}")
+        value = _score_method(
+            draw,
+            design,
+            segment,
+            "LOAO",
+            method,
+            data["sigma_source"],
+            data["sigma_target"],
+            data["estimation_mask"],
+            fixed_r0[method],
+        )
+        if not np.isfinite(value):
+            raise DataContractError(f"bootstrap {method} statistic is unavailable")
+        values[method] = float(value)
+    return values
+
+
 def _bootstrap_probe(
     data: dict[str, object],
     table: pd.DataFrame,
@@ -1196,55 +1248,47 @@ def _bootstrap_probe(
 ) -> object:
     """Run the real hierarchical bootstrap refit path for timing."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
-    source = {unit: value for unit, value in zip(units, data["source_arrays"], strict=True)}
-    target = {unit: value for unit, value in zip(units, data["target_arrays"], strict=True)}
-
-    def statistic(source_draw: dict[str, np.ndarray], target_draw: dict[str, np.ndarray]) -> float:
-        design = dict(data["design"])
-        design["n_source"] = [source_draw[unit].shape[0] for unit in units]
-        design["n_target"] = [target_draw[unit].shape[0] for unit in units]
-        design["source_replicates"] = [
-            [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])] for unit in units
-        ]
-        design["target_replicates"] = [
-            [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])] for unit in units
-        ]
-        draw = SimulationResult(
-            [source_draw[unit] for unit in units],
-            [target_draw[unit] for unit in units],
-            np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
-            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-            np.zeros(len(data["genes"])),
-            np.ones(len(data["genes"])),
-        )
-        record = next(
-            item
-            for item in _run_dataset(
-                design,
-                draw,
-                data["sigma_source"],
-                data["sigma_target"],
-                data["estimation_mask"],
-                table,
-                availability,
-                segment,
-                schemes=("LOAO",),
-            )
-            if item["method"] == "B1"
-        )
-        if not np.isfinite(record["r_tilde"]):
-            raise ValueError("bootstrap statistic is unavailable")
-        return float(record["r_tilde"])
-
-    return hierarchical_bootstrap(
-        source,
-        target,
-        statistic,
-        rng=rng,
-        n_boot=n_boot,
-        min_train_windows=3,
+    source = _labelled_windows(data["source_arrays"], data["design"]["source_replicates"], units)
+    target = _labelled_windows(data["target_arrays"], data["design"]["target_replicates"], units)
+    full_draw = SimulationResult(
+        list(data["source_arrays"]),
+        list(data["target_arrays"]),
+        np.asarray([array.mean(axis=0) for array in data["source_arrays"]]),
+        np.asarray([array.mean(axis=0) for array in data["target_arrays"]]),
+        np.asarray([array.mean(axis=0) for array in data["target_arrays"]]),
+        np.zeros(len(data["genes"])),
+        np.ones(len(data["genes"])),
     )
+    full_records = _run_component_dataset(
+        "bootstrap_null",
+        design=data["design"],
+        draw=full_draw,
+        sigma_source=data["sigma_source"],
+        sigma_target=data["sigma_target"],
+        estimation_mask=data["estimation_mask"],
+        r0_table=table,
+        availability=availability,
+        segment=segment,
+    )
+    fixed_r0 = {
+        str(item["method"]): float(item["r0"])
+        for item in full_records
+        if str(item["method"]) in {"B1", "B1g"}
+    }
+
+    result: object = None
+    for statistic_name in ("R_tilde", "contrast"):
+        result = hierarchical_bootstrap(
+            source,
+            target,
+            lambda left, right, name=statistic_name: (
+                lambda values: values["B1"] if name == "R_tilde" else values["B1g"] - values["B1"]
+            )(_fixed_bootstrap_values(data, segment, left, right, fixed_r0)),
+            rng=rng,
+            n_boot=n_boot,
+            min_train_windows=3,
+        )
+    return result
 
 
 def _probe_mean_time(elapsed: float, component: str, probe_size: int) -> float:
@@ -1721,7 +1765,9 @@ def _decision_summary(availability: pd.DataFrame, segments: Sequence[str]) -> pd
             for i in range(len(axes[0]) - 1):
                 for j in range(len(axes[1]) - 1):
                     for k in range(len(axes[2]) - 1):
-                        vertices = product(axes[0][i : i + 2], axes[1][j : j + 2], axes[2][k : k + 2])
+                        vertices = product(
+                            axes[0][i : i + 2], axes[1][j : j + 2], axes[2][k : k + 2]
+                        )
                         vertex_rows = []
                         for vertex in vertices:
                             key = tuple(float(value) for value in vertex)
@@ -1730,12 +1776,8 @@ def _decision_summary(availability: pd.DataFrame, segments: Sequence[str]) -> pd
                                     f"availability is missing vertex {key} for segment {segment!r}"
                                 )
                             vertex_rows.append(lookup[key])
-                        sufficient_cells += int(
-                            all(bool(row["sufficient"]) for row in vertex_rows)
-                        )
-                        adverse_cells += int(
-                            all(bool(row["adverse_valid"]) for row in vertex_rows)
-                        )
+                        sufficient_cells += int(all(bool(row["sufficient"]) for row in vertex_rows))
+                        adverse_cells += int(all(bool(row["adverse_valid"]) for row in vertex_rows))
         rows.append(
             {
                 "segment": segment,
@@ -1997,65 +2039,39 @@ def _bootstrap_null_component(
             np.zeros_like(data["mu"]),
             rng=draw_rng,
         )
-        base_source = {
-            unit: values for unit, values in zip(units, draw.source_replicates, strict=True)
+        base_source = _labelled_windows(
+            draw.source_replicates, data["design"]["source_replicates"], units
+        )
+        base_target = _labelled_windows(
+            draw.target_replicates, data["design"]["target_replicates"], units
+        )
+        full_records = _run_component_dataset(
+            "bootstrap_null",
+            design=data["design"],
+            draw=draw,
+            sigma_source=data["sigma_source"],
+            sigma_target=data["sigma_target"],
+            estimation_mask=data["estimation_mask"],
+            r0_table=r0,
+            availability=availability,
+            segment=segment,
+        )
+        fixed_r0 = {
+            str(item["method"]): float(item["r0"])
+            for item in full_records
+            if str(item["method"]) in {"B1", "B1g"}
         }
-        base_target = {
-            unit: values for unit, values in zip(units, draw.target_replicates, strict=True)
-        }
-
-        def statistic(
-            source_draw: dict[str, np.ndarray],
-            target_draw: dict[str, np.ndarray],
-            statistic_name: str,
-        ) -> float:
-            """Score one resampled null dataset under one reported statistic."""
-            resampled_design = dict(data["design"])
-            resampled_design["n_source"] = [source_draw[unit].shape[0] for unit in units]
-            resampled_design["n_target"] = [target_draw[unit].shape[0] for unit in units]
-            resampled_design["source_replicates"] = [
-                [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])]
-                for unit in units
-            ]
-            resampled_design["target_replicates"] = [
-                [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])]
-                for unit in units
-            ]
-            resampled = SimulationResult(
-                [source_draw[unit] for unit in units],
-                [target_draw[unit] for unit in units],
-                np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
-                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-                np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-                np.zeros(len(data["genes"])),
-                np.ones(len(data["genes"])),
-            )
-            records = _run_component_dataset(
-                "bootstrap_null",
-                design=resampled_design,
-                draw=resampled,
-                sigma_source=data["sigma_source"],
-                sigma_target=data["sigma_target"],
-                estimation_mask=data["estimation_mask"],
-                r0_table=r0,
-                availability=availability,
-                segment=segment,
-            )
-            values = {
-                str(item["method"]): float(item["r_tilde"])
-                for item in records
-                if np.isfinite(item["r_tilde"])
-            }
-            if statistic_name == "R_tilde":
-                return values["B1"]
-            return values["B1g"] - values["B1"]
 
         bootstrap_results: list[tuple[str, object, float]] = []
         for statistic_name, null_value in (("R_tilde", 1.0), ("contrast", 0.0)):
             result = hierarchical_bootstrap(
                 base_source,
                 base_target,
-                lambda left, right, name=statistic_name: statistic(left, right, name),
+                lambda left, right, name=statistic_name, fixed=fixed_r0: (
+                    lambda values: (
+                        values["B1"] if name == "R_tilde" else values["B1g"] - values["B1"]
+                    )
+                )(_fixed_bootstrap_values(data, segment, left, right, fixed_r0=fixed)),
                 rng=draw_rng,
                 n_boot=n_boot_sim,
                 min_train_windows=3,
@@ -2432,7 +2448,13 @@ def _e2prime_dataset(
     evaluation_mask = np.asarray(data["evaluation_mask"], dtype=bool)
     if evaluation_mask.shape != (len(data["genes"]),) or not evaluation_mask.any():
         raise DataContractError("E2-prime evaluation_mask is invalid")
-    return float(e2prime(interpolation[evaluation_mask], predicted[evaluation_mask], variance[evaluation_mask]))
+    return float(
+        e2prime(
+            interpolation[evaluation_mask],
+            predicted[evaluation_mask],
+            variance[evaluation_mask],
+        )
+    )
 
 
 def _e2prime_component(data: dict[str, object], *, n_datasets: int = N_SIM) -> dict[str, float]:

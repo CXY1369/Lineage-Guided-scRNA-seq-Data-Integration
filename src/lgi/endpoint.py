@@ -758,10 +758,116 @@ def jackknife(
     return JackknifeResult(float(value), se, float(value - z * se), float(value + z * se), values)
 
 
+def _labelled_bootstrap(
+    source: Mapping[str, Mapping[str, np.ndarray]],
+    target: Mapping[str, Mapping[str, np.ndarray]],
+    statistic: Callable[
+        [dict[str, tuple[list[str], np.ndarray]], dict[str, tuple[list[str], np.ndarray]]], float
+    ],
+    *,
+    rng: np.random.Generator,
+    n_boot: int,
+    index_matrix: Mapping[str, Sequence[Sequence[int]]] | None,
+    min_train_windows: int,
+    discard_max: float,
+) -> BootstrapResult:
+    """Run replicate-labelled hierarchical resampling for one statistic."""
+    source_windows = {
+        str(window): {
+            str(label): np.asarray(values, dtype=float) for label, values in labelled.items()
+        }
+        for window, labelled in source.items()
+    }
+    target_windows = {
+        str(window): {
+            str(label): np.asarray(values, dtype=float) for label, values in labelled.items()
+        }
+        for window, labelled in target.items()
+    }
+    for name, windows in (("source", source_windows), ("target", target_windows)):
+        if not windows or any(not labelled for labelled in windows.values()):
+            raise DataContractError(f"bootstrap {name} windows must have labelled replicates")
+        for labelled in windows.values():
+            for values in labelled.values():
+                if values.ndim != 2 or values.shape[0] != 1:
+                    raise DataContractError(
+                        f"bootstrap {name} replicate values must have shape (1, genes)"
+                    )
+    labels_by_side = {
+        "source": list(
+            dict.fromkeys(label for window in source_windows.values() for label in window)
+        ),
+        "target": list(
+            dict.fromkeys(label for window in target_windows.values() for label in window)
+        ),
+    }
+    kept: list[float] = []
+    discarded = 0
+    for draw in range(n_boot):
+        selected_positions: dict[str, np.ndarray] = {}
+        for side, labels in labels_by_side.items():
+            if index_matrix is None:
+                positions = rng.integers(0, len(labels), size=len(labels))
+            else:
+                try:
+                    positions = np.asarray(index_matrix[side][draw], dtype=int)
+                except (KeyError, IndexError, TypeError) as error:
+                    raise DataContractError("index_matrix is missing a bootstrap draw") from error
+                if positions.shape != (len(labels),):
+                    raise DataContractError(f"index_matrix {side} draw {draw} has the wrong length")
+                if (positions < 0).any() or (positions >= len(labels)).any():
+                    raise DataContractError(f"index_matrix {side} draw {draw} has an invalid label")
+            selected_positions[side] = positions
+
+        resampled: dict[str, dict[str, tuple[list[str], np.ndarray]]] = {
+            "source": {},
+            "target": {},
+        }
+        for side, windows in (("source", source_windows), ("target", target_windows)):
+            labels = labels_by_side[side]
+            for window, labelled in windows.items():
+                selected_labels: list[str] = []
+                selected_rows: list[np.ndarray] = []
+                for position in selected_positions[side]:
+                    label = labels[int(position)]
+                    if label in labelled:
+                        selected_labels.append(label)
+                        selected_rows.append(labelled[label])
+                if selected_rows:
+                    resampled[side][window] = (
+                        selected_labels,
+                        np.concatenate(selected_rows, axis=0),
+                    )
+        if min(len(resampled["source"]), len(resampled["target"])) < min_train_windows:
+            discarded += 1
+            continue
+        try:
+            result = float(statistic(resampled["source"], resampled["target"]))
+        except (DataContractError, ValueError, FloatingPointError):
+            discarded += 1
+            continue
+        if not np.isfinite(result):
+            discarded += 1
+            continue
+        kept.append(result)
+    values = np.asarray(kept, dtype=float)
+    computed = bool(discarded / n_boot <= discard_max and values.size > 0)
+    if not computed:
+        return BootstrapResult(float("nan"), float("nan"), values, discarded, n_boot, False)
+    return BootstrapResult(
+        float(np.quantile(values, (1.0 - D7_CI) / 2.0)),
+        float(np.quantile(values, 1.0 - (1.0 - D7_CI) / 2.0)),
+        values,
+        discarded,
+        n_boot,
+        True,
+    )
+
+
 def hierarchical_bootstrap(
-    source: Mapping[str, np.ndarray],
-    target: Mapping[str, np.ndarray],
-    statistic: Callable[[dict[str, np.ndarray], dict[str, np.ndarray]], float],
+    source: Mapping[str, np.ndarray] | Mapping[str, Mapping[str, np.ndarray]],
+    target: Mapping[str, np.ndarray] | Mapping[str, Mapping[str, np.ndarray]],
+    statistic: Callable[..., float],
     *,
     rng: np.random.Generator,
     n_boot: int,
@@ -806,6 +912,21 @@ def hierarchical_bootstrap(
     """
     if n_boot <= 0 or not source or not target:
         raise DataContractError("hierarchical_bootstrap needs positive n_boot and nonempty data")
+    source_is_labelled = all(isinstance(value, Mapping) for value in source.values())
+    target_is_labelled = all(isinstance(value, Mapping) for value in target.values())
+    if source_is_labelled != target_is_labelled:
+        raise DataContractError("source and target bootstrap windows must use the same format")
+    if source_is_labelled:
+        return _labelled_bootstrap(
+            source,  # type: ignore[arg-type]
+            target,  # type: ignore[arg-type]
+            statistic,  # type: ignore[arg-type]
+            rng=rng,
+            n_boot=n_boot,
+            index_matrix=index_matrix,
+            min_train_windows=min_train_windows,
+            discard_max=discard_max,
+        )
     source_arrays = {str(key): np.asarray(value, dtype=float) for key, value in source.items()}
     target_arrays = {str(key): np.asarray(value, dtype=float) for key, value in target.items()}
     if any(

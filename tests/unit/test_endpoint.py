@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import subprocess
-import warnings
 from itertools import product
 from pathlib import Path
 
@@ -34,7 +33,7 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from scripts.phase1_d7 import _lobo_refit, _score_segment
+from scripts.phase1_d7 import _bootstrap_index_table, _lobo_refit, _score_segment
 
 
 def _anchors() -> pd.DataFrame:
@@ -514,58 +513,127 @@ def test_jackknife_applies_the_cluster_factor() -> None:
     assert result.lo == pytest.approx(2.0 - 1.6448536 * result.se)
 
 
-def test_hierarchical_bootstrap_resamples_replicates_and_discards_empty_windows() -> None:
-    """Check P9b's replicate-level resampling and empty-window discard count."""
-    source = {"u1": np.array([[1.0], [3.0]]), "u2": np.array([[2.0]])}
-    target = {"u1": np.array([[2.0], [4.0]]), "u2": np.array([[3.0]])}
-
-    def statistic(source_draw: dict[str, np.ndarray], target_draw: dict[str, np.ndarray]) -> float:
-        """Return a scalar for one bootstrap draw."""
-        return float(
-            np.mean([target_draw[key].mean() - source_draw[key].mean() for key in source_draw])
-        )
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        result = hierarchical_bootstrap(
-            source,
-            target,
-            statistic,
-            rng=np.random.default_rng(7),
-            n_boot=20,
-            min_train_windows=1,
-        )
-    assert result.n_boot == 20
-    assert 0 <= result.discarded <= 20
-    assert np.isfinite(result.lo) and np.isfinite(result.hi)
-
-
-def test_hierarchical_bootstrap_uses_the_supplied_replicate_indices() -> None:
-    """Check P9b's index matrix selects replicates within every frozen window."""
+def _labelled_bootstrap_fixture() -> tuple[dict[str, dict[str, np.ndarray]], ...]:
+    """Build three windows that share labelled source and target replicates."""
     source = {
-        "u1": np.array([[1.0], [3.0]]),
-        "u2": np.array([[10.0], [30.0]]),
+        "u1": {"s1": np.array([[1.0]]), "s2": np.array([[3.0]])},
+        "u2": {"s1": np.array([[10.0]]), "s3": np.array([[30.0]])},
+        "u3": {"s2": np.array([[100.0]]), "s3": np.array([[300.0]])},
     }
     target = {
-        "u1": np.array([[2.0], [4.0]]),
-        "u2": np.array([[20.0], [40.0]]),
+        "u1": {"t1": np.array([[2.0]]), "t2": np.array([[4.0]])},
+        "u2": {"t1": np.array([[20.0]]), "t3": np.array([[40.0]])},
+        "u3": {"t2": np.array([[200.0]]), "t3": np.array([[400.0]])},
     }
+    return source, target
 
-    def statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
-        """Return the mean target-minus-source over the resampled windows."""
-        return float(np.mean([right[key].mean() - left[key].mean() for key in left]))
 
+def test_hierarchical_bootstrap_resamples_shared_labels_and_discards_empty_windows() -> None:
+    """Check P9b (i) and (ii) for shared-label resampling and empty-window discard."""
+    source, target = _labelled_bootstrap_fixture()
+    seen: list[tuple[list[str], list[str], list[str]]] = []
+
+    def statistic(
+        source_draw: dict[str, tuple[list[str], np.ndarray]],
+        target_draw: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
+        """Record the labels selected in each shared window."""
+        seen.append(
+            (
+                source_draw["u1"][0],
+                source_draw["u2"][0],
+                source_draw["u3"][0],
+            )
+        )
+        del target_draw
+        return 1.0
+
+    index_matrix = {"source": [[0, 0, 2]], "target": [[0, 0, 2]]}
     result = hierarchical_bootstrap(
         source,
         target,
         statistic,
-        rng=np.random.default_rng(1),
+        rng=np.random.default_rng(7),
         n_boot=1,
-        index_matrix={"source": [[0, 0]], "target": [[1, 1]]},
+        index_matrix=index_matrix,
         min_train_windows=1,
     )
     assert result.computed
-    assert result.values.tolist() == [16.5]
+    assert seen == [(["s1", "s1"], ["s1", "s1", "s3"], ["s3"])]
+
+    def missing_window(
+        source_draw: dict[str, tuple[list[str], np.ndarray]],
+        target_draw: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
+        """Discard a resample that emptied the third window."""
+        del target_draw
+        if "u3" not in source_draw:
+            raise DataContractError("u3 was emptied")
+        return 1.0
+
+    dropped = hierarchical_bootstrap(
+        source,
+        target,
+        missing_window,
+        rng=np.random.default_rng(7),
+        n_boot=1,
+        index_matrix={"source": [[0, 0, 0]], "target": [[0, 0, 0]]},
+        min_train_windows=1,
+    )
+    assert dropped.discarded == 1
+
+
+def test_hierarchical_bootstrap_reuses_one_index_matrix_for_two_statistics() -> None:
+    """Check P9b (iv) and (v) for paired indices and deterministic intervals."""
+    source, target = _labelled_bootstrap_fixture()
+    index_matrix = {
+        "source": [[0, 1, 2], [2, 1, 0]],
+        "target": [[0, 1, 2], [2, 1, 0]],
+    }
+
+    def statistic(
+        left: dict[str, tuple[list[str], np.ndarray]],
+        right: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
+        """Return a statistic from the labelled resampled values."""
+        return float(sum(right[unit][1].mean() - left[unit][1].mean() for unit in left))
+
+    first = hierarchical_bootstrap(
+        source,
+        target,
+        statistic,
+        rng=np.random.default_rng(8),
+        n_boot=2,
+        index_matrix=index_matrix,
+        min_train_windows=1,
+    )
+    second = hierarchical_bootstrap(
+        source,
+        target,
+        statistic,
+        rng=np.random.default_rng(8),
+        n_boot=2,
+        index_matrix=index_matrix,
+        min_train_windows=1,
+    )
+    np.testing.assert_array_equal(first.values, second.values)
+    assert first.values.size == 2
+
+
+def test_phase1_bootstrap_index_table_is_a_segment_level_matrix() -> None:
+    """Check P9b that stream 101 stores one global draw per resample."""
+    config = {
+        "design": {
+            "source_replicates": [["s1", "s2"], ["s1", "s3"]],
+            "target_replicates": [["t1", "t2"], ["t1", "t3"]],
+        }
+    }
+    table = _bootstrap_index_table(config, "cl")
+    assert len(table) == 2000
+    assert set(table.columns) == {"segment", "draw", "source_indices", "target_indices"}
+    first = table.iloc[0]
+    assert len(str(first["source_indices"]).split("|")) == 3
+    assert len(str(first["target_indices"]).split("|")) == 3
 
 
 def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> None:

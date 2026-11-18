@@ -45,7 +45,7 @@ from lgi.endpoint import (
 )
 from lgi.errors import DataContractError
 from lgi.labels import serialize_label_set
-from lgi.powersim import PREREG_SEED, SimulationResult, _run_dataset
+from lgi.powersim import PREREG_SEED, SimulationResult, _run_dataset, _score_method
 from lgi.tables import write_tsv
 
 
@@ -522,20 +522,26 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
 def _bootstrap_index_table(config: dict[str, object], segment: str) -> pd.DataFrame:
     """Draw and serialize stream-101 paired hierarchical-bootstrap indices."""
     rng = np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED])
+    labels = {
+        side: list(
+            dict.fromkeys(
+                str(label) for row in config["design"][f"{side}_replicates"] for label in row
+            )
+        )
+        for side in ("source", "target")
+    }
     rows: list[dict[str, object]] = []
     for draw in range(2000):
-        for side, key in (("source", "n_source"), ("target", "n_target")):
-            for window, count in enumerate(config["design"][key]):
-                indices = rng.integers(0, int(count), size=int(count))
-                rows.append(
-                    {
-                        "segment": segment,
-                        "draw": draw,
-                        "side": side,
-                        "window": window,
-                        "indices": "|".join(str(value) for value in indices),
-                    }
-                )
+        source_indices = rng.integers(0, len(labels["source"]), size=len(labels["source"]))
+        target_indices = rng.integers(0, len(labels["target"]), size=len(labels["target"]))
+        rows.append(
+            {
+                "segment": segment,
+                "draw": draw,
+                "source_indices": "|".join(str(value) for value in source_indices),
+                "target_indices": "|".join(str(value) for value in target_indices),
+            }
+        )
     return pd.DataFrame(rows)
 
 
@@ -544,45 +550,82 @@ def _bootstrap_summary(
     r0: pd.DataFrame,
     availability: pd.DataFrame,
     segment: str,
+    *,
+    index_table: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Report a computed hierarchical-bootstrap interval for the observed B1 statistic."""
     units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
-    source = {unit: values for unit, values in zip(units, config["source_arrays"], strict=True)}
-    target = {unit: values for unit, values in zip(units, config["target_arrays"], strict=True)}
+    source = {
+        unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
+        for unit, values, labels in zip(
+            units, config["source_arrays"], config["design"]["source_replicates"], strict=True
+        )
+    }
+    target = {
+        unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
+        for unit, values, labels in zip(
+            units, config["target_arrays"], config["design"]["target_replicates"], strict=True
+        )
+    }
+    if index_table is None:
+        index_table = _bootstrap_index_table(config, segment)
+    matrix = {
+        side: [
+            [int(value) for value in str(row[f"{side}_indices"]).split("|") if value]
+            for _, row in index_table.sort_values("draw").iterrows()
+        ]
+        for side in ("source", "target")
+    }
+    full_records = _run_dataset(
+        config["design"],
+        config["draw"],
+        config["sigma_source"],
+        config["sigma_target"],
+        config["estimation_mask"],
+        r0,
+        availability,
+        segment,
+        schemes=("LOAO",),
+    )
+    full_r0 = next(
+        float(record["r0"])
+        for record in full_records
+        if record["method"] == "B1" and record["scheme"] == "LOAO"
+    )
 
-    def statistic(source_draw: dict[str, np.ndarray], target_draw: dict[str, np.ndarray]) -> float:
+    def statistic(
+        source_draw: dict[str, tuple[list[str], np.ndarray]],
+        target_draw: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
         if set(source_draw) != set(units) or set(target_draw) != set(units):
             raise DataContractError("bootstrap dropped a required D7 window")
         design = dict(config["design"])
-        design["n_source"] = [source_draw[unit].shape[0] for unit in units]
-        design["n_target"] = [target_draw[unit].shape[0] for unit in units]
-        design["source_replicates"] = [
-            [f"{unit}_s{index}" for index in range(source_draw[unit].shape[0])] for unit in units
-        ]
-        design["target_replicates"] = [
-            [f"{unit}_t{index}" for index in range(target_draw[unit].shape[0])] for unit in units
-        ]
+        source_arrays = [source_draw[unit][1] for unit in units]
+        target_arrays = [target_draw[unit][1] for unit in units]
+        design["n_source"] = [array.shape[0] for array in source_arrays]
+        design["n_target"] = [array.shape[0] for array in target_arrays]
+        design["source_replicates"] = [source_draw[unit][0] for unit in units]
+        design["target_replicates"] = [target_draw[unit][0] for unit in units]
         draw = SimulationResult(
-            [source_draw[unit] for unit in units],
-            [target_draw[unit] for unit in units],
-            np.asarray([source_draw[unit].mean(axis=0) for unit in units]),
-            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
-            np.asarray([target_draw[unit].mean(axis=0) for unit in units]),
+            source_arrays,
+            target_arrays,
+            np.asarray([array.mean(axis=0) for array in source_arrays]),
+            np.asarray([array.mean(axis=0) for array in target_arrays]),
+            np.asarray([array.mean(axis=0) for array in target_arrays]),
             np.zeros(len(config["genes"])),
             np.ones(len(config["genes"])),
         )
-        records = _run_dataset(
-            design,
+        value = _score_method(
             draw,
+            design,
+            segment,
+            "LOAO",
+            "B1",
             config["sigma_source"],
             config["sigma_target"],
             config["estimation_mask"],
-            r0,
-            availability,
-            segment,
-            schemes=("LOAO",),
+            full_r0,
         )
-        value = next(record["r_tilde"] for record in records if record["method"] == "B1")
         if not np.isfinite(value):
             raise DataContractError("bootstrap B1 statistic is unavailable")
         return float(value)
@@ -593,6 +636,7 @@ def _bootstrap_summary(
         statistic,
         rng=np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED]),
         n_boot=2000,
+        index_matrix=matrix,
         min_train_windows=3,
     )
     return pd.DataFrame(
@@ -736,7 +780,8 @@ def run(data_root: Path) -> Path:
         output_dir / "bootstrap_index_matrix.tsv",
     )
     bootstrap_tables = [
-        _bootstrap_summary(config, r0, availability, segment) for segment, config in configs.items()
+        _bootstrap_summary(config, r0, availability, segment, index_table=index_table)
+        for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
     v9_rows: list[dict[str, object]] = []

@@ -25,15 +25,15 @@ from lgi.powersim import (
 from scripts.prereg0d1 import (
     _aggregate_indexed_records,
     _bootstrap_probe,
-    _decision_summary,
     _dataset_worker,
+    _decision_summary,
     _e2prime_component,
     _e2prime_dataset,
     _full_run_components,
     _initialize_worker,
+    _parallel_bootstrap_null_component,
     _parallel_component_tasks,
     _parallel_decision_component,
-    _parallel_bootstrap_null_component,
     _parallel_e2prime_component,
     _parallel_margin_evaluate,
     _power_table,
@@ -85,9 +85,7 @@ def test_decision_summary_enumerates_12_cells_from_their_vertices() -> None:
     top = _decision_summary(_cell_count_availability(sufficient_vertices=top_vertices), ("cl",))
     assert int(top.loc[0, "n_sufficient_cells"]) == 1
 
-    all_points = {
-        (tau, kappa, ell0) for tau in axes[0] for kappa in axes[1] for ell0 in axes[2]
-    }
+    all_points = {(tau, kappa, ell0) for tau in axes[0] for kappa in axes[1] for ell0 in axes[2]}
     every = _decision_summary(_cell_count_availability(sufficient_vertices=all_points), ("cl",))
     assert int(every.loc[0, "n_sufficient_cells"]) == 12
 
@@ -319,6 +317,80 @@ def test_stream_five_and_six_component_tasks_use_table_indices(
     assert captured["bootstrap_null"] == [(0, 0), (1, 0)]
 
 
+def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check P9b (iii)/M71 that the probe fixes full-data R0 without inversion."""
+    data = {
+        "design": {
+            "anchors": pd.DataFrame(
+                {
+                    "unit_id": ["u1", "u2", "u3"],
+                    "group": ["AB", "AB", "C"],
+                }
+            ),
+            "source_replicates": [["s1", "s2"], ["s1", "s3"], ["s2", "s3"]],
+            "target_replicates": [["t1", "t2"], ["t1", "t3"], ["t2", "t3"]],
+            "n_source": [2, 2, 2],
+            "n_target": [2, 2, 2],
+        },
+        "source_arrays": [np.array([[1.0], [2.0]])] * 3,
+        "target_arrays": [np.array([[2.0], [3.0]])] * 3,
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+        "genes": ["g1"],
+    }
+    seen: dict[str, object] = {}
+
+    def fake_run_component(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        del args, kwargs
+        return [
+            {"method": "B1", "r0": 2.0, "p_star": (0.0, 0.0, 0.0)},
+            {"method": "B1g", "r0": 3.0, "p_star": (0.0, 0.0, 0.0)},
+        ]
+
+    def fake_score(*args: object, **kwargs: object) -> float:
+        del kwargs
+        assert args[-1] in {2.0, 3.0}
+        return 1.0
+
+    def fake_bootstrap(
+        source: object, target: object, statistic: object, **kwargs: object
+    ) -> object:
+        del kwargs
+        seen["source"] = source
+        seen["target"] = target
+
+        def pack(
+            windows: dict[str, dict[str, np.ndarray]],
+        ) -> dict[str, tuple[list[str], np.ndarray]]:
+            """Convert the full labelled windows to the callback's resample form."""
+            return {
+                unit: (list(values), np.concatenate(list(values.values()), axis=0))
+                for unit, values in windows.items()
+            }
+
+        value = statistic(pack(source), pack(target))
+        return SimpleNamespace(lo=value, hi=value, discarded=0, computed=True)
+
+    monkeypatch.setattr("scripts.prereg0d1._run_component_dataset", fake_run_component)
+    monkeypatch.setattr("scripts.prereg0d1._score_method", fake_score)
+    monkeypatch.setattr(
+        "scripts.prereg0d1._run_dataset",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dataset refit called")),
+    )
+    monkeypatch.setattr("scripts.prereg0d1.hierarchical_bootstrap", fake_bootstrap)
+    result = _bootstrap_probe(
+        data,
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "cl",
+        rng=np.random.default_rng(7),
+        n_boot=1,
+    )
+    assert result.computed
+    assert isinstance(seen["source"]["u1"], dict)
+
+
 def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units() -> None:
     """P32: projection terms add disjoint setup and bootstrap time is per resample."""
     assert _probe_mean_time(40.0, "bootstrap_null", 20) == pytest.approx(0.1)
@@ -372,8 +444,8 @@ def test_stream6_reuses_one_generator_for_draw_and_both_bootstraps(
     monkeypatch.setattr(
         "scripts.prereg0d1._run_component_dataset",
         lambda *args, **kwargs: [
-            {"method": "B1", "r_tilde": 1.0},
-            {"method": "B1g", "r_tilde": 1.0},
+            {"method": "B1", "r_tilde": 1.0, "r0": 1.0},
+            {"method": "B1g", "r_tilde": 1.0, "r0": 1.0},
         ],
     )
     monkeypatch.setattr("scripts.prereg0d1.hierarchical_bootstrap", fake_bootstrap)
@@ -773,7 +845,7 @@ def test_parallel_decision_component_tables_and_worker_reuse(tmp_path) -> None:
             "segment_name": "cl",
             "point_index": 0,
             "dataset_index": dataset_index,
-            "i": dataset_index,
+            "i": 0,
             "j": dataset_index,
             "tau": 0.0,
             "kappa": 0.0,
@@ -1374,7 +1446,7 @@ def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
     }
     rows = [
         {
-            "method": "B1",
+            "method": method,
             "segment": "cl",
             "scheme": "LOAO",
             "anchor_set": "candidate",
@@ -1389,6 +1461,7 @@ def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
             "kappa_hat_sd": 1.0,
             "ell_hat_sd": 1.0,
         }
+        for method in ("B1", "B1g")
         for tau in (0.0, 1.0)
         for kappa in (0.0, 1.0)
         for ell in (-1.0, 1.0)
