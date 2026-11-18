@@ -2196,7 +2196,11 @@ def _full_run_components(
             )
         null_frames.append(null_power)
         margin_frames.append(margin_power)
-        d2_q99 = _powersim.null_d2_quantile(null_power.attrs.get("records", []), segment=segment)
+        d2_records = [
+            dict(record, segment=record.get("segment_name", record.get("segment")))
+            for record in null_power.attrs.get("records", [])
+        ]
+        d2_q99 = _powersim.null_d2_quantile(d2_records, segment=segment)
         if {"tau", "kappa", "ell0"}.issubset(null_power.columns):
             for point in points:
                 tau, kappa, ell0 = point

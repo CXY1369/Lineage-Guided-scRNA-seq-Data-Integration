@@ -191,6 +191,13 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
         assert len(null) == 36
         assert len(margin) == 36
         assert availability.loc[availability.segment == segment, "d2_q99"].nunique() == 1
+        assert (
+            pd.to_numeric(
+                availability.loc[availability.segment == segment, "d2_q99"], errors="coerce"
+            )
+            .notna()
+            .all()
+        )
         merged = cells.merge(
             null[["tau", "kappa", "ell0", "p_sufficient_lower", "p_clearly_upper"]],
             on=["tau", "kappa", "ell0"],
