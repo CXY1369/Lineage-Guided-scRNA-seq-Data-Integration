@@ -361,9 +361,7 @@ def _r0_rows(
     """Filter and validate one R0 method/segment/scheme table."""
     allowed = {"candidate", "with_sensitivity"} if segment == "cl" else {"primary"}
     if anchor_set not in allowed:
-        raise DataContractError(
-            f"anchor_set {anchor_set!r} is invalid for segment {segment!r}"
-        )
+        raise DataContractError(f"anchor_set {anchor_set!r} is invalid for segment {segment!r}")
     result = table.copy()
     for column, value in (("method", method), ("segment", segment), ("scheme", scheme)):
         if column in result.columns:
