@@ -1571,6 +1571,24 @@ def _write_design_and_folds(output: Path) -> list[Path]:
     return paths
 
 
+def _prereg_input_paths() -> list[Path]:
+    """Return every unique frozen file read by the preregistration run."""
+    expr_dir = DERIVED_DIR / "expr0c2"
+    census_dir = DERIVED_DIR / "census0c1"
+    return [
+        expr_dir / "anchor_sets.tsv",
+        expr_dir / "gene_groups.tsv",
+        expr_dir / "noise_ceiling.tsv",
+        expr_dir / "pseudobulk_cl_cole.tsv",
+        expr_dir / "pseudobulk_cl_large.tsv",
+        expr_dir / "pseudobulk_tc_tintori.tsv",
+        expr_dir / "pseudobulk_tc_cole.tsv",
+        expr_dir / "replicates.tsv",
+        census_dir / "unitwin_cole_large.tsv",
+        census_dir / "unitwin_tintori_cole.tsv",
+    ]
+
+
 def _r0_grid_component(
     data: dict[str, object],
     segment: str,
@@ -2548,6 +2566,8 @@ def full_run() -> int:
             "start_method": mp.get_start_method(allow_none=True) or "spawn",
         },
     )
+    for path in _prereg_input_paths():
+        run.add_input(path)
     inputs = {
         segment: _segment_inputs(
             segment,

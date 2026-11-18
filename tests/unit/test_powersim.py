@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -38,6 +39,7 @@ from scripts.prereg0d1 import (
     _parallel_margin_evaluate,
     _power_table,
     _prepare_probe,
+    _prereg_input_paths,
     _probe_mean_time,
     _probe_projection_seconds,
     _probe_worker_context,
@@ -389,6 +391,49 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
     )
     assert result.computed
     assert isinstance(seen["source"]["u1"], dict)
+
+
+def test_full_run_records_every_frozen_input(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """FR4A-5: the reduced runner records every file used by the full path."""
+    import scripts.prereg0d1 as prereg
+
+    monkeypatch.setattr(prereg, "DERIVED_DIR", tmp_path / "derived")
+    input_paths = _prereg_input_paths()
+    for path in input_paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"frozen input")
+
+    class FakeRun:
+        """Capture the reduced runner's provenance calls."""
+
+        def __init__(self) -> None:
+            self.inputs: list[Path] = []
+
+        def add_input(self, path: Path) -> None:
+            self.inputs.append(path)
+
+        def add_output(self, path: Path) -> None:
+            del path
+
+        def finish(self) -> None:
+            return None
+
+    record = FakeRun()
+    monkeypatch.setattr(prereg, "start_run", lambda *args, **kwargs: record)
+    monkeypatch.setattr(
+        prereg,
+        "_segment_inputs",
+        lambda segment, *, anchor_set: {"segment": segment, "anchor_set": anchor_set},
+    )
+    monkeypatch.setattr(
+        prereg,
+        "_full_run_components",
+        lambda inputs, *, workers: {"r0.tsv": pd.DataFrame({"value": [1]})},
+    )
+    monkeypatch.setattr(prereg, "_write_design_and_folds", lambda output: [])
+
+    assert prereg.full_run() == 0
+    assert record.inputs == input_paths
 
 
 def test_probe_projection_includes_parallel_setup_and_bootstrap_resample_units() -> None:
