@@ -217,6 +217,28 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
         assert (
             merged["adverse_valid"] == (merged["p_clearly_upper"] <= merged["validity_max"])
         ).all()
+        lookup = cells.set_index(["tau", "kappa", "ell0"])
+        axes = ((0.0, 0.5, 1.0, 2.0), (0.0, 0.5, 1.0), (-1.0, 0.0, 1.0))
+        sufficient_cells = 0
+        adverse_cells = 0
+        for i in range(len(axes[0]) - 1):
+            for j in range(len(axes[1]) - 1):
+                for k in range(len(axes[2]) - 1):
+                    vertices = [
+                        (tau, kappa, ell0)
+                        for tau in axes[0][i : i + 2]
+                        for kappa in axes[1][j : j + 2]
+                        for ell0 in axes[2][k : k + 2]
+                    ]
+                    sufficient_cells += int(
+                        all(bool(lookup.loc[v, "sufficient"]) for v in vertices)
+                    )
+                    adverse_cells += int(
+                        all(bool(lookup.loc[v, "adverse_valid"]) for v in vertices)
+                    )
+        summary_row = summary.loc[summary["segment"] == segment].iloc[0]
+        assert int(summary_row["n_sufficient_cells"]) == sufficient_cells
+        assert int(summary_row["n_adverse_valid_cells"]) == adverse_cells
 
 
 @pytest.mark.data
