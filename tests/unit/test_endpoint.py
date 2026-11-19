@@ -33,7 +33,12 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from scripts.phase1_d7 import _bootstrap_index_table, _lobo_refit, _score_segment
+from scripts.phase1_d7 import (
+    _bootstrap_index_table,
+    _lobo_refit,
+    _lobo_refit_draws,
+    _score_segment,
+)
 
 
 def _anchors() -> pd.DataFrame:
@@ -230,6 +235,7 @@ def test_phase1_scores_a_lobo_fold_with_its_refitted_draw(
         return []
 
     monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
+    monkeypatch.setattr("scripts.phase1_d7._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
     _score_segment(
         Path("/tmp/synthetic-phase1"),
         config,
@@ -238,6 +244,187 @@ def test_phase1_scores_a_lobo_fold_with_its_refitted_draw(
         "cl",
     )
     assert (refit_draw, "b1", ("LOBO",)) in calls
+
+
+def test_lobo_refit_draws_raise_on_missing_required_input(tmp_path: Path) -> None:
+    """P13(iv)/R5.9-8: LOBO never falls back to the frozen draw."""
+    config = {
+        "genes": ["g1"],
+        "design": {"anchors": pd.DataFrame({"unit_id": ["u1"], "batch": ["b1"]})},
+    }
+    with pytest.raises(DataContractError, match="observations_cole.tsv"):
+        _lobo_refit_draws(tmp_path, config)
+
+
+def test_phase1_lobo_pools_terms_and_keeps_all_anchor_coordinates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P36(b): LOBO uses one all-anchor h and pools numerator and denominator."""
+    config = {
+        "design": {
+            "anchors": pd.DataFrame({"unit_id": ["u1", "u2", "u3"], "batch": ["b1", "b2", "b1"]})
+        },
+        "draw": object(),
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+    }
+    monkeypatch.setattr(
+        "scripts.phase1_d7._lobo_refit_draws",
+        lambda _root, _config: {
+            "b1": ({"design": "b1"}, object()),
+            "b2": ({"design": "b2"}, object()),
+        },
+    )
+    monkeypatch.setattr("scripts.phase1_d7._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+    calls: list[tuple[object, object]] = []
+
+    def fake_run_dataset(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        calls.append((args[1], kwargs.get("coordinates")))
+        if kwargs.get("fold_label") is None:
+            return []
+        value = 2.0 if kwargs["fold_label"] == "b1" else 4.0
+        denominator = 1.0 if kwargs["fold_label"] == "b1" else 3.0
+        return [
+            {
+                "method": "B1",
+                "segment": "cl",
+                "scheme": "LOBO",
+                "fold": kwargs["fold_label"],
+                "r_raw": value,
+                "r_tilde": value / 2.0,
+                "r0": 2.0,
+                "sum_d2": value,
+                "sum_v": denominator,
+                "no_p": False,
+                "category": "Insufficient evidence",
+            }
+        ]
+
+    monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
+    records = _score_segment(
+        Path("/tmp/synthetic-phase1"), config, pd.DataFrame(), pd.DataFrame(), "cl"
+    )
+    pooled = next(record for record in records if record.get("fold") == "pooled")
+    assert pooled["r_tilde"] == pytest.approx(6.0 / 4.0 / 2.0)
+    assert all(coordinates == (0.0, 0.0, 0.0) for _, coordinates in calls[1:])
+
+
+def test_lobo_refit_draws_builds_refitted_labels_and_membership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P13(iv): execute the LOBO builder and score its refitted replicate labels."""
+    from types import SimpleNamespace
+
+    anchors = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2"],
+            "stage": ["15", "28"],
+            "batch": ["b1", "b2"],
+            "group": ["AB", "AB"],
+        }
+    )
+    config = {
+        "genes": ["g1"],
+        "design": {
+            "anchors": anchors,
+            "source_replicates": [["s1"], ["s2"]],
+            "target_replicates": [["f1"], ["f2"]],
+            "n_source": [1, 1],
+            "n_target": [1, 1],
+        },
+        "source_arrays": [np.array([[1.0]]), np.array([[2.0]])],
+    }
+    for relative in (
+        "anchors/observations_cole.tsv",
+        "anchors/observations_large.tsv",
+        "ontology/sulston_cells.tsv",
+        "timing/cshaper_spread.tsv",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "timing/intervals_cole.tsv").write_text("dataset\ncole\n", encoding="utf-8")
+    (tmp_path / "timing/intervals_large_a.tsv").write_text("dataset\nlarge\n", encoding="utf-8")
+    (tmp_path / "h5ad").mkdir()
+    (tmp_path / "h5ad/large.h5ad").write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad/cole.h5ad").write_text("placeholder\n", encoding="utf-8")
+
+    obs = pd.DataFrame({"obs_id": ["o1", "o2"], "batch": ["b1", "b2"]})
+
+    class _Backed:
+        def __init__(self) -> None:
+            self.obs = obs
+            self.var_names = pd.Index(["g1"])
+            self.file = SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr("scripts.phase1_d7.anndata.read_h5ad", lambda *args, **kwargs: _Backed())
+    monkeypatch.setattr("scripts.phase1_d7.anchor_module.observations", lambda frame: frame.copy())
+    monkeypatch.setattr("scripts.phase1_d7.anchor_module.build_units", lambda *args: ["unit"])
+    windows = [
+        SimpleNamespace(
+            unit=SimpleNamespace(unit_id="u1", cells=("ABal",)), stage_a="15", stage_b="15"
+        ),
+        SimpleNamespace(
+            unit=SimpleNamespace(unit_id="u2", cells=("ABar",)), stage_a="28", stage_b="28"
+        ),
+    ]
+    monkeypatch.setattr("scripts.phase1_d7.census.unit_windows", lambda *args: windows)
+    monkeypatch.setattr(
+        "scripts.phase1_d7.timing.read_lineage_times",
+        lambda *args: pd.DataFrame(),
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.timing.large_time_band",
+        lambda _obs, _times, exclude_batches=(): pd.DataFrame(
+            {"large_time": [1.0], "l": [0.0], "u": [2.0], "excluded": ["b1" in exclude_batches]}
+        ),
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.timing.member_intervals",
+        lambda _obs, _times, _spread, rule, band: pd.DataFrame(
+            {"dataset": ["large"], "excluded": [bool(band.iloc[0]["excluded"])]}
+        ),
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.census.check_unit_window",
+        lambda window, *args: {"unit_id": window.unit.unit_id, "stage_a": window.stage_a},
+    )
+
+    def fake_eligibility(window, _obs, _cole, intervals, rule):
+        """Make b1 ineligible only in the b1-held-out refit."""
+        del _cole, rule
+        excluded = bool(intervals.iloc[-1]["excluded"])
+        eligible_b1 = not (excluded and window.unit.unit_id == "u1")
+        return pd.DataFrame(
+            {
+                "obs_id": ["o1", "o2"],
+                "batch": ["b1", "b2"],
+                "large_time": [1.0, 1.0],
+                "label_set": ["ABal", "ABar"],
+                "eligible": [eligible_b1, True],
+                "reason": ["ok", "ok"],
+                "failing_cells": ["", ""],
+            }
+        )
+
+    monkeypatch.setattr("scripts.phase1_d7.census.large_eligibility", fake_eligibility)
+
+    def fake_pseudobulk(window_row, side, _obs, _adata, *, eligibility):
+        """Return the step-6 labels that survived the refit eligibility."""
+        del side, _obs, _adata
+        rows = eligibility.loc[eligibility["eligible_b"].astype(bool)]
+        metadata = pd.DataFrame({"replicate": rows["batch"].tolist()})
+        values = np.asarray([[2.0 if label == "b2" else 1.0] for label in metadata["replicate"]])
+        return metadata, values
+
+    monkeypatch.setattr("scripts.phase1_d7.pseudobulk.replicate_pseudobulks", fake_pseudobulk)
+    result = _lobo_refit_draws(tmp_path, config)
+    assert set(result) == {"b1", "b2"}
+    b1_design, b1_draw = result["b1"]
+    assert b1_design["target_replicates"] == [["b2"], ["b1", "b2"]]
+    assert b1_design["anchors"]["unit_id"].tolist() == ["u1", "u2"]
+    np.testing.assert_allclose(b1_draw.target_means[:, 0], [2.0, 1.5])
 
 
 def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:

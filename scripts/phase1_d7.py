@@ -16,7 +16,7 @@ Phase 0d1 task spec §§4, 7–12 and implementation charter §§2.1, 2.7.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import anndata
@@ -45,7 +45,13 @@ from lgi.endpoint import (
 )
 from lgi.errors import DataContractError
 from lgi.labels import serialize_label_set
-from lgi.powersim import PREREG_SEED, SimulationResult, _run_dataset, _score_method
+from lgi.powersim import (
+    PREREG_SEED,
+    SimulationResult,
+    _fit_coordinates,
+    _run_dataset,
+    _score_method,
+)
 from lgi.tables import write_tsv
 
 
@@ -136,6 +142,7 @@ def _lobo_refit(
     intervals_cole: pd.DataFrame,
     intervals_large_a: pd.DataFrame,
     exclude_batches: Sequence[str] = (),
+    timing_refit: Mapping[str, pd.DataFrame] | None = None,
 ) -> dict[str, object]:
     """Run the six-step LOBO timing and eligibility refit for one unit-window."""
     if (
@@ -148,14 +155,18 @@ def _lobo_refit(
         or not intervals_large_a["dataset"].astype(str).eq("large").all()
     ):
         raise DataContractError("LOBO intervals_large_a must be labelled dataset=large")
-    band = timing.large_time_band(obs_large, times, exclude_batches=tuple(exclude_batches))
-    intervals_large_b = timing.member_intervals(
-        obs_large,
-        times,
-        spread,
-        rule="large_band",
-        band=band,
-    )
+    if timing_refit is None:
+        band = timing.large_time_band(obs_large, times, exclude_batches=tuple(exclude_batches))
+        intervals_large_b = timing.member_intervals(
+            obs_large,
+            times,
+            spread,
+            rule="large_band",
+            band=band,
+        )
+    else:
+        band = timing_refit["band"]
+        intervals_large_b = timing_refit["intervals_large_b"]
     intervals_large = pd.concat([intervals_large_a, intervals_large_b], ignore_index=True)
     eligible_a = census.large_eligibility(
         window, obs_large, intervals_cole, intervals_large, rule="a"
@@ -230,12 +241,20 @@ def _lobo_refit_draws(
         root / "h5ad" / "large.h5ad",
         root / "h5ad" / "cole.h5ad",
     )
-    if not all(path.is_file() for path in required):
-        return {}
-    obs_cole = pd.read_csv(required[0], sep="\t", keep_default_na=False)
-    obs_large = pd.read_csv(required[1], sep="\t", keep_default_na=False)
-    obs_cole = anchor_module.observations(anndata.read_h5ad(required[7], backed="r").obs)
-    obs_large = anchor_module.observations(anndata.read_h5ad(required[6], backed="r").obs)
+    missing = next((path for path in required if not path.is_file()), None)
+    if missing is not None:
+        raise DataContractError(f"LOBO refit input is missing: {missing}")
+
+    def read_observations(path: Path) -> pd.DataFrame:
+        """Read and close one backed AnnData observation table."""
+        adata = anndata.read_h5ad(path, backed="r")
+        try:
+            return anchor_module.observations(adata.obs.copy())
+        finally:
+            adata.file.close()
+
+    obs_cole = read_observations(required[7])
+    obs_large = read_observations(required[6])
     times = timing.read_lineage_times(required[2])
     spread = pd.read_csv(required[3], sep="\t", keep_default_na=False)
     intervals_cole = pd.read_csv(required[4], sep="\t", keep_default_na=False)
@@ -243,7 +262,11 @@ def _lobo_refit_draws(
     units = anchor_module.build_units(obs_cole, obs_large)
     windows = census.unit_windows(units, obs_cole, obs_large, "cole", "large")
     window_rows: dict[tuple[str, str], tuple[object, dict[str, object]]] = {}
-    intervals_large = pd.concat([intervals_large_a], ignore_index=True)
+    base_band = timing.large_time_band(obs_large, times, exclude_batches=())
+    base_intervals_b = timing.member_intervals(
+        obs_large, times, spread, rule="large_band", band=base_band
+    )
+    intervals_large = pd.concat([intervals_large_a, base_intervals_b], ignore_index=True)
     for window in windows:
         row = census.check_unit_window(window, obs_cole, obs_large, intervals_cole, intervals_large)
         row.update(
@@ -263,9 +286,21 @@ def _lobo_refit_draws(
     result: dict[str, tuple[dict[str, object], SimulationResult]] = {}
     try:
         for fold in folds("LOBO", anchors, segment="cl"):
+            band = timing.large_time_band(
+                obs_large, times, exclude_batches=(str(fold.held_out_batch),)
+            )
+            intervals_large_b = timing.member_intervals(
+                obs_large,
+                times,
+                spread,
+                rule="large_band",
+                band=band,
+            )
+            timing_refit = {"band": band, "intervals_large_b": intervals_large_b}
             target_arrays: list[np.ndarray] = []
             target_labels: list[list[str]] = []
-            for row in anchors.itertuples(index=False):
+            kept_positions: list[int] = []
+            for position, row in enumerate(anchors.itertuples(index=False)):
                 window, window_row = window_rows[(str(row.unit_id), str(row.stage))]
                 refit = _lobo_refit(
                     window=window,
@@ -275,6 +310,7 @@ def _lobo_refit_draws(
                     intervals_cole=intervals_cole,
                     intervals_large_a=intervals_large_a,
                     exclude_batches=(str(fold.held_out_batch),),
+                    timing_refit=timing_refit,
                 )
                 metadata, values = pseudobulk.replicate_pseudobulks(
                     window_row,
@@ -284,15 +320,32 @@ def _lobo_refit_draws(
                     eligibility=refit["eligibility"],
                 )
                 if metadata.empty:
-                    raise DataContractError(
-                        f"LOBO refit produced no Large replicates for {row.unit_id}/{row.stage}"
-                    )
+                    continue
+                kept_positions.append(position)
                 target_arrays.append(values[:, gene_positions])
                 target_labels.append(metadata["replicate"].astype(str).tolist())
+            if not target_arrays:
+                result[str(fold.held_out_batch)] = (
+                    {**config["design"], "anchors": anchors.iloc[[]].copy()},
+                    SimulationResult(
+                        [],
+                        [],
+                        np.empty((0, len(config["genes"]))),
+                        np.empty((0, len(config["genes"]))),
+                        np.empty((0, len(config["genes"]))),
+                        np.zeros(len(config["genes"])),
+                        np.ones(len(config["genes"])),
+                    ),
+                )
+                continue
             design = dict(config["design"])
+            design["anchors"] = anchors.iloc[kept_positions].copy().reset_index(drop=True)
+            design["anchors"]["batch"] = [
+                "|".join(dict.fromkeys(labels)) for labels in target_labels
+            ]
             design["n_target"] = [len(values) for values in target_arrays]
             design["target_replicates"] = target_labels
-            source_arrays = config["source_arrays"]
+            source_arrays = [config["source_arrays"][index] for index in kept_positions]
             source_means = np.asarray([values.mean(axis=0) for values in source_arrays])
             target_means = np.asarray([values.mean(axis=0) for values in target_arrays])
             draw = SimulationResult(
@@ -693,22 +746,64 @@ def _score_segment(
         schemes=tuple(scheme for scheme in schemes if scheme != "LOBO"),
         with_jackknife=True,
     )
+    all_coordinates = _fit_coordinates(
+        config["draw"],
+        config["design"],
+        config["sigma_source"],
+        config["sigma_target"],
+        config["estimation_mask"],
+    )
     for batch, (lobo_design, lobo_draw) in lobo_refits.items():
-        records.extend(
-            _run_dataset(
-                lobo_design,
-                lobo_draw,
-                config["sigma_source"],
-                config["sigma_target"],
-                config["estimation_mask"],
-                r0,
-                availability,
-                segment,
-                schemes=("LOBO",),
-                with_jackknife=True,
-                fold_label=batch,
-            )
+        lobo_anchors = lobo_design.get("anchors")
+        if isinstance(lobo_anchors, pd.DataFrame) and lobo_anchors.empty:
+            continue
+        batch_records = _run_dataset(
+            lobo_design,
+            lobo_draw,
+            config["sigma_source"],
+            config["sigma_target"],
+            config["estimation_mask"],
+            r0,
+            availability,
+            segment,
+            schemes=("LOBO",),
+            with_jackknife=False,
+            fold_label=batch,
+            coordinates=all_coordinates,
         )
+        for record in batch_records:
+            record["fold"] = batch
+        records.extend(batch_records)
+    for method in ("B0", "B1", "B1g"):
+        batch_rows = [
+            record
+            for record in records
+            if record.get("scheme") == "LOBO"
+            and record.get("method") == method
+            and record.get("fold") not in (None, "pooled")
+            and not bool(record.get("no_p", False))
+            and np.isfinite(float(record.get("sum_d2", np.nan)))
+            and np.isfinite(float(record.get("sum_v", np.nan)))
+        ]
+        if not batch_rows:
+            continue
+        sum_d2 = float(sum(float(record["sum_d2"]) for record in batch_rows))
+        sum_v = float(sum(float(record["sum_v"]) for record in batch_rows))
+        if sum_v <= 0:
+            raise DataContractError("pooled LOBO sum V must be positive")
+        r0_value = float(batch_rows[0]["r0"])
+        pooled = dict(batch_rows[0])
+        pooled.update(
+            {
+                "fold": "pooled",
+                "r_raw": sum_d2 / sum_v,
+                "r_tilde": sum_d2 / sum_v / r0_value,
+                "sum_d2": sum_d2,
+                "sum_v": sum_v,
+                "n_batches_not_computed": len(lobo_refits) - len(batch_rows),
+            }
+        )
+        records.append(pooled)
     return records
 
 

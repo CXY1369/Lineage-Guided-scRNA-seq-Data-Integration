@@ -324,7 +324,7 @@ def _fold_arrays(
     )
 
 
-def _score_method(
+def _score_method_terms(
     draw: SimulationResult,
     design: Mapping[str, Any],
     segment: str,
@@ -338,8 +338,8 @@ def _score_method(
     r0_out_of_range: bool = False,
     unit_ids: Sequence[str] | None = None,
     fold_label: str | None = None,
-) -> float:
-    """Compute one method/scheme R-tilde using the fold-level prediction path."""
+) -> tuple[float, float, float]:
+    """Compute R-tilde and its numerator/denominator using the fold-level path."""
     anchors = design.get("anchors")
     frame = anchors if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
     frame = frame.copy()
@@ -419,12 +419,46 @@ def _score_method(
             ).reshape(-1)
         )
     if not errors:
-        return float("nan")
-    raw = r_raw(np.concatenate(errors), np.concatenate(variances))
+        return float("nan"), float("nan"), float("nan")
+    error_values = np.concatenate(errors)
+    variance_values = np.concatenate(variances)
+    raw = r_raw(error_values, variance_values)
     if not np.isfinite(r0_value) or r0_value <= 0:
         raise DataContractError("R0 must be positive and finite")
     del r0_out_of_range
-    return float(raw / r0_value)
+    return float(raw / r0_value), float(np.sum(error_values**2)), float(np.sum(variance_values))
+
+
+def _score_method(
+    draw: SimulationResult,
+    design: Mapping[str, Any],
+    segment: str,
+    scheme: str,
+    method: str,
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+    r0_value: float,
+    *,
+    r0_out_of_range: bool = False,
+    unit_ids: Sequence[str] | None = None,
+    fold_label: str | None = None,
+) -> float:
+    """Compute one method/scheme R-tilde using the fold-level prediction path."""
+    return _score_method_terms(
+        draw,
+        design,
+        segment,
+        scheme,
+        method,
+        sigma_source,
+        sigma_target,
+        estimation_mask,
+        r0_value,
+        r0_out_of_range=r0_out_of_range,
+        unit_ids=unit_ids,
+        fold_label=fold_label,
+    )[0]
 
 
 def _fit_coordinates(
@@ -492,6 +526,7 @@ def _run_dataset(
     methods: Sequence[str] = ("B0", "B1", "B1g"),
     with_jackknife: bool = False,
     fold_label: str | None = None,
+    coordinates: tuple[float, float, float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run one simulated dataset through every requested B-family fold scheme.
 
@@ -505,12 +540,16 @@ def _run_dataset(
     frame = frame.copy()
     frame["unit_id"] = frame["unit_id"].astype(str)
     unit_ids = frame["unit_id"].tolist()
-    coordinates = _fit_coordinates(draw, design, sigma_source, sigma_target, estimation_mask)
+    fitted_coordinates = (
+        _fit_coordinates(draw, design, sigma_source, sigma_target, estimation_mask)
+        if coordinates is None
+        else tuple(float(value) for value in coordinates)
+    )
     anchor_set = "candidate" if segment == "cl" else "primary"
     records: list[dict[str, Any]] = []
     for method in methods:
         for scheme in schemes:
-            lookup_coordinates = (0.0, 0.0, 0.0) if method == "B0" else coordinates
+            lookup_coordinates = (0.0, 0.0, 0.0) if method == "B0" else fitted_coordinates
             p_star, r0_value, out_of_range, d2 = r0_inverse(
                 r0_table,
                 method,
@@ -589,6 +628,21 @@ def _run_dataset(
                 "clearly_insufficient": False,
                 "adverse_valid": bool(cell.adverse_valid),
             }
+            if scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"}:
+                _, sum_d2, sum_v = _score_method_terms(
+                    draw,
+                    design,
+                    segment,
+                    scheme,
+                    method,
+                    np.asarray(sigma_source, dtype=float),
+                    np.asarray(sigma_target, dtype=float),
+                    np.asarray(estimation_mask, dtype=bool),
+                    r0_value,
+                    fold_label=fold_label,
+                    unit_ids=unit_ids,
+                )
+                record.update({"sum_d2": sum_d2, "sum_v": sum_v})
             if with_jackknife and method == "B1" and scheme != "LOBO" and not out_of_range:
                 deletion_values: dict[str, float] = {}
                 source_labels = sorted(
