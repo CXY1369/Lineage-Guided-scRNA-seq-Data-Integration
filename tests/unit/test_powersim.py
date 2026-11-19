@@ -46,6 +46,7 @@ from scripts.prereg0d1 import (
     _probe_worker_context,
     _r0_grid_component,
     _run_component_dataset,
+    _time_component,
     main,
     timing_probe,
 )
@@ -1555,6 +1556,23 @@ def test_timing_probe_counts_include_bisection_endpoints() -> None:
         "bootstrap": 40_000,
         "e2prime": 1_000,
     }
+
+
+def test_timing_component_stream_five_uses_table_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P17b(iv)/M69: timing's E2-prime task uses [5, segment, 0, index, seed]."""
+    seen: list[float] = []
+    monkeypatch.setattr(
+        "scripts.prereg0d1._e2prime_dataset",
+        lambda _data, *, rng, states: seen.append(float(rng.normal())) or 0.0,
+    )
+    _time_component(
+        5,
+        1,
+        1,
+        prepared={"data": {}, "table": pd.DataFrame(), "availability": {}, "e2prime_states": {}},
+    )
+    expected = np.random.default_rng([5, 1, 0, 0, PREREG_SEED]).normal()
+    assert seen == pytest.approx([expected])
 
 
 def test_r0_and_power_components_keep_the_frozen_output_contract() -> None:
