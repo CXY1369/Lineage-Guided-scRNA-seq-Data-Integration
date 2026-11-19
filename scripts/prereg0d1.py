@@ -1198,15 +1198,19 @@ def _fixed_bootstrap_values(
 ) -> dict[str, float]:
     """Score B1 and B1g on labelled draws with the full-data R0 values."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
-    if set(source_draw) != set(units) or set(target_draw) != set(units):
-        raise DataContractError("bootstrap dropped a window needed by LOAO")
-    source_arrays = [source_draw[unit][1] for unit in units]
-    target_arrays = [target_draw[unit][1] for unit in units]
+    kept_units = [unit for unit in units if unit in source_draw and unit in target_draw]
+    if len(kept_units) < 3:
+        raise DataContractError("bootstrap left fewer than three paired LOAO windows")
+    kept_indices = [units.index(unit) for unit in kept_units]
+    source_arrays = [source_draw[unit][1] for unit in kept_units]
+    target_arrays = [target_draw[unit][1] for unit in kept_units]
     design = dict(data["design"])
+    anchors = design["anchors"]
+    design["anchors"] = anchors.iloc[kept_indices].reset_index(drop=True)
     design["n_source"] = [array.shape[0] for array in source_arrays]
     design["n_target"] = [array.shape[0] for array in target_arrays]
-    design["source_replicates"] = [source_draw[unit][0] for unit in units]
-    design["target_replicates"] = [target_draw[unit][0] for unit in units]
+    design["source_replicates"] = [source_draw[unit][0] for unit in kept_units]
+    design["target_replicates"] = [target_draw[unit][0] for unit in kept_units]
     draw = SimulationResult(
         source_arrays,
         target_arrays,

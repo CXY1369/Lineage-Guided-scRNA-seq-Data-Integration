@@ -30,6 +30,7 @@ from scripts.prereg0d1 import (
     _decision_summary,
     _e2prime_component,
     _e2prime_dataset,
+    _fixed_bootstrap_values,
     _full_run_components,
     _initialize_worker,
     _parallel_bootstrap_null_component,
@@ -391,6 +392,37 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
     )
     assert result.computed
     assert isinstance(seen["source"]["u1"], dict)
+
+
+def test_fixed_bootstrap_scores_the_windows_present_on_both_sides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check that a window dropped on one side is dropped from the paired score."""
+    units = ["u1", "u2", "u3", "u4"]
+    data = {
+        "design": {
+            "anchors": pd.DataFrame({"unit_id": units, "group": ["AB", "AB", "C", "C"]}),
+            "evaluation_mask": np.array([True]),
+        },
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.array([True]),
+        "genes": ["g1"],
+    }
+    source = {unit: ([f"s{unit}"], np.array([[1.0]])) for unit in units[:-1]}
+    target = {unit: ([f"t{unit}"], np.array([[2.0]])) for unit in units}
+    seen: list[tuple[str, ...]] = []
+
+    def fake_score(*args: object, **kwargs: object) -> float:
+        design = args[1]
+        seen.append(tuple(design["anchors"]["unit_id"]))
+        del kwargs
+        return 1.0
+
+    monkeypatch.setattr("scripts.prereg0d1._score_method", fake_score)
+    result = _fixed_bootstrap_values(data, "cl", source, target, {"B1": 2.0, "B1g": 3.0})
+    assert result == {"B1": 1.0, "B1g": 1.0}
+    assert seen == [tuple(units[:-1]), tuple(units[:-1])]
 
 
 def test_full_run_records_every_frozen_input(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
