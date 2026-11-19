@@ -33,8 +33,10 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
+from lgi.powersim import SimulationResult
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
+    _e2prime_phase1,
     _e2prime_states,
     _hab_phase1,
     _lobo_refit,
@@ -42,6 +44,64 @@ from scripts.phase1_d7 import (
     _score_segment,
     _v9_phase1,
 )
+
+
+def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P36(c): every E2-prime jackknife deletion refits B1_tc."""
+    states = {
+        "cole15": np.arange(6.0).reshape(3, 2),
+        "cole28": np.arange(8.0).reshape(4, 2),
+        "tintori": np.arange(8.0).reshape(4, 2),
+    }
+    source = [np.array([[1.0, 2.0], [1.1, 2.1]]) for _ in range(3)]
+    target = [np.array([[2.0, 3.0], [2.1, 3.1]]) for _ in range(3)]
+    draw = SimulationResult(
+        source,
+        target,
+        np.asarray([value.mean(axis=0) for value in source]),
+        np.asarray([value.mean(axis=0) for value in target]),
+        np.asarray([value.mean(axis=0) for value in target]),
+        np.zeros(2),
+        np.ones(2),
+    )
+    config = {
+        "genes": ["g1", "g2"],
+        "draw": draw,
+        "estimation_mask": np.array([True, True]),
+        "evaluation_mask": np.array([True, True]),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "design": {
+            "n_source": [2, 2, 2],
+            "n_target": [2, 2, 2],
+            "source_replicates": [["s1", "s2"]] * 3,
+            "target_replicates": [["t1", "t2"]] * 3,
+        },
+    }
+    fit_calls: list[tuple[int, int]] = []
+
+    monkeypatch.setattr("scripts.phase1_d7._e2prime_states", lambda _root, _genes: states)
+
+    def fake_fit(source_means, target_means, *args):
+        fit_calls.append((len(source_means), len(target_means)))
+        return SimpleNamespace(ell_star=np.zeros(2))
+
+    monkeypatch.setattr("scripts.phase1_d7.fit_b1", fake_fit)
+    monkeypatch.setattr(
+        "scripts.phase1_d7.predict_b1",
+        lambda _fit, values: np.asarray(values),
+    )
+    monkeypatch.setattr("scripts.phase1_d7.e2prime", lambda *_args: 1.0)
+    result = _e2prime_phase1(
+        tmp_path,
+        config,
+        pd.DataFrame({"segment": ["tc"], "r0": [1.0]}),
+    )
+    assert result["r_tilde"] == pytest.approx(1.0)
+    # Full data, 3 Cole-15, 4 Cole-28, 4 Tintori Ea, and 2+2 primary deletions.
+    assert len(fit_calls) == 1 + 3 + 4 + 4 + 2 + 2
 
 
 def test_hab_phase1_reports_both_ab_units_on_evaluation_genes(

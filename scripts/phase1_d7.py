@@ -781,34 +781,73 @@ def _e2prime_phase1(
     cole15 = np.asarray(states["cole15"], dtype=float)
     cole28 = np.asarray(states["cole28"], dtype=float)
     tintori = np.asarray(states["tintori"], dtype=float)
-    fit = fit_b1(
-        config["draw"].source_means,
-        config["draw"].target_means,
-        config["estimation_mask"],
-        config["sigma_source"],
-        config["sigma_target"],
-        np.asarray(config["design"]["n_source"]),
-        np.asarray(config["design"]["n_target"]),
-    )
 
-    def score(left15: np.ndarray, left28: np.ndarray, left_tintori: np.ndarray) -> float:
+    def fit_primary(draw: SimulationResult):
+        """Refit B1_tc on one primary-window deletion state."""
+        return fit_b1(
+            draw.source_means,
+            draw.target_means,
+            config["estimation_mask"],
+            config["sigma_source"],
+            config["sigma_target"],
+            np.asarray([array.shape[0] for array in draw.source_replicates]),
+            np.asarray([array.shape[0] for array in draw.target_replicates]),
+        )
+
+    fit = fit_primary(config["draw"])
+
+    def score(
+        left15: np.ndarray,
+        left28: np.ndarray,
+        left_tintori: np.ndarray,
+        current_fit: object,
+    ) -> float:
         interpolation = interpolate_24(left15.mean(axis=0), left28.mean(axis=0))
-        predicted = predict_b1(fit, left_tintori.mean(axis=0, keepdims=True))[0]
+        predicted = predict_b1(current_fit, left_tintori.mean(axis=0, keepdims=True))[0]
         variance = config["sigma_target"] ** 2 * (
             (1.0 - 11.0 / 30.0) ** 2 / left15.shape[0] + (11.0 / 30.0) ** 2 / left28.shape[0]
         )
-        variance += np.exp(2.0 * fit.ell_star) * config["sigma_source"] ** 2 / left_tintori.shape[0]
+        variance += (
+            np.exp(2.0 * current_fit.ell_star) * config["sigma_source"] ** 2 / left_tintori.shape[0]
+        )
         mask = np.asarray(config["evaluation_mask"], dtype=bool)
         return float(e2prime(interpolation[mask], predicted[mask], variance[mask]))
 
-    value = score(cole15, cole28, tintori)
+    value = score(cole15, cole28, tintori, fit)
     deleted: dict[str, float] = {}
     for index in range(cole15.shape[0]):
-        deleted[f"cole15:{index}"] = score(np.delete(cole15, index, axis=0), cole28, tintori)
+        deleted[f"cole15:{index}"] = score(
+            np.delete(cole15, index, axis=0),
+            cole28,
+            tintori,
+            fit_primary(config["draw"]),
+        )
     for index in range(cole28.shape[0]):
-        deleted[f"cole28:{index}"] = score(cole15, np.delete(cole28, index, axis=0), tintori)
+        deleted[f"cole28:{index}"] = score(
+            cole15,
+            np.delete(cole28, index, axis=0),
+            tintori,
+            fit_primary(config["draw"]),
+        )
     for index in range(tintori.shape[0]):
-        deleted[f"tintori:{index}"] = score(cole15, cole28, np.delete(tintori, index, axis=0))
+        deleted[f"tintori:{index}"] = score(
+            cole15,
+            cole28,
+            np.delete(tintori, index, axis=0),
+            fit_primary(config["draw"]),
+        )
+    for side in ("source", "target"):
+        labels = sorted(
+            {str(label) for row in config["design"][f"{side}_replicates"] for label in row}
+        )
+        for label in labels:
+            deleted_draw = _delete_replicate(config["draw"], config["design"], side, label)
+            deleted[f"primary_{side}:{label}"] = score(
+                cole15,
+                cole28,
+                tintori,
+                fit_primary(deleted_draw),
+            )
     jk = jackknife(
         value,
         deleted,
