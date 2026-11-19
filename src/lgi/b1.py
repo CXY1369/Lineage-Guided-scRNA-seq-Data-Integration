@@ -597,6 +597,7 @@ def bracket_offset(
     deciles: np.ndarray,
     estimation_mask: np.ndarray,
     *,
+    gamma_bar: np.ndarray,
     cluster_ids: np.ndarray | None = None,
 ) -> BracketOffset:
     """Estimate centered bracket offsets and their cluster-jackknife variances.
@@ -605,8 +606,9 @@ def bracket_offset(
     ----------
     interpolated, tintori_24 : numpy.ndarray
         Bracket-row Cole-interpolated and Tintori 24-cell means, shape ``(B, G)``.
-    m_s, ell_bar : numpy.ndarray
+    m_s, ell_bar, gamma_bar : numpy.ndarray
         Full primary-window Tintori mean and decile log-scale prior per gene.
+        ``gamma_bar`` is B1_tc's decile prior, with ten entries or one entry per gene.
     deciles : numpy.ndarray
         One-based expression-decile assignment per gene.
     estimation_mask : numpy.ndarray
@@ -645,6 +647,13 @@ def bracket_offset(
         gene_scale = scales
     else:
         raise DataContractError("ell_bar must have ten decile values or one value per gene")
+    priors = np.asarray(gamma_bar, dtype=float)
+    if priors.shape == (10,):
+        gene_prior = priors[decile_values - 1]
+    elif priors.shape == source_mean.shape:
+        gene_prior = priors
+    else:
+        raise DataContractError("gamma_bar must have ten decile values or one value per gene")
     centered = source_mean + np.exp(gene_scale) * (tintori - source_mean)
     raw = (values - centered).mean(axis=0)
     if cluster_ids is None:
@@ -663,19 +672,14 @@ def bracket_offset(
         / len(deleted_values)
         * np.sum((deleted_values - deleted_values.mean(axis=0)) ** 2, axis=0)
     )
-    prior_mean = np.zeros(values.shape[1], dtype=float)
-    for decile in range(1, 11):
-        selected = mask & (decile_values == decile)
-        if selected.any():
-            prior_mean[selected] = raw[selected]
     tau2_br = float(
-        max(0.0, np.mean((raw[mask] - prior_mean[mask]) ** 2) - np.mean(variance[mask]))
+        max(0.0, np.mean((raw[mask] - gene_prior[mask]) ** 2) - np.mean(variance[mask]))
     )
     gamma_star = _shrink(raw, variance, 0.0, tau2_br)
     for decile in range(1, 11):
         selected = decile_values == decile
         if selected.any() and np.any(mask & (decile_values == decile)):
-            prior = float(np.mean(raw[mask & (decile_values == decile)]))
+            prior = float(np.mean(gene_prior[mask & (decile_values == decile)]))
             gamma_star[selected] = _shrink(raw[selected], variance[selected], prior, tau2_br)
     return BracketOffset(raw, variance, gamma_star, tau2_br)
 

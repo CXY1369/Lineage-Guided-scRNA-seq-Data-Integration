@@ -282,13 +282,28 @@ def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
         np.zeros(10),
         np.array([1, 1]),
         np.array([True, True]),
+        gamma_bar=np.zeros(2),
         cluster_ids=np.array(["shared", "shared", "other"]),
     )
     np.testing.assert_allclose(result.gamma_hat, np.array([3.0, 4.0]))
     np.testing.assert_allclose(result.variance, np.array([2.25, 2.25]))
     independent_row_variance = np.array([4.0 / 3.0, 4.0 / 3.0])
     assert np.all(result.variance > independent_row_variance)
-    assert result.tau2_br == pytest.approx(0.0)
+    assert result.tau2_br == pytest.approx(10.25)
+
+
+def test_bracket_offset_prior_is_b1_tc_gamma_bar() -> None:
+    """P24/M75: the bracket prior is the B1_tc decile prior, not raw bracket means."""
+    result = bracket_offset(
+        np.array([[2.0], [4.0]]),
+        np.array([[1.0], [1.0]]),
+        np.array([1.0]),
+        np.zeros(10),
+        np.array([1]),
+        np.array([True]),
+        gamma_bar=np.array([0.0]),
+    )
+    assert result.tau2_br == pytest.approx(3.0)
 
 
 def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:
