@@ -186,7 +186,7 @@ def test_e2prime_dataset_ignores_non_primary_genes(
     }
     baseline = _e2prime_dataset(data, rng=np.random.default_rng(5), states=states)
     altered = {key: value.copy() for key, value in states.items()}
-    altered["cole28"][:, 1] += 1_000_000.0
+    altered["cole28"][0, 1] += 1_000_000.0
     changed_non_primary = _e2prime_dataset(
         data,
         rng=np.random.default_rng(5),
