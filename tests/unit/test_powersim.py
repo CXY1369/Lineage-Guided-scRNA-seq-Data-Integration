@@ -1468,7 +1468,7 @@ def test_r0_and_power_aggregation_keep_no_point_out_of_the_mean() -> None:
         {
             "sufficient": False,
             "clearly_insufficient": False,
-            "r_tilde": np.nan,
+            "r_tilde": 100.0,
             "d2": 3.0,
             "no_p": True,
         },
