@@ -1123,6 +1123,45 @@ def test_hierarchical_bootstrap_reuses_one_index_matrix_for_two_statistics() -> 
     assert first.values.size == 2
 
 
+def test_hierarchical_bootstrap_keeps_four_paired_windows_after_one_drop() -> None:
+    """P9b(vi)/R5.10-1: an empty window is kept out, not counted as a discard."""
+    source = {
+        "u1": {"s0": np.array([[1.0]]), "s1": np.array([[2.0]])},
+        "u2": {"s0": np.array([[1.0]]), "s1": np.array([[2.0]])},
+        "u3": {"s0": np.array([[1.0]]), "s1": np.array([[2.0]])},
+        "u4": {"s2": np.array([[3.0]])},
+        "u5": {"s3": np.array([[4.0]])},
+    }
+    target = {
+        "u1": {"t0": np.array([[1.0]]), "t1": np.array([[2.0]])},
+        "u2": {"t0": np.array([[1.0]]), "t1": np.array([[2.0]])},
+        "u3": {"t0": np.array([[1.0]]), "t1": np.array([[2.0]])},
+        "u4": {"t2": np.array([[3.0]])},
+        "u5": {"t3": np.array([[4.0]])},
+    }
+    seen: list[int] = []
+
+    def statistic(left, right):
+        seen.append(len(set(left) & set(right)))
+        return 1.0
+
+    result = hierarchical_bootstrap(
+        source,
+        target,
+        statistic,
+        rng=np.random.default_rng(4),
+        n_boot=2,
+        index_matrix={
+            "source": [[0, 0, 1, 2], [0, 0, 0, 0]],
+            "target": [[0, 0, 1, 2], [0, 0, 0, 0]],
+        },
+        min_train_windows=4,
+    )
+    assert seen == [4]
+    assert result.discarded == 1
+    assert result.values.size == 1
+
+
 def test_phase1_bootstrap_index_table_is_a_segment_level_matrix() -> None:
     """Check P9b that stream 101 stores one global draw per resample."""
     config = {
