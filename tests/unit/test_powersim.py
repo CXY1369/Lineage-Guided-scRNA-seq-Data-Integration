@@ -1157,6 +1157,8 @@ def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
     """Require an out-of-range inverse to suppress the sufficient category."""
     from types import SimpleNamespace
 
+    assert "cell.sufficient and not out_of_range" in inspect.getsource(_run_dataset)
+
     design = {
         "anchors": [
             {"unit_id": "u1", "clade": "ABal", "group": "AB", "stage": "15", "batch": "b1"},
