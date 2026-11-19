@@ -623,6 +623,10 @@ def decision_cell(
         required = {"tau", "kappa", "ell0", "sufficient", "adverse_valid"}
         if not required.issubset(availability.columns):
             raise DataContractError("availability lacks decision lattice columns")
+        if "segment" in availability.columns:
+            segments = availability["segment"].astype(str).unique()
+            if len(segments) > 1:
+                raise DataContractError("availability must contain one segment")
         records = availability.to_dict("records")
         lookup = {
             (float(row["tau"]), float(row["kappa"]), float(row["ell0"])): row for row in records

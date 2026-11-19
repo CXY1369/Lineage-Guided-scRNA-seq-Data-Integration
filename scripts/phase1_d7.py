@@ -554,6 +554,8 @@ def _bootstrap_summary(
     index_table: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Report a computed hierarchical-bootstrap interval for the observed B1 statistic."""
+    if "segment" in availability.columns:
+        availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
     source = {
         unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
@@ -662,6 +664,8 @@ def _score_segment(
     segment: str,
 ) -> list[dict[str, object]]:
     """Score one segment, refitting Large pseudobulks for every LOBO batch."""
+    if "segment" in availability.columns:
+        availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
     lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
     if not lobo_refits:

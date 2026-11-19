@@ -474,6 +474,30 @@ def test_decision_cell_uses_lower_vertices_and_all_eight() -> None:
     assert not outside.sufficient and not outside.adverse_valid
 
 
+def test_decision_cell_rejects_multiple_segments_but_accepts_probe_lattice() -> None:
+    """P36(a)/P7d: availability is one segment, or an unlabelled probe lattice."""
+    rows = [
+        {
+            "segment": segment,
+            "tau": tau,
+            "kappa": kappa,
+            "ell0": ell,
+            "sufficient": segment == "cl",
+            "adverse_valid": True,
+        }
+        for segment in ("cl", "tc")
+        for tau in (0.0, 1.0)
+        for kappa in (0.0, 1.0)
+        for ell in (-1.0, 1.0)
+    ]
+    with pytest.raises(DataContractError, match="one segment"):
+        decision_cell((0.5, 0.5, 0.0), pd.DataFrame(rows))
+
+    probe = pd.DataFrame(rows[:8]).drop(columns="segment")
+    result = decision_cell((0.5, 0.5, 0.0), probe)
+    assert result.sufficient
+
+
 def test_category_and_phase3_boundaries() -> None:
     """Check P8 and P30's equivalence and Bonferroni boundaries."""
     assert category(1.0, 1.25, True, 0.25) == "Plan A is sufficient"
