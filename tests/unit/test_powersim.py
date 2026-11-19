@@ -1153,6 +1153,55 @@ def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
     }
 
 
+def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
+    """Require an out-of-range inverse to suppress the sufficient category."""
+    from types import SimpleNamespace
+
+    design = {
+        "anchors": [
+            {"unit_id": "u1", "clade": "ABal", "group": "AB", "stage": "15", "batch": "b1"},
+            {"unit_id": "u2", "clade": "ABar", "group": "AB", "stage": "28", "batch": "b2"},
+            {"unit_id": "u3", "clade": "C", "group": "C", "stage": "51", "batch": "b3"},
+        ],
+        "n_source": [2, 2, 2],
+        "n_target": [2, 2, 2],
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+    }
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr("lgi.powersim._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+        monkeypatch.setattr(
+            "lgi.powersim.r0_inverse",
+            lambda *args, **kwargs: ((0.0, 0.0, 0.0), 1.0, True, 0.0),
+        )
+        monkeypatch.setattr(
+            "lgi.powersim.decision_cell",
+            lambda *args, **kwargs: SimpleNamespace(sufficient=True, adverse_valid=True),
+        )
+        monkeypatch.setattr("lgi.powersim._score_method", lambda *args, **kwargs: 1.0)
+        monkeypatch.setattr(
+            "lgi.powersim.jackknife",
+            lambda *args, **kwargs: SimpleNamespace(lo=1.0, hi=1.0, se=0.0),
+        )
+        records = _run_dataset(
+            design,
+            object(),
+            np.ones(1),
+            np.ones(1),
+            np.ones(1, dtype=bool),
+            pd.DataFrame(),
+            pd.DataFrame(),
+            "cl",
+            schemes=("LOAO",),
+            methods=("B1",),
+            with_jackknife=True,
+        )
+    finally:
+        monkeypatch.undo()
+    assert records[0]["category"] == "Insufficient evidence"
+
+
 def test_runner_is_deterministic_with_fresh_generators() -> None:
     """P17: two reduced §5 runner calls with the same seed give identical records."""
     design = {
