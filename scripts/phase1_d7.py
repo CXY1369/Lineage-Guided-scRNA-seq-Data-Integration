@@ -35,10 +35,12 @@ from lgi.b1 import (
 )
 from lgi.endpoint import (
     _clade_from_cells,
+    category,
     e2prime,
     folds,
     hierarchical_bootstrap,
     interpolate_24,
+    jackknife,
     phase3_choice,
     v6_positions,
     v9,
@@ -572,6 +574,59 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     }
 
 
+def _e2prime_states(root: Path, genes: Sequence[str]) -> dict[str, np.ndarray]:
+    """Build the U0073 Ea bracket states from the frozen AnnData inputs."""
+    unitwin = _read(root, "unitwin_tintori_cole.tsv")
+    bracket = _read(root, "tintori_bracket.tsv")
+    selected = bracket.loc[bracket["interpolation_check_unit"].map(_flag).astype(bool)]
+    if len(selected) != 1 or str(selected.iloc[0]["tintori_label"]) != "Ea":
+        raise DataContractError("E2-prime needs one U0073 Ea interpolation row")
+    ea = unitwin.loc[
+        unitwin["unit_id"].astype(str).eq("U0073")
+        & unitwin["stage_b"].astype(str).isin({"15", "28"})
+    ].copy()
+    rows = {stage: ea.loc[ea["stage_b"].astype(str).eq(stage)] for stage in ("15", "28")}
+    if any(len(frame) != 1 for frame in rows.values()):
+        raise DataContractError("E2-prime needs one U0073 Cole row at each bracket stage")
+    required = {"h5ad/cole.h5ad", "h5ad/tintori.h5ad"}
+    paths = {name: _input(root, name) for name in required}
+    cole_adata = anndata.read_h5ad(paths["h5ad/cole.h5ad"], backed="r")
+    tintori_adata = anndata.read_h5ad(paths["h5ad/tintori.h5ad"], backed="r")
+    try:
+        cole_obs = anchor_module.observations(cole_adata.obs.copy())
+        tintori_obs = anchor_module.observations(tintori_adata.obs.copy())
+        position = cole_adata.var_names.get_indexer([str(gene) for gene in genes])
+        if (position < 0).any():
+            raise DataContractError("Cole AnnData is missing E2-prime genes")
+        tintori_position = tintori_adata.var_names.get_indexer([str(gene) for gene in genes])
+        if (tintori_position < 0).any():
+            raise DataContractError("Tintori AnnData is missing E2-prime genes")
+        cole_values: dict[str, np.ndarray] = {}
+        for stage, frame in rows.items():
+            metadata, values = pseudobulk.replicate_pseudobulks(
+                frame.iloc[0].to_dict(), "b", cole_obs, cole_adata
+            )
+            expected = int(selected.iloc[0][f"n_complete_cole{stage}"])
+            if len(metadata) != expected:
+                raise DataContractError(
+                    f"U0073 Cole {stage} complete count is {len(metadata)}, expected {expected}"
+                )
+            cole_values[stage] = values[:, position]
+        metadata, values = pseudobulk.replicate_pseudobulks(
+            rows["15"].iloc[0].to_dict(), "a", tintori_obs, tintori_adata
+        )
+        if len(metadata) != 4:
+            raise DataContractError(f"U0073 Tintori complete count is {len(metadata)}, expected 4")
+        return {
+            "cole15": cole_values["15"],
+            "cole28": cole_values["28"],
+            "tintori": values[:, tintori_position],
+        }
+    finally:
+        cole_adata.file.close()
+        tintori_adata.file.close()
+
+
 def _bootstrap_index_table(config: dict[str, object], segment: str) -> pd.DataFrame:
     """Draw and serialize stream-101 paired hierarchical-bootstrap indices."""
     rng = np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED])
@@ -707,6 +762,68 @@ def _bootstrap_summary(
             }
         ]
     )
+
+
+def _e2prime_phase1(
+    root: Path, config: dict[str, object], r0_table: pd.DataFrame
+) -> dict[str, object]:
+    """Compute the Phase 1 Ea interpolation statistic and its jackknife."""
+    states = _e2prime_states(root, config["genes"])
+    cole15 = np.asarray(states["cole15"], dtype=float)
+    cole28 = np.asarray(states["cole28"], dtype=float)
+    tintori = np.asarray(states["tintori"], dtype=float)
+    fit = fit_b1(
+        config["draw"].source_means,
+        config["draw"].target_means,
+        config["estimation_mask"],
+        config["sigma_source"],
+        config["sigma_target"],
+        np.asarray(config["design"]["n_source"]),
+        np.asarray(config["design"]["n_target"]),
+    )
+
+    def score(left15: np.ndarray, left28: np.ndarray, left_tintori: np.ndarray) -> float:
+        interpolation = interpolate_24(left15.mean(axis=0), left28.mean(axis=0))
+        predicted = predict_b1(fit, left_tintori.mean(axis=0, keepdims=True))[0]
+        variance = config["sigma_target"] ** 2 * (
+            (1.0 - 11.0 / 30.0) ** 2 / left15.shape[0] + (11.0 / 30.0) ** 2 / left28.shape[0]
+        )
+        variance += np.exp(2.0 * fit.ell_star) * config["sigma_source"] ** 2 / left_tintori.shape[0]
+        mask = np.asarray(config["evaluation_mask"], dtype=bool)
+        return float(e2prime(interpolation[mask], predicted[mask], variance[mask]))
+
+    value = score(cole15, cole28, tintori)
+    deleted: dict[str, float] = {}
+    for index in range(cole15.shape[0]):
+        deleted[f"cole15:{index}"] = score(np.delete(cole15, index, axis=0), cole28, tintori)
+    for index in range(cole28.shape[0]):
+        deleted[f"cole28:{index}"] = score(cole15, np.delete(cole28, index, axis=0), tintori)
+    for index in range(tintori.shape[0]):
+        deleted[f"tintori:{index}"] = score(cole15, cole28, np.delete(tintori, index, axis=0))
+    jk = jackknife(
+        value,
+        deleted,
+        [f"cole15:{index}" for index in range(cole15.shape[0])]
+        + [f"cole28:{index}" for index in range(cole28.shape[0])],
+        [f"tintori:{index}" for index in range(tintori.shape[0])],
+    )
+    r0_rows = r0_table.loc[r0_table["segment"].astype(str).eq("tc")]
+    if "r0" not in r0_rows or r0_rows.empty:
+        raise DataContractError("e2prime_r0.tsv has no tc R0")
+    r0_value = float(r0_rows.iloc[0]["r0"])
+    if not np.isfinite(r0_value) or r0_value <= 0:
+        raise DataContractError("e2prime_r0.tsv has an invalid tc R0")
+    normalized = value / r0_value
+    return {
+        "segment": "tc",
+        "r_e2prime": value,
+        "r0": r0_value,
+        "r_tilde": normalized,
+        "jackknife_se": jk.se / r0_value,
+        "jackknife_lo": jk.lo / r0_value,
+        "jackknife_hi": jk.hi / r0_value,
+        "category": category(jk.lo / r0_value, jk.hi / r0_value, True),
+    }
 
 
 def _score_segment(
@@ -928,22 +1045,7 @@ def run(data_root: Path) -> Path:
     v6_rows: list[dict[str, object]] = []
     for segment, config in configs.items():
         if segment == "tc":
-            interpolated = interpolate_24(
-                config["source_arrays"][0].mean(axis=0),
-                config["target_arrays"][0].mean(axis=0),
-            )
-            variance = config["sigma_target"] ** 2 / config["design"]["n_target"][0]
-            e2_rows.append(
-                {
-                    "segment": segment,
-                    "r_e2prime": e2prime(
-                        interpolated,
-                        config["target_arrays"][0].mean(axis=0),
-                        variance,
-                    ),
-                    "status": "computed",
-                }
-            )
+            e2_rows.append(_e2prime_phase1(data_root, config, r0))
         else:
             e2_rows.append({"segment": segment, "r_e2prime": np.nan, "status": "not_applicable"})
         hab_rows.append({"segment": segment, "lambda_hat": np.nan, "status": "not_applicable"})

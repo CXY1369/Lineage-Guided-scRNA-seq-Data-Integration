@@ -35,10 +35,91 @@ from lgi.endpoint import (
 from lgi.errors import DataContractError
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
+    _e2prime_states,
     _lobo_refit,
     _lobo_refit_draws,
     _score_segment,
 )
+
+
+def test_e2prime_states_build_from_u0073_h5ad_pseudobulks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P36(c): E2-prime states are built from the U0073 bracket windows."""
+    from types import SimpleNamespace
+
+    for relative in ("unitwin_tintori_cole.tsv", "tintori_bracket.tsv"):
+        (tmp_path / relative).write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad").mkdir()
+    (tmp_path / "h5ad/cole.h5ad").write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad/tintori.h5ad").write_text("placeholder\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "scripts.phase1_d7._read",
+        lambda root, name: {
+            "unitwin_tintori_cole.tsv": pd.DataFrame(
+                [
+                    {
+                        "unit_id": "U0073",
+                        "cells": "Ea",
+                        "stage_a": "16-cell",
+                        "stage_b": "15",
+                        "p3_complete_embryos_a": "T16_r1;T16_r3;T16_r7;T16_r8",
+                        "p3_complete_embryos_b": "C15_1;C15_2;C15_3",
+                    },
+                    {
+                        "unit_id": "U0073",
+                        "cells": "Ea",
+                        "stage_a": "16-cell",
+                        "stage_b": "28",
+                        "p3_complete_embryos_a": "T16_r1;T16_r3;T16_r7;T16_r8",
+                        "p3_complete_embryos_b": "C28_1;C28_2;C28_3;C28_4",
+                    },
+                ]
+            ),
+            "tintori_bracket.tsv": pd.DataFrame(
+                [
+                    {
+                        "cell": "Ea",
+                        "tintori_label": "Ea",
+                        "earlier": "Ea",
+                        "later": "Ea",
+                        "n_complete_cole15": 3,
+                        "n_complete_cole28": 4,
+                        "interpolation_check_unit": "true",
+                    }
+                ]
+            ),
+        }[name],
+    )
+    obs = pd.DataFrame({"dataset": ["cole"], "obs_id": ["o1"]})
+
+    class _Backed:
+        n_vars = 2
+
+        def __init__(self) -> None:
+            self.obs = obs
+            self.var_names = pd.Index(["g1", "g2"])
+            self.file = SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setattr("scripts.phase1_d7.anndata.read_h5ad", lambda *args, **kwargs: _Backed())
+    monkeypatch.setattr("scripts.phase1_d7.anchor_module.observations", lambda frame: frame.copy())
+    calls = []
+
+    def fake_pseudobulk(row, side, _obs, _adata, eligibility=None):
+        calls.append((row["stage_b"], side))
+        count = 3 if row["stage_b"] == "15" else 4
+        if side == "a":
+            count = 4
+        return pd.DataFrame({"replicate": [f"r{i}" for i in range(count)]}), np.ones((count, 2))
+
+    monkeypatch.setattr("scripts.phase1_d7.pseudobulk.replicate_pseudobulks", fake_pseudobulk)
+    states = _e2prime_states(tmp_path, ["g1", "g2"])
+    assert {key: value.shape[0] for key, value in states.items()} == {
+        "cole15": 3,
+        "cole28": 4,
+        "tintori": 4,
+    }
+    assert calls == [("15", "b"), ("28", "b"), ("15", "a")]
 
 
 def _anchors() -> pd.DataFrame:
