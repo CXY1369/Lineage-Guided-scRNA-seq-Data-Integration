@@ -39,6 +39,7 @@ from scripts.phase1_d7 import (
     _e2prime_phase1,
     _e2prime_states,
     _hab_phase1,
+    _late_gene_rules,
     _lobo_refit,
     _lobo_refit_draws,
     _score_segment,
@@ -104,6 +105,53 @@ def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
     assert len(fit_calls) == 1 + 3 + 4 + 4 + 2 + 2
 
 
+def test_late_gene_rules_report_the_three_specified_strata() -> None:
+    """P21/P25/P36(f): late, borrowed, and outside-tc genes use distinct flags."""
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["late", "borrowed", "outside", "anchored"],
+            "in_tc": [False, True, False, True],
+            "in_cl": [True, True, True, True],
+            "no_tc_primary_anchor": [True, True, True, False],
+            "late_tc": [True, False, False, True],
+        }
+    )
+    config = {
+        "genes": ["late", "borrowed", "outside", "anchored"],
+        "draw": SimpleNamespace(source_means=np.ones((3, 4)), target_means=np.ones((3, 4))),
+        "estimation_mask": np.ones(4, dtype=bool),
+        "sigma_source": np.ones(4),
+        "sigma_target": np.ones(4),
+        "design": {"n_source": [2, 2, 2], "n_target": [2, 2, 2]},
+    }
+    result = _late_gene_rules(groups, config, None)
+    assert result["stratum"].tolist() == ["borrowed", "late_tc", "outside_tc_universe"]
+    assert result["flag"].tolist() == [
+        "borrowed_offset",
+        "bracket_offset",
+        "no_tintori_values",
+    ]
+    assert result.loc[result["stratum"].eq("outside_tc_universe"), "excluded"].item()
+
+
+def test_progress_axes_use_widened_timing_midpoints(tmp_path: Path) -> None:
+    """P22/P36(g): V6 uses the timing interval midpoint, not the stage number."""
+    from scripts.phase1_d7 import _progress_axes
+
+    timing_dir = tmp_path / "timing"
+    timing_dir.mkdir()
+    pd.DataFrame(
+        {
+            "stage_nominal": ["51", "51"],
+            "cell": ["ABal", "ABal"],
+            "time_lo": [70.0, 74.0],
+            "time_hi": [80.0, 86.0],
+        }
+    ).to_csv(timing_dir / "intervals_cole.tsv", sep="\t", index=False)
+    config = {"anchors": pd.DataFrame({"unit_id": ["u1"], "stage": ["51"], "cells": ["ABal"]})}
+    assert _progress_axes(tmp_path, config, "cl")["u1"] == pytest.approx([77.5])
+
+
 def test_hab_phase1_reports_both_ab_units_on_evaluation_genes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -130,9 +178,18 @@ def test_hab_phase1_reports_both_ab_units_on_evaluation_genes(
             [np.array([1.0, 1000.0])] * 4,
         ),
     )
+    monkeypatch.setattr(
+        "scripts.phase1_d7._hab_gene_lists",
+        lambda _root, _genes: ("", ""),
+    )
     result = _hab_phase1(tmp_path, config)
     assert result["unit_id"].tolist() == ["U0008", "U0028"]
     assert result["lambda_hat"].tolist() == pytest.approx([0.5, 0.5])
+    assert result["jackknife_lo"].notna().all()
+    assert result["jackknife_hi"].notna().all()
+    assert result["top_contributors"].str.split("|").map(len).eq(1).all()
+    assert result["maternal_genes"].eq("").all()
+    assert result["zygotic_genes"].eq("").all()
 
 
 def test_v9_phase1_refits_each_cole_embryo_in_the_chain() -> None:

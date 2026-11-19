@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 
 from lgi import anchors as anchor_module
-from lgi import census, pseudobulk, timing
+from lgi import census, genegroups, pseudobulk, timing
 from lgi.b1 import (
     borrowed_map,
     decile_priors,
@@ -36,6 +36,7 @@ from lgi.b1 import (
     predict_b1g,
 )
 from lgi.endpoint import (
+    Z_CI,
     _clade_from_cells,
     category,
     e2prime,
@@ -1012,16 +1013,80 @@ def _hab_phase1(root: Path, config: dict[str, object]) -> pd.DataFrame:
         later = np.asarray(cole28)
         predictions = np.repeat(prediction[None, :], len(earlier), axis=0)
         value = hab_position(predictions, earlier, later, evaluation_mask=config["evaluation_mask"])
+        deleted = {
+            str(index): hab_position(
+                np.delete(predictions, index, axis=0),
+                np.delete(earlier, index, axis=0),
+                np.delete(later, index, axis=0),
+                evaluation_mask=config["evaluation_mask"],
+            )
+            for index in range(len(earlier))
+        }
+        deleted_values = np.asarray(list(deleted.values()), dtype=float)
+        se = float(
+            np.sqrt(
+                (len(deleted_values) - 1)
+                / len(deleted_values)
+                * np.sum((deleted_values - deleted_values.mean()) ** 2)
+            )
+        )
+        contribution = np.mean(
+            (predictions - (1.0 - value) * earlier - value * later)[
+                :, np.asarray(config["evaluation_mask"], dtype=bool)
+            ]
+            ** 2,
+            axis=0,
+        )
+        evaluation_genes = np.asarray(config["genes"], dtype=str)[
+            np.asarray(config["evaluation_mask"], dtype=bool)
+        ]
+        top_genes = evaluation_genes[np.argsort(-contribution, kind="stable")[:20]]
+        maternal_genes, zygotic_genes = _hab_gene_lists(root, config["genes"])
         rows.append(
             {
                 "segment": "tc",
                 "unit_id": unit_id,
                 "lambda_hat": value,
+                "jackknife_lo": value - Z_CI * se,
+                "jackknife_hi": value + Z_CI * se,
+                "jackknife_se": se,
                 "nearer": "cole15" if value <= 0.5 else "cole28",
+                "top_contributors": "|".join(str(gene) for gene in top_genes),
+                "maternal_genes": maternal_genes,
+                "zygotic_genes": zygotic_genes,
                 "status": "computed",
             }
         )
     return pd.DataFrame(rows)
+
+
+def _hab_gene_lists(root: Path, genes: Sequence[str]) -> tuple[str, str]:
+    """Build H-AB's maternal and zygotic gene lists from the frozen inputs."""
+    groups = _read(root, "gene_groups.tsv")
+    unitwin = _read(root, "unitwin_tintori_cole.tsv")
+    p0_rows = unitwin.loc[
+        unitwin["unit_id"].astype(str).eq("U0097") & unitwin["stage_a"].astype(str).eq("1-cell")
+    ]
+    if len(p0_rows) != 1:
+        raise DataContractError("H-AB needs one Tintori P0 unit-window")
+    adata = anndata.read_h5ad(_input(root, "h5ad/tintori.h5ad"), backed="r")
+    try:
+        obs = anchor_module.observations(adata.obs.copy())
+        metadata, values = pseudobulk.replicate_pseudobulks(
+            p0_rows.iloc[0].to_dict(), "a", obs, adata
+        )
+        if metadata.empty:
+            raise DataContractError("H-AB Tintori P0 has no complete replicates")
+        positions = adata.var_names.get_indexer([str(gene) for gene in genes])
+        if (positions < 0).any():
+            raise DataContractError("H-AB Tintori AnnData is missing requested genes")
+        mean_values = values[:, positions].mean(axis=0)
+    finally:
+        adata.file.close()
+    maternal = np.asarray(genes, dtype=str)[mean_values >= genegroups.EXPR_MIN]
+    late = _flag(groups.set_index("wbgene").reindex(genes)["late_tc"])
+    zygotic = np.asarray(genes, dtype=str)[late.to_numpy(dtype=bool)]
+    return "|".join(maternal.tolist()), "|".join(zygotic.tolist())
 
 
 def _fit_without_replicate(
@@ -1422,13 +1487,12 @@ def _late_gene_rules(
     tc_config: dict[str, object] | None,
 ) -> pd.DataFrame:
     """Classify the three late-gene strata and report computed counts."""
-    required = {"wbgene", "late_tc"}
+    required = {"wbgene", "in_tc", "in_cl", "late_tc", "no_tc_primary_anchor"}
     if not required.issubset(groups.columns):
         raise DataContractError(
             f"gene_groups.tsv is missing columns {sorted(required - set(groups))}"
         )
     cl_genes = set(cl_config["genes"]) if cl_config is not None else set()
-    tc_genes = set(tc_config["genes"]) if tc_config is not None else set()
     priors = None
     levels = None
     if cl_config is not None:
@@ -1452,9 +1516,10 @@ def _late_gene_rules(
     for _, row in groups.iterrows():
         gene = str(row["wbgene"])
         late = bool(_flag(pd.Series([row["late_tc"]]))[0])
-        if gene not in cl_genes or not late:
+        no_primary = bool(_flag(pd.Series([row["no_tc_primary_anchor"]]))[0])
+        if gene not in cl_genes or not no_primary:
             continue
-        if gene in tc_genes:
+        if late:
             stratum = "late_tc"
             flag = "bracket_offset"
         elif "in_tc" in groups and bool(_flag(pd.Series([row["in_tc"]])[0])):
@@ -1472,7 +1537,7 @@ def _late_gene_rules(
         }
         if priors is not None and levels is not None:
             index = cl_config["genes"].index(gene)
-            decile = int(priors.target_deciles[index])
+            decile = int(priors.deciles[index])
             gamma = float(priors.gamma_bar[decile - 1])
             ell = float(priors.ell_bar[decile - 1])
             output.update(
@@ -1719,6 +1784,19 @@ def run(data_root: Path) -> Path:
             )
             for method in predictions
         }
+        if not positions_by_method["B0"]:
+            v6_rows.append(
+                {
+                    "segment": segment,
+                    "method": "B0",
+                    "group": "",
+                    "gene": "",
+                    "peak_axis": np.nan,
+                    "group_positions": "",
+                    "alignment_to_b0": np.nan,
+                    "status": "not_computable",
+                }
+            )
         for method, positions in positions_by_method.items():
             for group, by_gene in positions.items():
                 alignment = (
