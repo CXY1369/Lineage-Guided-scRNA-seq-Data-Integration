@@ -684,6 +684,8 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     def fake_pseudobulk(window_row, side, _obs, _adata, *, eligibility):
         """Return the step-6 labels that survived the refit eligibility."""
         del side, _obs, _adata
+        if window_row["unit_id"] == "u2":
+            return pd.DataFrame(columns=["replicate"]), np.empty((0, 1))
         rows = eligibility.loc[eligibility["eligible_b"].astype(bool)]
         metadata = pd.DataFrame({"replicate": rows["batch"].tolist()})
         values = np.asarray([[2.0 if label == "b2" else 1.0] for label in metadata["replicate"]])
@@ -693,9 +695,10 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     result = _lobo_refit_draws(tmp_path, config)
     assert set(result) == {"b1", "b2"}
     b1_design, b1_draw = result["b1"]
-    assert b1_design["target_replicates"] == [["b2"], ["b1", "b2"]]
-    assert b1_design["anchors"]["unit_id"].tolist() == ["u1", "u2"]
-    np.testing.assert_allclose(b1_draw.target_means[:, 0], [2.0, 1.5])
+    assert b1_design["target_replicates"] == [["b2"]]
+    assert b1_design["source_replicates"] == [["s1"]]
+    assert b1_design["anchors"]["unit_id"].tolist() == ["u1"]
+    np.testing.assert_allclose(b1_draw.target_means[:, 0], [2.0])
 
 
 def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:

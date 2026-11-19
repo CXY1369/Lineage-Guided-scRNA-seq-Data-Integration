@@ -352,6 +352,9 @@ def _lobo_refit_draws(
             design["anchors"]["batch"] = [
                 "|".join(dict.fromkeys(labels)) for labels in target_labels
             ]
+            design["source_replicates"] = [
+                config["design"]["source_replicates"][index] for index in kept_positions
+            ]
             design["n_target"] = [len(values) for values in target_arrays]
             design["target_replicates"] = target_labels
             source_arrays = [config["source_arrays"][index] for index in kept_positions]
@@ -1360,7 +1363,7 @@ def _phase1_contrasts(
             availability,
             segment,
             schemes=(scheme,),
-            methods=("B1", "B1g"),
+            methods=("B0", "B1", "B1g"),
         )
         point = {
             str(record["method"]): float(record["r_tilde"])
@@ -1372,7 +1375,7 @@ def _phase1_contrasts(
             for record in full_records
             if np.isfinite(float(record.get("r0", np.nan)))
         }
-        if set(point) != {"B1", "B1g"} or set(fixed_r0) != {"B1", "B1g"}:
+        if set(point) != {"B0", "B1", "B1g"} or set(fixed_r0) != {"B0", "B1", "B1g"}:
             raise DataContractError(f"Phase 1 contrast is unavailable for {segment}/{scheme}")
 
         source_labels = sorted(
@@ -1475,6 +1478,15 @@ def _phase1_contrasts(
                 "bootstrap_discarded": bootstrap.discarded,
                 "bootstrap_n": bootstrap.n_boot,
                 "bootstrap_computed": bootstrap.computed,
+                "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
+            }
+        )
+        rows.append(
+            {
+                "segment": segment,
+                "scheme": scheme,
+                "statistic": "B1_minus_B0",
+                "estimate": point["B1"] - point["B0"],
                 "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
             }
         )
