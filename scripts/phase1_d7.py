@@ -26,6 +26,8 @@ import pandas as pd
 from lgi import anchors as anchor_module
 from lgi import census, pseudobulk, timing
 from lgi.b1 import (
+    borrowed_map,
+    decile_priors,
     fit_b1,
     fit_b1g,
     founder_group,
@@ -38,19 +40,23 @@ from lgi.endpoint import (
     category,
     e2prime,
     folds,
+    hab_position,
     hierarchical_bootstrap,
     interpolate_24,
     jackknife,
     phase3_choice,
+    v6_alignment,
     v6_positions,
     v9,
 )
 from lgi.errors import DataContractError
-from lgi.labels import serialize_label_set
+from lgi.labels import parse_label_set, serialize_label_set
 from lgi.powersim import (
     PREREG_SEED,
     SimulationResult,
+    _delete_replicate,
     _fit_coordinates,
+    _fold_arrays,
     _run_dataset,
     _score_method,
 )
@@ -707,15 +713,18 @@ def _bootstrap_summary(
         source_draw: dict[str, tuple[list[str], np.ndarray]],
         target_draw: dict[str, tuple[list[str], np.ndarray]],
     ) -> float:
-        if set(source_draw) != set(units) or set(target_draw) != set(units):
-            raise DataContractError("bootstrap dropped a required D7 window")
+        paired_units = [unit for unit in units if unit in source_draw and unit in target_draw]
+        if len(paired_units) < 4:
+            raise DataContractError("bootstrap left fewer than four paired LOAO windows")
         design = dict(config["design"])
-        source_arrays = [source_draw[unit][1] for unit in units]
-        target_arrays = [target_draw[unit][1] for unit in units]
+        positions = [units.index(unit) for unit in paired_units]
+        source_arrays = [source_draw[unit][1] for unit in paired_units]
+        target_arrays = [target_draw[unit][1] for unit in paired_units]
+        design["anchors"] = design["anchors"].iloc[positions].reset_index(drop=True)
         design["n_source"] = [array.shape[0] for array in source_arrays]
         design["n_target"] = [array.shape[0] for array in target_arrays]
-        design["source_replicates"] = [source_draw[unit][0] for unit in units]
-        design["target_replicates"] = [target_draw[unit][0] for unit in units]
+        design["source_replicates"] = [source_draw[unit][0] for unit in paired_units]
+        design["target_replicates"] = [target_draw[unit][0] for unit in paired_units]
         draw = SimulationResult(
             source_arrays,
             target_arrays,
@@ -747,7 +756,7 @@ def _bootstrap_summary(
         rng=np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED]),
         n_boot=2000,
         index_matrix=matrix,
-        min_train_windows=3,
+        min_train_windows=4,
     )
     return pd.DataFrame(
         [
@@ -826,6 +835,267 @@ def _e2prime_phase1(
     }
 
 
+def _progress_axes(root: Path, config: dict[str, object], segment: str) -> dict[str, list[float]]:
+    """Return widened timing midpoints for the segment's anchor windows."""
+    dataset = "cole" if segment == "cl" else "tintori"
+    intervals = pd.read_csv(
+        _input(root, f"timing/intervals_{dataset}.tsv"), sep="\t", keep_default_na=False
+    )
+    required = {"stage_nominal", "cell", "time_lo", "time_hi"}
+    if not required.issubset(intervals.columns):
+        raise DataContractError(
+            f"{dataset} intervals are missing columns {sorted(required - set(intervals.columns))}"
+        )
+    result: dict[str, list[float]] = {}
+    for row in config["anchors"].itertuples(index=False):
+        cells = {cell for cell in str(row.cells).split("|") if cell}
+        selected = intervals.loc[
+            intervals["stage_nominal"].astype(str).eq(str(row.stage))
+            & intervals["cell"].astype(str).isin(cells)
+        ]
+        lo = pd.to_numeric(selected["time_lo"], errors="coerce")
+        hi = pd.to_numeric(selected["time_hi"], errors="coerce")
+        finite = np.isfinite(lo.to_numpy(float)) & np.isfinite(hi.to_numpy(float))
+        if not finite.any():
+            result[str(row.unit_id)] = []
+        else:
+            result[str(row.unit_id)] = [
+                float(np.mean((lo.to_numpy(float)[finite] + hi.to_numpy(float)[finite]) / 2.0))
+            ]
+    return result
+
+
+def _complete_embryo_ids(obs: pd.DataFrame, stage: str, cells: str) -> list[str]:
+    """Return embryos complete for one bracket state under the frozen census rule."""
+    target = parse_label_set(cells)
+    result: list[str] = []
+    selected = obs.loc[obs["stage_nominal"].astype(str).eq(str(stage))]
+    for embryo, frame in selected.groupby("embryo_id", sort=True):
+        intersecting = frame.loc[
+            frame["label_set"].map(lambda value: bool(parse_label_set(value) & target))
+        ]
+        if intersecting.empty:
+            continue
+        union = frozenset().union(*(parse_label_set(value) for value in intersecting["label_set"]))
+        cells_per_library = pd.to_numeric(intersecting["cells_per_library"], errors="coerce")
+        if union == target and cells_per_library.sum() == len(target):
+            result.append(str(embryo))
+    return result
+
+
+def _bracket_unit_arrays(
+    root: Path, unit_id: str, genes: Sequence[str]
+) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
+    """Build one Tintori bracket unit and its four Cole state arrays."""
+    unitwin = _read(root, "unitwin_tintori_cole.tsv")
+    bracket = _read(root, "tintori_bracket.tsv")
+    unit_rows = unitwin.loc[unitwin["unit_id"].astype(str).eq(unit_id)]
+    if unit_rows.empty:
+        raise DataContractError(f"Bracket unit {unit_id!r} is missing")
+    bracket_rows = bracket.loc[
+        bracket["tintori_label"].astype(str).eq(unit_rows.iloc[0]["cells"].split("|")[0])
+    ]
+    if bracket_rows.empty:
+        label = "ABalx" if unit_id == "U0008" else "ABarx"
+        bracket_rows = bracket.loc[bracket["tintori_label"].astype(str).eq(label)]
+    if len(bracket_rows) != 4:
+        raise DataContractError(f"Bracket unit {unit_id!r} needs four rows")
+    cole_adata = anndata.read_h5ad(_input(root, "h5ad/cole.h5ad"), backed="r")
+    tintori_adata = anndata.read_h5ad(_input(root, "h5ad/tintori.h5ad"), backed="r")
+    try:
+        cole_obs = anchor_module.observations(cole_adata.obs.copy())
+        tintori_obs = anchor_module.observations(tintori_adata.obs.copy())
+        cole_positions = cole_adata.var_names.get_indexer([str(gene) for gene in genes])
+        tintori_positions = tintori_adata.var_names.get_indexer([str(gene) for gene in genes])
+        if (cole_positions < 0).any() or (tintori_positions < 0).any():
+            raise DataContractError(f"Bracket unit {unit_id!r} is missing requested genes")
+        unit_row = unit_rows.iloc[0].to_dict()
+        tintori_metadata, tintori_values = pseudobulk.replicate_pseudobulks(
+            unit_row, "a", tintori_obs, tintori_adata
+        )
+        if tintori_metadata.empty:
+            raise DataContractError(f"Bracket unit {unit_id!r} has no Tintori values")
+        cole15: list[np.ndarray] = []
+        cole28: list[np.ndarray] = []
+        for row in bracket_rows.itertuples(index=False):
+            earlier = str(row.earlier)
+            later = str(row.later)
+            earlier_ids = _complete_embryo_ids(cole_obs, "15", earlier)
+            later_ids = _complete_embryo_ids(cole_obs, "28", later)
+            if len(earlier_ids) != int(row.n_complete_cole15) or len(later_ids) != int(
+                row.n_complete_cole28
+            ):
+                raise DataContractError(f"Bracket count mismatch for {row.cell!r}")
+            earlier_row = {
+                "unit_id": row.cell,
+                "cells": earlier,
+                "stage_b": "15",
+                "p3_complete_embryos_b": ";".join(earlier_ids),
+            }
+            later_row = {
+                "unit_id": row.cell,
+                "cells": later,
+                "stage_b": "28",
+                "p3_complete_embryos_b": ";".join(later_ids),
+            }
+            _, earlier_values = pseudobulk.replicate_pseudobulks(
+                earlier_row, "b", cole_obs, cole_adata
+            )
+            _, later_values = pseudobulk.replicate_pseudobulks(later_row, "b", cole_obs, cole_adata)
+            cole15.append(earlier_values[:, cole_positions].mean(axis=0))
+            cole28.append(later_values[:, cole_positions].mean(axis=0))
+        return (
+            tintori_values[:, tintori_positions].mean(axis=0),
+            cole15,
+            cole28,
+        )
+    finally:
+        cole_adata.file.close()
+        tintori_adata.file.close()
+
+
+def _hab_phase1(root: Path, config: dict[str, object]) -> pd.DataFrame:
+    """Compute H-AB positions for the two complete Cole AB bracket units."""
+    fit = fit_b1(
+        config["draw"].source_means,
+        config["draw"].target_means,
+        config["estimation_mask"],
+        config["sigma_source"],
+        config["sigma_target"],
+        np.asarray(config["design"]["n_source"]),
+        np.asarray(config["design"]["n_target"]),
+    )
+    rows: list[dict[str, object]] = []
+    for unit_id in ("U0008", "U0028"):
+        tintori, cole15, cole28 = _bracket_unit_arrays(root, unit_id, config["genes"])
+        prediction = predict_b1(fit, tintori[None, :])[0]
+        earlier = np.asarray(cole15)
+        later = np.asarray(cole28)
+        predictions = np.repeat(prediction[None, :], len(earlier), axis=0)
+        value = hab_position(predictions, earlier, later, evaluation_mask=config["evaluation_mask"])
+        rows.append(
+            {
+                "segment": "tc",
+                "unit_id": unit_id,
+                "lambda_hat": value,
+                "nearer": "cole15" if value <= 0.5 else "cole28",
+                "status": "computed",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _fit_without_replicate(
+    config: dict[str, object], side: str, label: str, positions: Sequence[int] | None = None
+) -> object:
+    """Refit B1 after deleting one labelled replicate from every window."""
+    arrays = config[f"{side}_arrays"]
+    labels = config["design"][f"{side}_replicates"]
+    selected = np.arange(len(config["genes"])) if positions is None else np.asarray(positions)
+    kept_arrays: list[np.ndarray] = []
+    counts: list[int] = []
+    for values, row_labels in zip(arrays, labels, strict=True):
+        keep = np.asarray([str(value) != str(label) for value in row_labels], dtype=bool)
+        if not keep.any():
+            raise DataContractError(f"V9 deletion empties {side} window for {label!r}")
+        kept_arrays.append(np.asarray(values)[keep][:, selected])
+        counts.append(int(keep.sum()))
+    means = np.asarray([values.mean(axis=0) for values in kept_arrays])
+    other = "target" if side == "source" else "source"
+    other_means = np.asarray(
+        [values[:, selected].mean(axis=0) for values in config[f"{other}_arrays"]]
+    )
+    source_means = means if side == "source" else other_means
+    target_means = means if side == "target" else other_means
+    n_source = counts if side == "source" else config["design"]["n_source"]
+    n_target = counts if side == "target" else config["design"]["n_target"]
+    return fit_b1(
+        source_means,
+        target_means,
+        config["estimation_mask"][selected],
+        config["sigma_source"][selected],
+        config["sigma_target"][selected],
+        np.asarray(n_source),
+        np.asarray(n_target),
+    )
+
+
+def _v9_phase1(configs: Mapping[str, dict[str, object]]) -> pd.DataFrame:
+    """Compute leave-one-Cole-embryo changes in the chained B1 correction."""
+    if "cl" not in configs or "tc" not in configs:
+        raise DataContractError("V9 requires both cl and tc configurations")
+    cl = configs["cl"]
+    tc = configs["tc"]
+    common_genes = [gene for gene in tc["genes"] if gene in set(cl["genes"])]
+    tc_positions = [tc["genes"].index(gene) for gene in common_genes]
+    cl_positions = [cl["genes"].index(gene) for gene in common_genes]
+    cl_fit = fit_b1(
+        cl["draw"].source_means[:, cl_positions],
+        cl["draw"].target_means[:, cl_positions],
+        cl["estimation_mask"][cl_positions],
+        cl["sigma_source"][cl_positions],
+        cl["sigma_target"][cl_positions],
+        np.asarray(cl["design"]["n_source"]),
+        np.asarray(cl["design"]["n_target"]),
+    )
+    tc_fit = fit_b1(
+        tc["draw"].source_means[:, tc_positions],
+        tc["draw"].target_means[:, tc_positions],
+        tc["estimation_mask"][tc_positions],
+        tc["sigma_source"][tc_positions],
+        tc["sigma_target"][tc_positions],
+        np.asarray(tc["design"]["n_source"]),
+        np.asarray(tc["design"]["n_target"]),
+    )
+    tc_source = tc["draw"].source_means[:, tc_positions]
+    full_chain = predict_b1(cl_fit, predict_b1(tc_fit, tc_source))
+    records: list[dict[str, object]] = []
+    labels_by_segment = {
+        "tc": dict.fromkeys(label for row in tc["design"]["target_replicates"] for label in row),
+        "cl": dict.fromkeys(label for row in cl["design"]["source_replicates"] for label in row),
+    }
+    for segment, labels in labels_by_segment.items():
+        for label in labels:
+            if segment == "tc":
+                deleted_tc = _fit_without_replicate(tc, "target", str(label), tc_positions)
+                changed = predict_b1(cl_fit, predict_b1(deleted_tc, tc_source))
+            else:
+                deleted_cl = _fit_without_replicate(cl, "source", str(label), cl_positions)
+                changed = predict_b1(deleted_cl, predict_b1(tc_fit, tc_source))
+            delta = np.sqrt(np.mean((changed - full_chain) ** 2, axis=0))
+            records.append(
+                {
+                    "segment": "cl",
+                    "embryo": str(label),
+                    "gene_count": len(common_genes),
+                    "delta": delta,
+                }
+            )
+    if not records:
+        raise DataContractError("V9 found no Cole embryos")
+    # The library consumes one row per embryo and gene; retain the segment-wide sigma.
+    rows = [
+        {"embryo": item["embryo"], "gene": gene, "delta": value}
+        for item in records
+        for gene, value in zip(common_genes, item["delta"], strict=True)
+    ]
+    result = v9(pd.DataFrame(rows), cl["sigma_target"][cl_positions])
+    return pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "embryo": embryo,
+                "v9_e": value,
+                "v9": result.value,
+                "median": result.median,
+                "passes": result.passes,
+                "gene_count": len(common_genes),
+            }
+            for embryo, value in result.per_embryo.items()
+        ]
+    )
+
+
 def _score_segment(
     data_root: Path,
     config: dict[str, object],
@@ -839,6 +1109,8 @@ def _score_segment(
     schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
     lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
     if not lobo_refits:
+        if segment == "cl":
+            raise DataContractError("LOBO refit produced no folds")
         return _run_dataset(
             config["design"],
             config["draw"],
@@ -944,6 +1216,321 @@ def _availability_d2_q99(availability: pd.DataFrame, segment: str) -> float:
     return float(values[0])
 
 
+def _phase1_contrasts(
+    config: dict[str, object],
+    r0: pd.DataFrame,
+    availability: pd.DataFrame,
+    segment: str,
+    index_table: pd.DataFrame,
+) -> pd.DataFrame:
+    """Compute the paired Phase 1 B-family contrasts and their intervals."""
+    units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
+    source = {
+        unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
+        for unit, values, labels in zip(
+            units, config["source_arrays"], config["design"]["source_replicates"], strict=True
+        )
+    }
+    target = {
+        unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
+        for unit, values, labels in zip(
+            units, config["target_arrays"], config["design"]["target_replicates"], strict=True
+        )
+    }
+    matrix = {
+        side: [
+            [int(value) for value in str(row[f"{side}_indices"]).split("|") if value]
+            for _, row in index_table.sort_values("draw").iterrows()
+        ]
+        for side in ("source", "target")
+    }
+    rows: list[dict[str, object]] = []
+    for scheme in ("LOAO", "LOCO"):
+        full_records = _run_dataset(
+            config["design"],
+            config["draw"],
+            config["sigma_source"],
+            config["sigma_target"],
+            config["estimation_mask"],
+            r0,
+            availability,
+            segment,
+            schemes=(scheme,),
+            methods=("B1", "B1g"),
+        )
+        point = {
+            str(record["method"]): float(record["r_tilde"])
+            for record in full_records
+            if np.isfinite(float(record.get("r_tilde", np.nan)))
+        }
+        fixed_r0 = {
+            str(record["method"]): float(record["r0"])
+            for record in full_records
+            if np.isfinite(float(record.get("r0", np.nan)))
+        }
+        if set(point) != {"B1", "B1g"} or set(fixed_r0) != {"B1", "B1g"}:
+            raise DataContractError(f"Phase 1 contrast is unavailable for {segment}/{scheme}")
+
+        source_labels = sorted(
+            {str(label) for labels in config["design"]["source_replicates"] for label in labels}
+        )
+        target_labels = sorted(
+            {str(label) for labels in config["design"]["target_replicates"] for label in labels}
+        )
+        deleted: dict[str, float] = {}
+        for side, labels in (("source", source_labels), ("target", target_labels)):
+            for label in labels:
+                draw = _delete_replicate(config["draw"], config["design"], side, label)
+                values = {
+                    method: _score_method(
+                        draw,
+                        config["design"],
+                        segment,
+                        scheme,
+                        method,
+                        config["sigma_source"],
+                        config["sigma_target"],
+                        config["estimation_mask"],
+                        fixed_r0[method],
+                    )
+                    for method in ("B1", "B1g")
+                }
+                if not all(np.isfinite(value) for value in values.values()):
+                    raise DataContractError(
+                        f"Phase 1 contrast deletion is unavailable for {label!r}"
+                    )
+                deleted[label] = values["B1g"] - values["B1"]
+        contrast = point["B1g"] - point["B1"]
+        jk = jackknife(contrast, deleted, source_labels, target_labels)
+
+        def statistic(
+            source_draw: dict[str, tuple[list[str], np.ndarray]],
+            target_draw: dict[str, tuple[list[str], np.ndarray]],
+            *,
+            current_scheme: str = scheme,
+            current_r0: dict[str, float] = fixed_r0,
+        ) -> float:
+            """Score the paired B1g-minus-B1 bootstrap contrast."""
+            paired = [unit for unit in units if unit in source_draw and unit in target_draw]
+            if len(paired) < (4 if current_scheme == "LOAO" else 3):
+                raise DataContractError("bootstrap contrast has too few paired windows")
+            positions = [units.index(unit) for unit in paired]
+            design = dict(config["design"])
+            design["anchors"] = design["anchors"].iloc[positions].reset_index(drop=True)
+            source_arrays = [source_draw[unit][1] for unit in paired]
+            target_arrays = [target_draw[unit][1] for unit in paired]
+            design["n_source"] = [array.shape[0] for array in source_arrays]
+            design["n_target"] = [array.shape[0] for array in target_arrays]
+            design["source_replicates"] = [source_draw[unit][0] for unit in paired]
+            design["target_replicates"] = [target_draw[unit][0] for unit in paired]
+            draw = SimulationResult(
+                source_arrays,
+                target_arrays,
+                np.asarray([array.mean(axis=0) for array in source_arrays]),
+                np.asarray([array.mean(axis=0) for array in target_arrays]),
+                np.asarray([array.mean(axis=0) for array in target_arrays]),
+                np.zeros(len(config["genes"])),
+                np.ones(len(config["genes"])),
+            )
+            values = {
+                method: _score_method(
+                    draw,
+                    design,
+                    segment,
+                    current_scheme,
+                    method,
+                    config["sigma_source"],
+                    config["sigma_target"],
+                    config["estimation_mask"],
+                    current_r0[method],
+                )
+                for method in ("B1", "B1g")
+            }
+            return float(values["B1g"] - values["B1"])
+
+        bootstrap = hierarchical_bootstrap(
+            source,
+            target,
+            statistic,
+            rng=np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED]),
+            n_boot=len(matrix["source"]),
+            index_matrix=matrix,
+            min_train_windows=4 if scheme == "LOAO" else 3,
+        )
+        rows.append(
+            {
+                "segment": segment,
+                "scheme": scheme,
+                "statistic": "B1g_minus_B1",
+                "estimate": contrast,
+                "jackknife_lo": jk.lo,
+                "jackknife_hi": jk.hi,
+                "jackknife_se": jk.se,
+                "bootstrap_lo": bootstrap.lo,
+                "bootstrap_hi": bootstrap.hi,
+                "bootstrap_discarded": bootstrap.discarded,
+                "bootstrap_n": bootstrap.n_boot,
+                "bootstrap_computed": bootstrap.computed,
+                "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _late_gene_rules(
+    groups: pd.DataFrame,
+    cl_config: dict[str, object] | None,
+    tc_config: dict[str, object] | None,
+) -> pd.DataFrame:
+    """Classify the three late-gene strata and report computed counts."""
+    required = {"wbgene", "late_tc"}
+    if not required.issubset(groups.columns):
+        raise DataContractError(
+            f"gene_groups.tsv is missing columns {sorted(required - set(groups))}"
+        )
+    cl_genes = set(cl_config["genes"]) if cl_config is not None else set()
+    tc_genes = set(tc_config["genes"]) if tc_config is not None else set()
+    priors = None
+    levels = None
+    if cl_config is not None:
+        cl_fit = fit_b1(
+            cl_config["draw"].source_means,
+            cl_config["draw"].target_means,
+            cl_config["estimation_mask"],
+            cl_config["sigma_source"],
+            cl_config["sigma_target"],
+            np.asarray(cl_config["design"]["n_source"]),
+            np.asarray(cl_config["design"]["n_target"]),
+        )
+        levels = cl_config["draw"].source_means.mean(axis=0)
+        priors = decile_priors(
+            levels,
+            cl_fit.gamma_hat,
+            cl_fit.ell_hat,
+            cl_config["estimation_mask"],
+        )
+    rows: list[dict[str, object]] = []
+    for _, row in groups.iterrows():
+        gene = str(row["wbgene"])
+        late = bool(_flag(pd.Series([row["late_tc"]]))[0])
+        if gene not in cl_genes or not late:
+            continue
+        if gene in tc_genes:
+            stratum = "late_tc"
+            flag = "bracket_offset"
+        elif "in_tc" in groups and bool(_flag(pd.Series([row["in_tc"]])[0])):
+            stratum = "borrowed"
+            flag = "borrowed_offset"
+        else:
+            stratum = "outside_tc_universe"
+            flag = "no_tintori_values"
+        output: dict[str, object] = {
+            "wbgene": gene,
+            "stratum": stratum,
+            "flag": flag,
+            "excluded": flag == "no_tintori_values",
+            "gene_count": 1,
+        }
+        if priors is not None and levels is not None:
+            index = cl_config["genes"].index(gene)
+            decile = int(priors.target_deciles[index])
+            gamma = float(priors.gamma_bar[decile - 1])
+            ell = float(priors.ell_bar[decile - 1])
+            output.update(
+                {
+                    "decile": decile,
+                    "level": float(levels[index]),
+                    "gamma_bar": gamma,
+                    "ell_bar": ell,
+                    "borrowed_value": float(
+                        borrowed_map(
+                            np.asarray([levels[index]]),
+                            np.asarray([levels[index]]),
+                            np.asarray([gamma]),
+                            np.asarray([ell]),
+                        )[0]
+                    ),
+                }
+            )
+        rows.append(output)
+    if not rows:
+        raise DataContractError("gene_groups.tsv has no cl-expressed late-gene rows")
+    return pd.DataFrame(rows).sort_values("wbgene", ignore_index=True)
+
+
+def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
+    """Compute the §4.6 D7 descriptives from every tested fold."""
+    rows: list[dict[str, object]] = []
+    draw = config["draw"]
+    anchors = config["design"]["anchors"]
+    unit_ids = anchors["unit_id"].astype(str).tolist()
+    for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
+        for fold in folds(scheme, anchors, segment=segment):
+            if scheme == "LOBO" and len(fold.train) < 3:
+                continue
+            if len(fold.train) < 2:
+                continue
+            (
+                train_source,
+                train_target,
+                test_source,
+                test_target,
+                train_counts,
+                test_counts,
+                single_target,
+            ) = _fold_arrays(draw, config["design"], fold, unit_ids)
+            train_indices = [unit_ids.index(unit) for unit in fold.train]
+            test_indices = [unit_ids.index(unit) for unit in fold.test]
+            groups = anchors["group"].astype(str).to_numpy()
+            for method in ("B0", "B1", "B1g"):
+                prediction, _ = _fit_method(
+                    method,
+                    train_source,
+                    train_target,
+                    test_source,
+                    groups[train_indices],
+                    groups[test_indices],
+                    config["estimation_mask"],
+                    config["sigma_source"],
+                    config["sigma_target"],
+                    train_counts[:, 0],
+                    train_counts[:, 1],
+                )
+                observed = test_target
+                errors = (observed - prediction).reshape(-1)
+                fitted = prediction.reshape(-1)
+                response = observed.reshape(-1)
+                if fitted.size > 1 and np.std(fitted) > 0 and np.std(response) > 0:
+                    rho = float(np.corrcoef(fitted, response)[0, 1])
+                else:
+                    rho = np.nan
+                centered = fitted - fitted.mean()
+                slope_denominator = float(np.sum(centered**2))
+                slope = (
+                    float(np.sum(centered * (response - response.mean())) / slope_denominator)
+                    if slope_denominator > 0
+                    else np.nan
+                )
+                rows.append(
+                    {
+                        "segment": segment,
+                        "method": method,
+                        "scheme": scheme,
+                        "fold": fold.label,
+                        "stratum": "all",
+                        "rho": rho,
+                        "slope": slope,
+                        "mad_d": float(np.median(np.abs(errors - np.median(errors)))),
+                        "n_terms": int(errors.size),
+                        "n_genes": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
+                        "single_target": single_target,
+                    }
+                )
+    if not rows:
+        raise DataContractError(f"No descriptive D7 folds were computed for {segment}")
+    return pd.DataFrame(rows)
+
+
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
@@ -951,14 +1538,7 @@ def run(data_root: Path) -> Path:
     configs: dict[str, dict[str, object]] = {}
     records: list[dict[str, object]] = []
     for segment in ("cl", "tc"):
-        try:
-            config = _observed_segment(data_root, segment)
-        except FileNotFoundError:
-            continue
-        except DataContractError as error:
-            if segment == "tc" and str(error) == "No tc primary anchors":
-                continue
-            raise
+        config = _observed_segment(data_root, segment)
         configs[segment] = config
         records.extend(_score_segment(data_root, config, r0, availability, segment))
     if not records:
@@ -976,6 +1556,10 @@ def run(data_root: Path) -> Path:
     for (segment, method, scheme), group in d7_results.groupby(
         ["segment", "method", "scheme"], sort=True
     ):
+        if scheme == "LOBO" and "fold" in group:
+            pooled = group.loc[group["fold"].astype(str).eq("pooled")]
+            if not pooled.empty:
+                group = pooled
         values = pd.to_numeric(group["r_tilde"], errors="coerce").dropna()
         summaries.append(
             {
@@ -1000,45 +1584,22 @@ def run(data_root: Path) -> Path:
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
-    v9_rows: list[dict[str, object]] = []
-    for segment, config in configs.items():
-        changes = pd.DataFrame(
-            [
-                {"embryo": unit, "gene": gene, "delta": delta}
-                for unit, source, target in zip(
-                    config["design"]["anchors"]["unit_id"],
-                    config["source_arrays"],
-                    config["target_arrays"],
-                    strict=True,
-                )
-                for gene, delta in zip(
-                    config["genes"], target.mean(axis=0) - source.mean(axis=0), strict=True
-                )
-            ]
-        )
-        result = v9(changes, config["sigma_target"])
-        v9_rows.extend(
-            {
-                "segment": segment,
-                "embryo": embryo,
-                "v9_e": value,
-                "v9": result.value,
-                "median": result.median,
-                "passes": result.passes,
-            }
-            for embryo, value in result.per_embryo.items()
-        )
-    write_tsv(pd.DataFrame(v9_rows), output_dir / "v9.tsv")
+    descriptive_tables = [_descriptive_rows(config, segment) for segment, config in configs.items()]
+    write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
+    contrast_tables = [
+        _phase1_contrasts(config, r0, availability, segment, index_table)
+        for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
+    ]
+    contrasts = pd.concat(contrast_tables, ignore_index=True)
+    write_tsv(contrasts, output_dir / "contrasts.tsv")
+    v9_output = (
+        _v9_phase1(configs)
+        if set(configs) == {"cl", "tc"}
+        else pd.DataFrame([{"segment": "cl", "status": "not_computable"}])
+    )
+    write_tsv(v9_output, output_dir / "v9.tsv")
     groups = _read(data_root, "gene_groups.tsv")
-    late_mask = (
-        _flag(groups["late_tc"]) if "late_tc" in groups else pd.Series(False, index=groups.index)
-    )
-    late_rows = groups.loc[late_mask]
-    late_output = (
-        late_rows[["wbgene", "late_tc"]].assign(rule="late_gene_stratum")
-        if not late_rows.empty
-        else pd.DataFrame([{"wbgene": "", "late_tc": False, "rule": "not_applicable"}])
-    )
+    late_output = _late_gene_rules(groups, configs.get("cl"), configs.get("tc"))
     write_tsv(late_output, output_dir / "late_gene_rules.tsv")
     e2_rows: list[dict[str, object]] = []
     hab_rows: list[dict[str, object]] = []
@@ -1048,7 +1609,10 @@ def run(data_root: Path) -> Path:
             e2_rows.append(_e2prime_phase1(data_root, config, r0))
         else:
             e2_rows.append({"segment": segment, "r_e2prime": np.nan, "status": "not_applicable"})
-        hab_rows.append({"segment": segment, "lambda_hat": np.nan, "status": "not_applicable"})
+        if segment == "tc":
+            hab_rows.extend(_hab_phase1(data_root, config).to_dict("records"))
+        else:
+            hab_rows.append({"segment": segment, "lambda_hat": np.nan, "status": "not_applicable"})
         fit = fit_b1(
             config["draw"].source_means,
             config["draw"].target_means,
@@ -1058,43 +1622,112 @@ def run(data_root: Path) -> Path:
             config["design"]["n_source"],
             config["design"]["n_target"],
         )
-        prediction = predict_b1(fit, config["draw"].source_means)
+        axes_by_unit = _progress_axes(data_root, config, segment)
+        b1g_fit = fit_b1g(
+            config["draw"].source_means,
+            config["draw"].target_means,
+            config["design"]["anchors"]["group"].astype(str).to_numpy(),
+            config["estimation_mask"],
+            config["sigma_source"],
+            config["sigma_target"],
+            np.asarray(config["design"]["n_source"]),
+            np.asarray(config["design"]["n_target"]),
+        )
+        predictions = {
+            "B0": predict_b0(config["draw"].source_means),
+            "B1": predict_b1(fit, config["draw"].source_means),
+            "B1g": predict_b1g(
+                b1g_fit,
+                config["draw"].source_means,
+                config["design"]["anchors"]["group"].astype(str).to_numpy(),
+            ),
+        }
         value_rows = [
             {
+                "method": method,
                 "gene": gene,
                 "group": group,
                 "unit_id": unit,
-                "axis": float(stage),
-                "value_b1": value,
+                "axis": (axes_by_unit[str(unit)][0] if axes_by_unit.get(str(unit)) else np.nan),
+                "value": value,
             }
-            for unit, group, stage, values in zip(
+            for method, prediction in predictions.items()
+            for unit, group, values in zip(
                 config["design"]["anchors"]["unit_id"],
                 config["design"]["anchors"]["group"],
-                config["design"]["anchors"]["stage"],
                 prediction,
                 strict=True,
             )
             for gene, value in zip(config["genes"], values, strict=True)
         ]
-        positions = v6_positions(pd.DataFrame(value_rows), "value_b1")
-        for group, by_gene in positions.items():
-            for gene, axis in by_gene.items():
-                v6_rows.append(
-                    {"segment": segment, "group": group, "gene": gene, "peak_axis": axis}
+        value_frame = pd.DataFrame(value_rows)
+        group_axes = {
+            str(group): sorted(
+                {
+                    float(axis)
+                    for axis in frame.loc[frame["group"].astype(str).eq(str(group)), "axis"]
+                    if np.isfinite(float(axis))
+                }
+            )
+            for group, frame in value_frame.drop_duplicates(["method", "unit_id", "group"]).groupby(
+                "group", sort=True
+            )
+        }
+        positions_by_method = {
+            method: v6_positions(
+                value_frame.loc[value_frame["method"].eq(method)].drop(columns=["method"]),
+                "value",
+            )
+            for method in predictions
+        }
+        for method, positions in positions_by_method.items():
+            for group, by_gene in positions.items():
+                alignment = (
+                    v6_alignment(
+                        positions_by_method["B0"],
+                        positions,
+                        group_positions={group: group_axes[group]},
+                    )
+                    if method != "B0"
+                    else 1.0
                 )
+                for gene, axis in by_gene.items():
+                    v6_rows.append(
+                        {
+                            "segment": segment,
+                            "method": method,
+                            "group": group,
+                            "gene": gene,
+                            "peak_axis": axis,
+                            "group_positions": "|".join(str(value) for value in group_axes[group]),
+                            "alignment_to_b0": alignment,
+                            "status": "computed",
+                        }
+                    )
     write_tsv(pd.DataFrame(e2_rows), output_dir / "e2prime.tsv")
     write_tsv(pd.DataFrame(hab_rows), output_dir / "h_ab.tsv")
     write_tsv(
         pd.DataFrame(v6_rows)
         if v6_rows
-        else pd.DataFrame([{"segment": "", "group": "", "gene": "", "peak_axis": np.nan}]),
+        else pd.DataFrame(
+            [{"segment": "", "method": "", "group": "", "gene": "", "peak_axis": np.nan}]
+        ),
         output_dir / "v6.tsv",
     )
-    b1 = d7_results.loc[(d7_results.method == "B1") & (d7_results.scheme == "LOAO"), "r_tilde"]
-    b1g = d7_results.loc[(d7_results.method == "B1g") & (d7_results.scheme == "LOAO"), "r_tilde"]
-    contrast = float(b1g.mean() - b1.mean())
+    primary_contrast = contrasts.loc[
+        (contrasts["segment"].astype(str).eq("cl")) & (contrasts["scheme"].astype(str).eq("LOAO"))
+    ]
+    if len(primary_contrast) != 1:
+        raise DataContractError("Phase 3 needs one cl LOAO B1g-minus-B1 contrast")
+    primary_row = primary_contrast.iloc[0]
+    contrast = float(primary_row["estimate"])
     choice = phase3_choice(
-        {"hi": contrast, "jackknife_hi": contrast, "bootstrap_computed": True},
+        {
+            "lo": primary_row["bootstrap_lo"],
+            "hi": primary_row["bootstrap_hi"],
+            "jackknife_hi": primary_row["jackknife_hi"],
+            "bootstrap_computed": bool(primary_row["bootstrap_computed"]),
+        },
         [],
         [],
     )

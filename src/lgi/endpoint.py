@@ -842,7 +842,10 @@ def _labelled_bootstrap(
                         selected_labels,
                         np.concatenate(selected_rows, axis=0),
                     )
-        if min(len(resampled["source"]), len(resampled["target"])) < min_train_windows:
+        paired = set(resampled["source"]) & set(resampled["target"])
+        resampled["source"] = {window: resampled["source"][window] for window in sorted(paired)}
+        resampled["target"] = {window: resampled["target"][window] for window in sorted(paired)}
+        if len(paired) < min_train_windows:
             discarded += 1
             continue
         try:
@@ -918,66 +921,19 @@ def hierarchical_bootstrap(
         raise DataContractError("hierarchical_bootstrap needs positive n_boot and nonempty data")
     source_is_labelled = all(isinstance(value, Mapping) for value in source.values())
     target_is_labelled = all(isinstance(value, Mapping) for value in target.values())
+    if not source_is_labelled or not target_is_labelled:
+        raise DataContractError("hierarchical_bootstrap requires labelled windows")
     if source_is_labelled != target_is_labelled:
         raise DataContractError("source and target bootstrap windows must use the same format")
-    if source_is_labelled:
-        return _labelled_bootstrap(
-            source,  # type: ignore[arg-type]
-            target,  # type: ignore[arg-type]
-            statistic,  # type: ignore[arg-type]
-            rng=rng,
-            n_boot=n_boot,
-            index_matrix=index_matrix,
-            min_train_windows=min_train_windows,
-            discard_max=discard_max,
-        )
-    source_arrays = {str(key): np.asarray(value, dtype=float) for key, value in source.items()}
-    target_arrays = {str(key): np.asarray(value, dtype=float) for key, value in target.items()}
-    if any(
-        value.ndim < 1 or value.shape[0] == 0
-        for value in (*source_arrays.values(), *target_arrays.values())
-    ):
-        raise DataContractError("bootstrap windows must have at least one replicate")
-    kept: list[float] = []
-    discarded = 0
-    for draw in range(n_boot):
-        resampled: dict[str, dict[str, np.ndarray]] = {"source": {}, "target": {}}
-        for name, arrays in (("source", source_arrays), ("target", target_arrays)):
-            for key, values in arrays.items():
-                if index_matrix is None:
-                    indices = rng.integers(0, values.shape[0], size=values.shape[0])
-                else:
-                    try:
-                        indices = np.asarray(index_matrix[name][draw], dtype=int)
-                    except (KeyError, IndexError, TypeError) as error:
-                        raise DataContractError(
-                            "index_matrix is missing a bootstrap draw"
-                        ) from error
-                if indices.size:
-                    resampled[name][key] = values[indices]
-        if min(len(resampled["source"]), len(resampled["target"])) < min_train_windows:
-            discarded += 1
-            continue
-        try:
-            result = float(statistic(resampled["source"], resampled["target"]))
-        except (DataContractError, ValueError, FloatingPointError):
-            discarded += 1
-            continue
-        if not np.isfinite(result):
-            discarded += 1
-            continue
-        kept.append(result)
-    values = np.asarray(kept, dtype=float)
-    computed = bool(discarded / n_boot <= discard_max and values.size > 0)
-    if not computed:
-        return BootstrapResult(float("nan"), float("nan"), values, discarded, n_boot, False)
-    return BootstrapResult(
-        float(np.quantile(values, (1.0 - D7_CI) / 2.0)),
-        float(np.quantile(values, 1.0 - (1.0 - D7_CI) / 2.0)),
-        values,
-        discarded,
-        n_boot,
-        True,
+    return _labelled_bootstrap(
+        source,  # type: ignore[arg-type]
+        target,  # type: ignore[arg-type]
+        statistic,  # type: ignore[arg-type]
+        rng=rng,
+        n_boot=n_boot,
+        index_matrix=index_matrix,
+        min_train_windows=min_train_windows,
+        discard_max=discard_max,
     )
 
 
@@ -1206,7 +1162,10 @@ def v6_positions(frame: pd.DataFrame, value_column: str) -> dict[str, dict[str, 
 
 
 def v6_alignment(
-    first: Mapping[str, Mapping[str, float]], second: Mapping[str, Mapping[str, float]]
+    first: Mapping[str, Mapping[str, float]],
+    second: Mapping[str, Mapping[str, float]],
+    *,
+    group_positions: Mapping[str, Sequence[float]] | None = None,
 ) -> float:
     """Return the share of V6 peaks equal or adjacent in each group's positions.
 
@@ -1214,6 +1173,9 @@ def v6_alignment(
     ----------
     first, second : mappings
         Method peak positions keyed by group and gene.
+    group_positions : mapping, optional
+        All distinct finite progress-axis positions for each group. When omitted, the
+        union of the two peak maps is used for compatibility with pre-axis callers.
 
     Returns
     -------
@@ -1233,7 +1195,11 @@ def v6_alignment(
     total = 0
     for group in sorted(set(first) & set(second)):
         genes = sorted(set(first[group]) & set(second[group]))
-        axes = sorted(set(first[group].values()) | set(second[group].values()))
+        axes = sorted(
+            set(group_positions[group])
+            if group_positions is not None and group in group_positions
+            else set(first[group].values()) | set(second[group].values())
+        )
         index = {axis: position for position, axis in enumerate(axes)}
         for gene in genes:
             total += 1
@@ -1279,9 +1245,17 @@ def phase3_choice(
     division or normal quantile is evaluated.
     """
     primary = "B1"
-    if p_contrast is not None and bool(p_contrast.get("bootstrap_computed", True)):
-        if float(p_contrast.get("hi", np.inf)) < 0 and bool(
-            p_contrast.get("jackknife_hi", -np.inf) < 0
+    if p_contrast is not None:
+        bootstrap_computed = bool(p_contrast.get("bootstrap_computed", True))
+        for key in ("lo", "hi") if bootstrap_computed else ():
+            if key not in p_contrast or not np.isfinite(float(p_contrast[key])):
+                raise DataContractError(f"Phase 3 interval bound is missing: {key}")
+        if "jackknife_hi" not in p_contrast or not np.isfinite(float(p_contrast["jackknife_hi"])):
+            raise DataContractError("Phase 3 interval bound is missing: jackknife_hi")
+        if (
+            bootstrap_computed
+            and float(p_contrast["hi"]) < 0
+            and float(p_contrast["jackknife_hi"]) < 0
         ):
             primary = "B1g"
     count = len(bench_contrasts)
@@ -1291,10 +1265,9 @@ def phase3_choice(
     qualifying: list[str] = []
     for row in bench_contrasts:
         name = str(row.get("name", ""))
-        upper = row.get("adjusted_hi")
-        if upper is None:
-            upper = row.get("hi", np.inf)
-        if float(upper) < 0:
+        if "adjusted_hi" not in row or not np.isfinite(float(row["adjusted_hi"])):
+            raise DataContractError(f"Phase 3 interval bound is missing for {name!r}")
+        if float(row["adjusted_hi"]) < 0:
             qualifying.append(name)
     if isinstance(bench_r, Mapping):
         r_lookup = {str(key): float(value) for key, value in bench_r.items()}

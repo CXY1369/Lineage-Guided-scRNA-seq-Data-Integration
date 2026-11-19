@@ -117,9 +117,16 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         raise DataContractError("worker context is missing simulation data")
     segment = str(task["segment_name"])
     segment_index = int(task["segment"])
-    point_index = int(task.get("point_index", 0))
-    dataset_index = int(task.get("dataset_index", task["i"]))
     stream = int(task["stream"])
+    if stream == 5:
+        point_index = 0
+        dataset_index = int(task["j"])
+    elif stream == 6:
+        point_index = int(task["i"])
+        dataset_index = int(task["i"])
+    else:
+        point_index = int(task["i"])
+        dataset_index = int(task["j"])
     rng = np.random.default_rng(
         [stream, segment_index, int(task["i"]), int(task["j"]), PREREG_SEED]
     )
@@ -281,7 +288,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
                 lambda left, right, name=statistic_name: statistic(left, right, name),
                 rng=rng,
                 n_boot=int(task["n_boot_sim"]),
-                min_train_windows=3,
+                min_train_windows=4,
             )
             output.append(
                 {
@@ -1199,8 +1206,8 @@ def _fixed_bootstrap_values(
     """Score B1 and B1g on labelled draws with the full-data R0 values."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
     kept_units = [unit for unit in units if unit in source_draw and unit in target_draw]
-    if len(kept_units) < 3:
-        raise DataContractError("bootstrap left fewer than three paired LOAO windows")
+    if len(kept_units) < 4:
+        raise DataContractError("bootstrap left fewer than four paired LOAO windows")
     kept_indices = [units.index(unit) for unit in kept_units]
     source_arrays = [source_draw[unit][1] for unit in kept_units]
     target_arrays = [target_draw[unit][1] for unit in kept_units]
@@ -1290,7 +1297,7 @@ def _bootstrap_probe(
             )(_fixed_bootstrap_values(data, segment, left, right, fixed_r0)),
             rng=rng,
             n_boot=n_boot,
-            min_train_windows=3,
+            min_train_windows=4,
         )
     return result
 
@@ -1334,7 +1341,10 @@ def _time_component(
     availability = prepared["availability"]
     started = time.perf_counter()
     for index in range(probe_size):
-        rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
+        if stream == 5:
+            rng = np.random.default_rng([stream, segment, 0, index, PREREG_SEED])
+        else:
+            rng = np.random.default_rng([stream, segment, index, 0, PREREG_SEED])
         if stream == 5:
             _e2prime_dataset(data, rng=rng, states=prepared.get("e2prime_states"))
             continue
@@ -2096,7 +2106,7 @@ def _bootstrap_null_component(
                 )(_fixed_bootstrap_values(data, segment, left, right, fixed_r0=fixed)),
                 rng=draw_rng,
                 n_boot=n_boot_sim,
-                min_train_windows=3,
+                min_train_windows=4,
             )
             bootstrap_results.append((statistic_name, result, null_value))
         for statistic_name, result, null_value in bootstrap_results:

@@ -255,6 +255,8 @@ def test_worker_uses_task_i_and_j_for_stream_five_seed(monkeypatch: pytest.Monke
     )
     expected = np.random.default_rng([5, 1, 0, 1, PREREG_SEED]).normal()
     assert result["r0"] == pytest.approx(expected)
+    assert result["i"] == 0
+    assert result["j"] == 1
 
 
 def test_stream_five_and_six_component_tasks_use_table_indices(
@@ -326,23 +328,24 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
         "design": {
             "anchors": pd.DataFrame(
                 {
-                    "unit_id": ["u1", "u2", "u3"],
-                    "group": ["AB", "AB", "C"],
+                    "unit_id": ["u1", "u2", "u3", "u4"],
+                    "group": ["AB", "AB", "C", "C"],
                 }
             ),
-            "source_replicates": [["s1", "s2"], ["s1", "s3"], ["s2", "s3"]],
-            "target_replicates": [["t1", "t2"], ["t1", "t3"], ["t2", "t3"]],
-            "n_source": [2, 2, 2],
-            "n_target": [2, 2, 2],
+            "source_replicates": [["s1", "s2"], ["s1", "s3"], ["s2", "s3"], ["s1", "s3"]],
+            "target_replicates": [["t1", "t2"], ["t1", "t3"], ["t2", "t3"], ["t1", "t3"]],
+            "n_source": [2, 2, 2, 2],
+            "n_target": [2, 2, 2, 2],
         },
-        "source_arrays": [np.array([[1.0], [2.0]])] * 3,
-        "target_arrays": [np.array([[2.0], [3.0]])] * 3,
+        "source_arrays": [np.array([[1.0], [2.0]])] * 4,
+        "target_arrays": [np.array([[2.0], [3.0]])] * 4,
         "sigma_source": np.ones(1),
         "sigma_target": np.ones(1),
         "estimation_mask": np.ones(1, dtype=bool),
         "genes": ["g1"],
     }
     seen: dict[str, object] = {}
+    inverse_calls = 0
 
     def fake_run_component(*args: object, **kwargs: object) -> list[dict[str, object]]:
         del args, kwargs
@@ -377,6 +380,14 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
 
     monkeypatch.setattr("scripts.prereg0d1._run_component_dataset", fake_run_component)
     monkeypatch.setattr("scripts.prereg0d1._score_method", fake_score)
+
+    def forbidden_inverse(*args: object, **kwargs: object) -> object:
+        """Reject a resample-time R0 inversion."""
+        nonlocal inverse_calls
+        inverse_calls += 1
+        raise AssertionError("bootstrap resample inverted R0")
+
+    monkeypatch.setattr("scripts.prereg0d1._endpoint.r0_inverse", forbidden_inverse)
     monkeypatch.setattr(
         "scripts.prereg0d1._run_dataset",
         lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dataset refit called")),
@@ -392,16 +403,17 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
     )
     assert result.computed
     assert isinstance(seen["source"]["u1"], dict)
+    assert inverse_calls == 0
 
 
 def test_fixed_bootstrap_scores_the_windows_present_on_both_sides(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Check that a window dropped on one side is dropped from the paired score."""
-    units = ["u1", "u2", "u3", "u4"]
+    units = ["u1", "u2", "u3", "u4", "u5"]
     data = {
         "design": {
-            "anchors": pd.DataFrame({"unit_id": units, "group": ["AB", "AB", "C", "C"]}),
+            "anchors": pd.DataFrame({"unit_id": units, "group": ["AB", "AB", "C", "C", "C"]}),
             "evaluation_mask": np.array([True]),
         },
         "sigma_source": np.ones(1),
@@ -480,6 +492,7 @@ def test_stream6_reuses_one_generator_for_draw_and_both_bootstraps(
 ) -> None:
     """P17/M stream-6: draw, R-tilde bootstrap, and contrast share one generator."""
     rng_ids: list[int] = []
+    min_windows: list[int] = []
     design = {
         "anchors": pd.DataFrame({"unit_id": ["u1", "u2", "u3"], "batch": ["b1", "b2", "b3"]}),
         "n_source": [2, 2, 2],
@@ -515,6 +528,7 @@ def test_stream6_reuses_one_generator_for_draw_and_both_bootstraps(
     def fake_bootstrap(*args: object, **kwargs: object) -> object:
         del args
         rng_ids.append(id(kwargs["rng"]))
+        min_windows.append(int(kwargs["min_train_windows"]))
         return SimpleNamespace(lo=0.9, hi=1.1, discarded=0, computed=True)
 
     monkeypatch.setattr("scripts.prereg0d1.simulate", fake_simulate)
@@ -541,6 +555,7 @@ def test_stream6_reuses_one_generator_for_draw_and_both_bootstraps(
     )
     assert len(rng_ids) == 3
     assert len(set(rng_ids)) == 1
+    assert min_windows == [4, 4]
 
 
 def test_component_dataset_scopes_request_specified_methods_and_schemes(

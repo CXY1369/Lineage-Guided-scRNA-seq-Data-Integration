@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import subprocess
 from itertools import product
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -36,10 +36,85 @@ from lgi.errors import DataContractError
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
     _e2prime_states,
+    _hab_phase1,
     _lobo_refit,
     _lobo_refit_draws,
     _score_segment,
+    _v9_phase1,
 )
+
+
+def test_hab_phase1_reports_both_ab_units_on_evaluation_genes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P36(d): H-AB computes the two complete AB bracket-unit positions."""
+    config = {
+        "genes": ["g1", "g2"],
+        "draw": SimpleNamespace(source_means=np.ones((2, 2)), target_means=np.ones((2, 2))),
+        "estimation_mask": np.array([True, True]),
+        "evaluation_mask": np.array([True, False]),
+        "sigma_source": np.ones(2),
+        "sigma_target": np.ones(2),
+        "design": {"n_source": [2, 2], "n_target": [2, 2]},
+    }
+    monkeypatch.setattr(
+        "scripts.phase1_d7.fit_b1",
+        lambda *args: SimpleNamespace(ell_star=np.zeros(2), gamma_star=np.zeros(2)),
+    )
+    monkeypatch.setattr("scripts.phase1_d7.predict_b1", lambda _fit, values: np.asarray(values))
+    monkeypatch.setattr(
+        "scripts.phase1_d7._bracket_unit_arrays",
+        lambda _root, unit_id, _genes: (
+            np.array([0.5, 100.0]),
+            [np.array([0.0, 0.0])] * 4,
+            [np.array([1.0, 1000.0])] * 4,
+        ),
+    )
+    result = _hab_phase1(tmp_path, config)
+    assert result["unit_id"].tolist() == ["U0008", "U0028"]
+    assert result["lambda_hat"].tolist() == pytest.approx([0.5, 0.5])
+
+
+def test_v9_phase1_refits_each_cole_embryo_in_the_chain() -> None:
+    """P36(e): V9 is based on leave-one-Cole-embryo chained predictions."""
+    from lgi.powersim import SimulationResult
+
+    labels = [["e1", "e2", "e3"]] * 3
+    cl_arrays = [
+        np.array([[1.0, 2.0], [1.1, 2.1], [0.9, 1.9]]),
+        np.array([[2.0, 3.0], [2.1, 3.1], [1.9, 2.9]]),
+        np.array([[3.0, 4.0], [3.1, 4.1], [2.9, 3.9]]),
+    ]
+    tc_arrays = [array + 1.0 for array in cl_arrays]
+
+    def config(source: list[np.ndarray], target: list[np.ndarray]) -> dict[str, object]:
+        source_means = np.asarray([value.mean(axis=0) for value in source])
+        target_means = np.asarray([value.mean(axis=0) for value in target])
+        return {
+            "genes": ["g1", "g2"],
+            "draw": SimulationResult(
+                source, target, source_means, target_means, target_means, np.zeros(2), np.ones(2)
+            ),
+            "source_arrays": source,
+            "target_arrays": target,
+            "sigma_source": np.ones(2),
+            "sigma_target": np.ones(2),
+            "estimation_mask": np.ones(2, dtype=bool),
+            "design": {
+                "n_source": [3, 3, 3],
+                "n_target": [3, 3, 3],
+                "source_replicates": labels,
+                "target_replicates": labels,
+            },
+        }
+
+    cl_config = config(cl_arrays, tc_arrays)
+    tc_config = config(tc_arrays, cl_arrays)
+    tc_config["design"]["target_replicates"] = [["e4", "e5", "e6"]] * 3
+    result = _v9_phase1({"cl": cl_config, "tc": tc_config})
+    assert len(result) == 6
+    assert result["gene_count"].eq(2).all()
+    assert result["v9_e"].notna().all()
 
 
 def test_e2prime_states_build_from_u0073_h5ad_pseudobulks(
@@ -395,8 +470,6 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P13(iv): execute the LOBO builder and score its refitted replicate labels."""
-    from types import SimpleNamespace
-
     anchors = pd.DataFrame(
         {
             "unit_id": ["u1", "u2"],
@@ -775,8 +848,11 @@ def test_category_and_phase3_boundaries() -> None:
     with pytest.raises(DataContractError):
         category(np.nan, 1.0, True, 0.25)
 
-    contrast = {"lo": -0.5, "hi": -0.01}
-    bench = [{"name": "first", "lo": -0.1, "hi": -0.001}, {"name": "second", "lo": -0.2, "hi": 0.1}]
+    contrast = {"lo": -0.5, "hi": -0.01, "jackknife_hi": -0.01}
+    bench = [
+        {"name": "first", "lo": -0.1, "hi": -0.001, "adjusted_hi": -0.001},
+        {"name": "second", "lo": -0.2, "hi": 0.1, "adjusted_hi": 0.1},
+    ]
     choice = phase3_choice(contrast, bench, [0.4, 0.2], alpha=0.05)
     assert choice.primary == "B1g"
     assert choice.benchmark == "first"
@@ -788,9 +864,15 @@ def test_category_and_phase3_boundaries() -> None:
         == "B1"
     )
 
-    twelve = [{"name": f"b{index}", "lo": -0.2, "hi": -0.01} for index in range(12)]
+    twelve = [
+        {"name": f"b{index}", "lo": -0.2, "hi": -0.01, "adjusted_hi": -0.01} for index in range(12)
+    ]
     bonferroni = phase3_choice(contrast, twelve, [float(index) for index in range(12)])
     assert bonferroni.z_m == pytest.approx(norm.ppf(1.0 - 0.05 / 12))
+    with pytest.raises(DataContractError, match="interval bound"):
+        phase3_choice({"lo": -0.5}, [], [])
+    with pytest.raises(DataContractError, match="interval bound"):
+        phase3_choice(contrast, [{"name": "missing"}], [0.1])
 
 
 def test_jackknife_applies_the_cluster_factor() -> None:
@@ -875,6 +957,18 @@ def test_hierarchical_bootstrap_resamples_shared_labels_and_discards_empty_windo
     assert dropped.discarded == 1
 
 
+def test_hierarchical_bootstrap_rejects_unlabelled_windows() -> None:
+    """P9b(vii)/M7: window-local arrays are not a hierarchical bootstrap input."""
+    with pytest.raises(DataContractError, match="labelled"):
+        hierarchical_bootstrap(
+            {"u1": np.ones((2, 1))},
+            {"u1": np.ones((2, 1))},
+            lambda left, right: 1.0,
+            rng=np.random.default_rng(4),
+            n_boot=1,
+        )
+
+
 def test_hierarchical_bootstrap_reuses_one_index_matrix_for_two_statistics() -> None:
     """Check P9b (iv) and (v) for paired indices and deterministic intervals."""
     source, target = _labelled_bootstrap_fixture()
@@ -930,12 +1024,14 @@ def test_phase1_bootstrap_index_table_is_a_segment_level_matrix() -> None:
 
 def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> None:
     """Check P28/P28b's discard threshold and per-statistic result."""
-    source = {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])}
-    target = {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])}
+    source = {"u1": {"s1": np.array([[1.0]])}, "u2": {"s2": np.array([[2.0]])}}
+    target = {"u1": {"t1": np.array([[1.0]])}, "u2": {"t2": np.array([[2.0]])}}
     result = hierarchical_bootstrap(
         source,
         target,
-        lambda left, right: float(left["u1"].mean() - right["u1"].mean()),
+        lambda left, right: float(
+            left[next(iter(left))][1].mean() - right[next(iter(right))][1].mean()
+        ),
         rng=np.random.default_rng(3),
         n_boot=10,
         min_train_windows=3,
@@ -944,17 +1040,28 @@ def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> Non
 
     calls = 0
 
-    def keep_one_then_discard(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+    def keep_one_then_discard(
+        left: dict[str, tuple[list[str], np.ndarray]],
+        right: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
         """Keep one draw and discard the remaining nine draws."""
         nonlocal calls
         calls += 1
         if calls > 1:
             raise DataContractError("deliberate discard")
-        return float(left["u1"].mean() - right["u1"].mean())
+        return float(left["u1"][1].mean() - right["u1"][1].mean())
 
     partial = hierarchical_bootstrap(
-        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]]), "u3": np.array([[3.0]])},
-        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]]), "u3": np.array([[3.0]])},
+        {
+            "u1": {"s1": np.array([[1.0]])},
+            "u2": {"s2": np.array([[2.0]])},
+            "u3": {"s3": np.array([[3.0]])},
+        },
+        {
+            "u1": {"t1": np.array([[1.0]])},
+            "u2": {"t2": np.array([[2.0]])},
+            "u3": {"t3": np.array([[3.0]])},
+        },
         keep_one_then_discard,
         rng=np.random.default_rng(3),
         n_boot=10,
@@ -982,24 +1089,30 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
         ("U0079",),
         ("U0100",),
     ]
-    source = {unit: np.arange(10, dtype=float)[:, None] for unit in units}
+    source = {unit: {f"s{i}": np.asarray([[float(i)]]) for i in range(10)} for unit in units}
     target = {
-        unit: np.arange(3, dtype=float)[:, None]
-        if unit == "U0022"
-        else np.arange(10, dtype=float)[:, None]
+        unit: {f"t{i}": np.asarray([[float(i)]]) for i in range(3 if unit == "U0022" else 10)}
         for unit in units
     }
 
-    def loco_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+    def loco_statistic(
+        left: dict[str, tuple[list[str], np.ndarray]],
+        right: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
         """Require all three Cole embryos used by the tc LOCO test window."""
         del left
-        if set(right["U0022"][:, 0]) != {0.0, 1.0, 2.0}:
+        if "U0022" not in right:
             raise DataContractError("tc LOCO test window lost a Cole embryo")
-        return float(right["U0022"].mean())
+        if set(right["U0022"][1][:, 0]) != {0.0, 1.0, 2.0}:
+            raise DataContractError("tc LOCO test window lost a Cole embryo")
+        return float(right["U0022"][1].mean())
 
-    def stage_statistic(left: dict[str, np.ndarray], right: dict[str, np.ndarray]) -> float:
+    def stage_statistic(
+        left: dict[str, tuple[list[str], np.ndarray]],
+        right: dict[str, tuple[list[str], np.ndarray]],
+    ) -> float:
         """Represent a valid leave-stage-out statistic on the same resample."""
-        return float(np.mean([right[key].mean() - left[key].mean() for key in left]))
+        return float(np.mean([right[key][1].mean() - left[key][1].mean() for key in left]))
 
     loco = hierarchical_bootstrap(
         source,
@@ -1020,9 +1133,11 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
     assert loco.discarded > 0
     assert stage.computed and stage.discarded == 0
     two_window = hierarchical_bootstrap(
-        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])},
-        {"u1": np.array([[1.0]]), "u2": np.array([[2.0]])},
-        lambda left, right: float(left["u1"].mean() - right["u1"].mean()),
+        {"u1": {"s1": np.array([[1.0]])}, "u2": {"s2": np.array([[2.0]])}},
+        {"u1": {"t1": np.array([[1.0]])}, "u2": {"t2": np.array([[2.0]])}},
+        lambda left, right: float(
+            left[next(iter(left))][1].mean() - right[next(iter(right))][1].mean()
+        ),
         rng=np.random.default_rng(4),
         n_boot=1,
         min_train_windows=1,
@@ -1096,139 +1211,84 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
     assert "C" not in positions
     alignment = v6_alignment(positions, positions)
     assert alignment == pytest.approx(1.0)
+    assert (
+        v6_alignment(
+            {"AB": {"g": 1.0}},
+            {"AB": {"g": 3.0}},
+            group_positions={"AB": (1.0, 2.0, 3.0)},
+        )
+        == 0.0
+    )
 
 
-def test_phase1_driver_runs_end_to_end_on_a_synthetic_data_root(tmp_path: Path) -> None:
-    """Check T5's required data-root driver without touching real Phase 0 data."""
-    anchors = pd.DataFrame(
+def test_phase1_driver_does_not_fallback_when_lobo_inputs_are_missing(tmp_path: Path) -> None:
+    """P13/R5.9-8: the Phase 1 driver names missing LOBO inputs instead of substituting."""
+    pd.DataFrame(
         {
-            "segment": ["cl"] * 3,
-            "unit_id": ["u1", "u2", "u3"],
-            "stage_a": ["15", "28", "51"],
-            "cells": ["ABalapa", "ABarapa", "Caa"],
-            "in_cl_candidate": ["true"] * 3,
-            "in_tc_primary": ["false"] * 3,
+            "segment": ["cl"],
+            "unit_id": ["u1"],
+            "stage_a": ["15"],
+            "cells": ["ABalapa"],
+            "in_cl_candidate": ["true"],
+            "in_tc_primary": ["false"],
         }
-    )
-    anchors.to_csv(tmp_path / "anchor_sets.tsv", sep="\t", index=False)
-    genes = pd.DataFrame(
+    ).to_csv(tmp_path / "anchor_sets.tsv", sep="\t", index=False)
+    pd.DataFrame(
         {
-            "wbgene": ["g1", "g2"],
-            "in_cl": ["true", "true"],
-            "group_cl": ["estimation", "estimation"],
+            "wbgene": ["g1"],
+            "in_cl": ["true"],
+            "group_cl": ["estimation"],
+            "late_tc": ["false"],
         }
-    )
-    genes.to_csv(tmp_path / "gene_groups.tsv", sep="\t", index=False)
-    rows = []
-    for unit, source_values, _target_values in (
-        ("u1", (1.0, 2.0), (2.0, 4.0)),
-        ("u2", (2.0, 3.0), (3.0, 5.0)),
-        ("u3", (4.0, 5.0), (5.0, 7.0)),
-    ):
-        for replicate in ("r1", "r2"):
-            rows.append(
-                {
-                    "unit_id": unit,
-                    "replicate": replicate,
-                    "g1": source_values[0],
-                    "g2": source_values[1],
-                }
-            )
-    pd.DataFrame(rows).to_csv(tmp_path / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
-    rows = []
-    for unit, target_values in (("u1", (2.0, 4.0)), ("u2", (3.0, 5.0)), ("u3", (5.0, 7.0))):
-        for replicate in ("r1", "r2"):
-            rows.append(
-                {
-                    "unit_id": unit,
-                    "replicate": replicate,
-                    "g1": target_values[0],
-                    "g2": target_values[1],
-                }
-            )
-    pd.DataFrame(rows).to_csv(tmp_path / "pseudobulk_cl_large.tsv", sep="\t", index=False)
-    ceiling_rows = [
+    ).to_csv(tmp_path / "gene_groups.tsv", sep="\t", index=False)
+    pd.DataFrame(
         {
-            "segment": "cl",
-            "dataset": dataset,
-            "anchor_set": "candidate",
-            "wbgene": gene,
-            "sigma": 0.1,
+            "unit_id": ["u1", "u1"],
+            "replicate": ["r1", "r2"],
+            "g1": [1.0, 1.0],
         }
-        for dataset in ("cole", "large")
-        for gene in ("g1", "g2")
-    ]
-    pd.DataFrame(ceiling_rows).to_csv(tmp_path / "noise_ceiling.tsv", sep="\t", index=False)
-    r0_rows = []
-    for method in ("B0", "B1", "B1g"):
-        for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
-            for tau in (0.0, 1.0):
-                for kappa in (0.0, 1.0):
-                    for ell in (-1.0, 1.0):
-                        r0_rows.append(
-                            {
-                                "method": method,
-                                "segment": "cl",
-                                "scheme": scheme,
-                                "anchor_set": "candidate",
-                                "tau_sim": tau,
-                                "kappa_sim": kappa,
-                                "ell0": ell,
-                                "r0": 1.0,
-                                "tau_hat_mean": tau,
-                                "kappa_hat_mean": kappa,
-                                "ell_hat_mean": ell,
-                                "tau_hat_sd": 0.1,
-                                "kappa_hat_sd": 0.1,
-                                "ell_hat_sd": 0.1,
-                            }
-                        )
-    pd.DataFrame(r0_rows).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
+    ).to_csv(tmp_path / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
+    pd.DataFrame(
+        {
+            "unit_id": ["u1", "u1"],
+            "replicate": ["b1", "b2"],
+            "g1": [1.0, 1.0],
+        }
+    ).to_csv(tmp_path / "pseudobulk_cl_large.tsv", sep="\t", index=False)
     pd.DataFrame(
         [
             {
-                "segment": "cl",
-                "tau": tau,
-                "kappa": kappa,
-                "ell0": ell,
-                "sufficient": "true",
-                "adverse_valid": "true",
-                "d2_q99": 7.5,
+                "segment": segment,
+                "dataset": dataset,
+                "anchor_set": "candidate",
+                "wbgene": "g1",
+                "sigma": 1.0,
             }
-            for tau in (0.0, 1.0)
-            for kappa in (0.0, 1.0)
-            for ell in (-1.0, 1.0)
+            for dataset in ("cole", "large")
+            for segment in ("cl",)
         ]
-    ).to_csv(tmp_path / "availability.tsv", sep="\t", index=False)
-
-    completed = subprocess.run(
-        [".venv/bin/python", "scripts/phase1_d7.py", "--data-root", str(tmp_path)],
-        check=False,
-        capture_output=True,
-        text=True,
+    ).to_csv(tmp_path / "noise_ceiling.tsv", sep="\t", index=False)
+    pd.DataFrame(
+        [
+            {
+                "method": method,
+                "segment": "cl",
+                "scheme": scheme,
+                "anchor_set": "candidate",
+                "tau_sim": 0.0,
+                "kappa_sim": 0.0,
+                "ell0": 0.0,
+                "r0": 1.0,
+            }
+            for method in ("B0", "B1", "B1g")
+            for scheme in ("LOAO", "LOCO", "LOBO", "stage")
+        ]
+    ).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
+    pd.DataFrame([{"segment": "cl", "tau": 0.0, "kappa": 0.0, "ell0": 0.0, "d2_q99": 1.0}]).to_csv(
+        tmp_path / "availability.tsv", sep="\t", index=False
     )
-    assert completed.returncode == 0, completed.stderr
-    output = tmp_path / "phase1" / "phase1_summary.tsv"
-    assert output.is_file()
-    result = pd.read_csv(output, sep="\t")
-    assert set(result["method"]) == {"B0", "B1", "B1g"}
-    phase1_dir = tmp_path / "phase1"
-    expected = {
-        "d7_results.tsv",
-        "d7_summary.tsv",
-        "bootstrap_index_matrix.tsv",
-        "v9.tsv",
-        "late_gene_rules.tsv",
-        "e2prime.tsv",
-        "h_ab.tsv",
-        "v6.tsv",
-        "phase3.tsv",
-    }
-    assert expected.issubset({path.name for path in phase1_dir.glob("*.tsv")})
-    assert {"scheme", "method", "r_tilde", "category"}.issubset(result.columns)
-    assert (result["method"] == "B0").any()
-    assert {"jackknife_lo", "jackknife_hi"}.issubset(result.columns)
-    assert result["jackknife_lo"].notna().any()
-    d7_results = pd.read_csv(phase1_dir / "d7_results.tsv", sep="\t", keep_default_na=False)
-    assert {"d2", "d2_q99"}.issubset(d7_results.columns)
-    assert d7_results["d2_q99"].astype(float).eq(7.5).all()
+
+    from scripts.phase1_d7 import run
+
+    with pytest.raises(DataContractError, match="LOBO refit input is missing"):
+        run(tmp_path)
