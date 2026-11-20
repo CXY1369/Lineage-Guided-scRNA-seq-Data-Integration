@@ -1212,7 +1212,9 @@ def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
             "target_indices": ["0|0|1|2"] * 2000,
         }
     )
-    result = _bootstrap_summary(config, pd.DataFrame(), pd.DataFrame(), "cl", index_table=index_table)
+    result = _bootstrap_summary(
+        config, pd.DataFrame(), pd.DataFrame(), "cl", index_table=index_table
+    )
     assert bool(result.loc[0, "computed"])
     assert int(result.loc[0, "discarded"]) == 0
 
