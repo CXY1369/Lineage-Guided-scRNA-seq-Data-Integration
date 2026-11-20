@@ -36,6 +36,7 @@ from lgi.errors import DataContractError
 from lgi.powersim import SimulationResult
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
+    _bootstrap_summary,
     _e2prime_phase1,
     _e2prime_states,
     _hab_phase1,
@@ -698,6 +699,7 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     assert b1_design["target_replicates"] == [["b2"]]
     assert b1_design["source_replicates"] == [["s1"]]
     assert b1_design["anchors"]["unit_id"].tolist() == ["u1"]
+    assert b1_design["anchors"]["batch"].tolist() == ["b2"]
     np.testing.assert_allclose(b1_draw.target_means[:, 0], [2.0])
 
 
@@ -990,7 +992,7 @@ def test_category_and_phase3_boundaries() -> None:
     bonferroni = phase3_choice(contrast, twelve, [float(index) for index in range(12)])
     assert bonferroni.z_m == pytest.approx(norm.ppf(1.0 - 0.05 / 12))
     with pytest.raises(DataContractError, match="interval bound"):
-        phase3_choice({"lo": -0.5}, [], [])
+        phase3_choice({"hi": -0.5, "jackknife_hi": -0.5}, [], [])
     with pytest.raises(DataContractError, match="interval bound"):
         phase3_choice(contrast, [{"name": "missing"}], [0.1])
 
@@ -1163,6 +1165,56 @@ def test_hierarchical_bootstrap_keeps_four_paired_windows_after_one_drop() -> No
     assert seen == [4]
     assert result.discarded == 1
     assert result.values.size == 1
+
+
+def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P36(k)/M79: Phase 1 keeps a draw after one window is emptied."""
+    units = ["u1", "u2", "u3", "u4", "u5"]
+    arrays = [np.array([[1.0], [2.0]]) for _ in units]
+    labels = [["s0", "s1"], ["s0", "s1"], ["s0", "s1"], ["s2", "s2"], ["s3", "s3"]]
+    target_labels = [["t0", "t1"], ["t0", "t1"], ["t0", "t1"], ["t2", "t2"], ["t3", "t3"]]
+    draw = SimulationResult(
+        arrays,
+        arrays,
+        np.ones((5, 1)),
+        np.ones((5, 1)),
+        np.ones((5, 1)),
+        np.zeros(1),
+        np.ones(1),
+    )
+    config = {
+        "genes": ["g1"],
+        "draw": draw,
+        "source_arrays": arrays,
+        "target_arrays": arrays,
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+        "design": {
+            "anchors": pd.DataFrame({"unit_id": units}),
+            "source_replicates": labels,
+            "target_replicates": target_labels,
+            "n_source": [2] * 5,
+            "n_target": [2] * 5,
+        },
+    }
+    monkeypatch.setattr(
+        "scripts.phase1_d7._run_dataset",
+        lambda *args, **kwargs: [{"method": "B1", "scheme": "LOAO", "r0": 1.0}],
+    )
+    monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
+    index_table = pd.DataFrame(
+        {
+            "draw": np.arange(2000),
+            "source_indices": ["0|0|1|2"] * 2000,
+            "target_indices": ["0|0|1|2"] * 2000,
+        }
+    )
+    result = _bootstrap_summary(config, pd.DataFrame(), pd.DataFrame(), "cl", index_table=index_table)
+    assert bool(result.loc[0, "computed"])
+    assert int(result.loc[0, "discarded"]) == 0
 
 
 def test_phase1_bootstrap_index_table_is_a_segment_level_matrix() -> None:

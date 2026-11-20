@@ -301,7 +301,7 @@ def test_bracket_offset_prior_is_b1_tc_gamma_bar() -> None:
         np.zeros(10),
         np.array([1]),
         np.array([True]),
-        gamma_bar=np.array([0.0]),
+        gamma_bar=np.zeros(10),
     )
     assert result.tau2_br == pytest.approx(3.0)
 
