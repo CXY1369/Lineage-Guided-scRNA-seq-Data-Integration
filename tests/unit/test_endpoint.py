@@ -5,12 +5,16 @@ from __future__ import annotations
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
+import warnings
 
+import anndata
 import numpy as np
 import pandas as pd
 import pytest
 from scipy.stats import norm
 
+from lgi import anchors as anchor_module
+from lgi import pseudobulk
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
@@ -45,7 +49,539 @@ from scripts.phase1_d7 import (
     _lobo_refit_draws,
     _score_segment,
     _v9_phase1,
+    run,
 )
+
+
+def _phase1_fixture_root(root: Path) -> Path:
+    """Build the small layout-faithful root used by every Phase 1 driver test."""
+    expr = root / "expr0c2"
+    census = root / "census0c1"
+    prereg = root / "prereg0d1"
+    anchors_dir = root / "anchors"
+    timing_dir = root / "timing"
+    ontology_dir = root / "ontology"
+    h5ad_dir = root / "h5ad"
+    for directory in (expr, census, prereg, anchors_dir, timing_dir, ontology_dir, h5ad_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    genes = ["g1", "g2", "late"]
+    cl_cells = ["ABal", "ABar", "C", "E", "MS"]
+    cl_unit_ids = {cell: f"U{index:04d}" for index, cell in enumerate(cl_cells, start=1)}
+    tc_units = [
+        ("T0001", "P0", "1-cell", "1"),
+        ("T0002", "P1", "2-cell", "2"),
+        ("T0003", "C", "4-cell", "4"),
+        ("T0004", "E", "8-cell", "8"),
+        ("T0005", "MS", "8-cell", "8"),
+    ]
+
+    anchor_rows: list[dict[str, object]] = []
+    for cell in cl_cells:
+        anchor_rows.append(
+            {
+                "segment": "cl",
+                "unit_id": cl_unit_ids[cell],
+                "stage_a": "15",
+                "stage_b": "",
+                "status_0c1": "primary",
+                "status_0c2": "primary",
+                "in_gene_windows": True,
+                "in_tc_primary": False,
+                "in_cl_candidate": True,
+                "in_cl_with_sensitivity": False,
+                "same_partition": "false",
+            }
+        )
+    for unit_id, cell, stage_a, stage_b in tc_units:
+        anchor_rows.append(
+            {
+                "segment": "tc",
+                "unit_id": unit_id,
+                "stage_a": stage_a,
+                "stage_b": stage_b,
+                "status_0c1": "primary",
+                "status_0c2": "primary",
+                "in_gene_windows": True,
+                "in_tc_primary": True,
+                "in_cl_candidate": False,
+                "in_cl_with_sensitivity": False,
+                "same_partition": "false",
+            }
+        )
+    pd.DataFrame(anchor_rows).to_csv(expr / "anchor_sets.tsv", sep="\t", index=False)
+
+    gene_rows = []
+    for gene in genes:
+        late = gene == "late"
+        gene_rows.append(
+            {
+                "wbgene": gene,
+                "public_name": gene,
+                "in_tc": not late,
+                "in_cl": True,
+                "max_mean_tintori_tc": "1",
+                "max_mean_cole_tc": "1",
+                "max_mean_cole_cl": "1",
+                "max_mean_large_cl": "1",
+                "expressed_tc": not late,
+                "expressed_cl": True,
+                "hash_u": 0.0,
+                "evaluation": True,
+                "eval_reason": "held_out",
+                "group_tc": "estimation" if not late else "",
+                "group_cl": "estimation",
+                "no_tc_primary_anchor": late,
+                "late_tc": late,
+            }
+        )
+    pd.DataFrame(gene_rows).to_csv(expr / "gene_groups.tsv", sep="\t", index=False)
+
+    ceiling_rows = []
+    for segment, dataset, anchor_set, selected_genes in (
+        ("cl", "cole", "candidate", genes),
+        ("cl", "large", "candidate", genes),
+        ("tc", "tintori", "primary", genes[:2]),
+        ("tc", "cole", "primary", genes[:2]),
+    ):
+        for gene in selected_genes:
+            ceiling_rows.append(
+                {
+                    "segment": segment,
+                    "dataset": dataset,
+                    "anchor_set": anchor_set,
+                    "wbgene": gene,
+                    "sigma": 0.1,
+                    "n_windows": 5,
+                    "n_replicates": 2,
+                    "sigma_on": "",
+                    "n_windows_on": 0,
+                    "n_replicates_on": 0,
+                }
+            )
+    pd.DataFrame(ceiling_rows).to_csv(expr / "noise_ceiling.tsv", sep="\t", index=False)
+
+    def unitwin_row(
+        unit_id: str,
+        cells: str,
+        stage_a: str,
+        stage_b: str,
+        layer: str = "primary",
+        complete_a: str = "",
+        complete_b: str = "",
+    ) -> dict[str, object]:
+        return {
+            "unit_id": unit_id,
+            "cells": cells,
+            "n_cells": 1,
+            "labels_a": cells,
+            "labels_b": cells,
+            "n_obs_a": 2,
+            "n_obs_b": 2,
+            "p1_union_equal": True,
+            "p1_reason": "",
+            "p2_disjoint_a": True,
+            "p2_disjoint_b": True,
+            "p3_complete_embryos_a": complete_a,
+            "p3_complete_embryos_b": complete_b,
+            "p3_n_complete_a": len([v for v in complete_a.split(";") if v]),
+            "p3_n_complete_b": len([v for v in complete_b.split(";") if v]),
+            "has_cross_lineage": False,
+            "n_batches_large": 2,
+            "large_time_min": 50.0,
+            "large_time_max": 50.0,
+            "stages_a": stage_a,
+            "stages_b": stage_b,
+            "c4_pass_a": True,
+            "c4_reason_a": "",
+            "n_eligible_a": 30,
+            "n_batches_a": 2,
+            "class_a": "singleton",
+            "separating_datasets_a": "",
+            "separating_stages_a": "",
+            "large_label_counts_a": f"{cells}:30",
+            "status_a": "primary",
+            "c4_pass_b": True,
+            "c4_reason_b": "",
+            "n_eligible_b": 30,
+            "n_batches_b": 2,
+            "class_b": "singleton",
+            "separating_datasets_b": "",
+            "separating_stages_b": "",
+            "large_label_counts_b": f"{cells}:30",
+            "status_b": "primary",
+            "n_obs_large": 30,
+            "n_removed_b": 0,
+            "c4_pass": True,
+            "c4_reason": "",
+            "status": layer,
+            "stage_a": stage_a,
+            "stage_b": stage_b,
+            "layer": layer,
+            "n_atomic_a": 1,
+            "n_atomic_b": 1,
+        }
+
+    cole_specs: list[tuple[str, str, str, str]] = []
+    for cell in cl_cells:
+        for replicate in range(2):
+            cole_specs.append((f"cl_{cell}_{replicate}", cell, "15", f"cl_{cell}_{replicate}"))
+    for cell in ("ABal", "ABar"):
+        for replicate in range(2):
+            cole_specs.append((f"br_{cell}_{replicate}", cell, "28", f"br_{cell}_{replicate}"))
+    for unit_id, cell, stage_a, stage_b in tc_units:
+        for replicate in range(2):
+            cole_specs.append((f"tc_{cell}_{replicate}", cell, stage_b, f"tc_{cell}_{replicate}"))
+    for stage, count in (("15", 3), ("28", 4)):
+        for replicate in range(count):
+            cole_specs.append((f"ea_{stage}_{replicate}", "Ea", stage, f"ea_{stage}_{replicate}"))
+
+    tintori_specs: list[tuple[str, str, str, str]] = []
+    for _unit_id, cell, stage_a, _stage_b in tc_units:
+        for replicate in range(2):
+            tintori_specs.append((f"tc_t_{cell}_{replicate}", cell, stage_a, f"tc_t_{cell}_{replicate}"))
+    for cell in ("Ea", "ABalx", "ABarx"):
+        for replicate in range(4):
+            tintori_specs.append((f"br_t_{cell}_{replicate}", cell, "16-cell", f"br_t_{cell}_{replicate}"))
+    tintori_specs.append(("p0_t_0", "P0", "1-cell", "p0_t_0"))
+
+    large_specs: list[tuple[str, str, str, str]] = []
+    for cell in cl_cells:
+        for replicate in range(30):
+            large_specs.append((f"large_{cell}_{replicate}", cell, "15", f"b{replicate % 2 + 1}"))
+
+    def categorical(values: list[object]) -> pd.Series:
+        return pd.Series(pd.Categorical(values))
+
+    def build_adata(dataset: str, specs: list[tuple[str, str, str, str]]) -> anndata.AnnData:
+        rows: dict[str, list[object]] = {
+            "dataset": [],
+            "platform": [],
+            "batch": [],
+            "embryo_id": [],
+            "stage_nominal": [],
+            "label_raw": [],
+            "label_set": [],
+            "label_kind": [],
+            "label_rule": [],
+            "cells_per_library": [],
+            "label_exact": [],
+            "n_counts": [],
+            "n_genes_detected": [],
+            "qc_pass": [],
+            "qc_reason": [],
+        }
+        if dataset == "cole":
+            rows.update(
+                {
+                    "cole_sample_name": [],
+                    "cole_s5_embryo_id": [],
+                    "cole_s4_state_id": [],
+                    "cole_n_transcripts_s5": [],
+                    "cole_cells_collected_s1": [],
+                    "cole_misalignment_ratio": [],
+                }
+            )
+        elif dataset == "tintori":
+            rows.update(
+                {
+                    "tintori_sample": [],
+                    "tintori_st_id": [],
+                    "tintori_replicate": [],
+                    "tintori_estimated_pg_mrna": [],
+                    "tintori_n_genes_detected_s1": [],
+                    "tintori_n_worm_reads_s1": [],
+                    "tintori_n_ercc_reads_s1": [],
+                }
+            )
+        else:
+            rows.update(
+                {
+                    "large_cell_type": [],
+                    "large_lineage_broad": [],
+                    "large_species": [],
+                    "large_n_umi": [],
+                    "large_barcode": [],
+                    "large_packer_cell_type": [],
+                    "large_packer_cell_subtype": [],
+                    "large_packer_plot_cell_type": [],
+                    "large_packer_lineage": [],
+                    "large_smoothed_embryo_time": [],
+                    "large_embryo_time_bin": [],
+                    "large_germline_pseudotime": [],
+                    "large_time_point": [],
+                    "large_batch": [],
+                    "large_genotype": [],
+                    "large_filter": [],
+                    "large_mt_frac": [],
+                    "large_cel_lineage_broad": [],
+                    "large_cbr_lineage_broad": [],
+                    "large_cel_lineage_complete": [],
+                    "large_cbr_lineage_complete": [],
+                    "large_lineage_complete": [],
+                    "large_time_valid": [],
+                }
+            )
+        for index, (obs_id, cell, stage, replicate) in enumerate(specs):
+            rows["dataset"].append(dataset)
+            rows["platform"].append(dataset)
+            rows["batch"].append(replicate if dataset == "large" else replicate)
+            rows["embryo_id"].append(replicate)
+            rows["stage_nominal"].append(stage)
+            rows["label_raw"].append(cell)
+            rows["label_set"].append(cell)
+            rows["label_kind"].append("lineage")
+            rows["label_rule"].append("fixture")
+            rows["cells_per_library"].append(1)
+            rows["label_exact"].append(True)
+            rows["n_counts"].append(6)
+            rows["n_genes_detected"].append(3)
+            rows["qc_pass"].append(True)
+            rows["qc_reason"].append("")
+            if dataset == "cole":
+                rows["cole_sample_name"].append(replicate)
+                rows["cole_s5_embryo_id"].append(replicate)
+                rows["cole_s4_state_id"].append(cell)
+                rows["cole_n_transcripts_s5"].append(6)
+                rows["cole_cells_collected_s1"].append(1)
+                rows["cole_misalignment_ratio"].append(0.0)
+            elif dataset == "tintori":
+                rows["tintori_sample"].append(replicate)
+                rows["tintori_st_id"].append(replicate)
+                rows["tintori_replicate"].append(index)
+                rows["tintori_estimated_pg_mrna"].append(1.0)
+                rows["tintori_n_genes_detected_s1"].append(3)
+                rows["tintori_n_worm_reads_s1"].append(6)
+                rows["tintori_n_ercc_reads_s1"].append(0)
+            else:
+                rows["large_cell_type"].append(cell)
+                rows["large_lineage_broad"].append(cell)
+                rows["large_species"].append("elegans")
+                rows["large_n_umi"].append(6)
+                rows["large_barcode"].append(obs_id)
+                rows["large_packer_cell_type"].append(cell)
+                rows["large_packer_cell_subtype"].append(cell)
+                rows["large_packer_plot_cell_type"].append(cell)
+                rows["large_packer_lineage"].append(cell)
+                rows["large_smoothed_embryo_time"].append(50.0)
+                rows["large_embryo_time_bin"].append("50")
+                rows["large_germline_pseudotime"].append(0.0)
+                rows["large_time_point"].append("50")
+                rows["large_batch"].append(replicate)
+                rows["large_genotype"].append("N2")
+                rows["large_filter"].append("pass")
+                rows["large_mt_frac"].append(0.0)
+                rows["large_cel_lineage_broad"].append(cell)
+                rows["large_cbr_lineage_broad"].append(cell)
+                rows["large_cel_lineage_complete"].append("yes")
+                rows["large_cbr_lineage_complete"].append("yes")
+                rows["large_lineage_complete"].append("yes")
+                rows["large_time_valid"].append(True)
+        obs = pd.DataFrame(rows, index=[spec[0] for spec in specs])
+        for column in obs.columns:
+            if obs[column].dtype == object:
+                obs[column] = categorical(obs[column].tolist())
+        if dataset == "large":
+            for column in ("cells_per_library", "n_counts", "n_genes_detected", "large_n_umi"):
+                obs[column] = obs[column].astype("int64")
+            for column in ("label_exact", "qc_pass", "large_time_valid"):
+                obs[column] = obs[column].astype(bool)
+            obs["large_smoothed_embryo_time"] = obs["large_smoothed_embryo_time"].astype(float)
+            obs["large_germline_pseudotime"] = obs["large_germline_pseudotime"].astype(float)
+            obs["large_mt_frac"] = obs["large_mt_frac"].astype(float)
+        elif dataset == "cole":
+            for column in ("cells_per_library", "n_counts", "n_genes_detected", "cole_n_transcripts_s5", "cole_cells_collected_s1"):
+                obs[column] = obs[column].astype("int64")
+            for column in ("label_exact", "qc_pass"):
+                obs[column] = obs[column].astype(bool)
+            obs["cole_misalignment_ratio"] = obs["cole_misalignment_ratio"].astype(float)
+        else:
+            for column in ("cells_per_library", "n_counts", "n_genes_detected", "tintori_replicate", "tintori_n_genes_detected_s1", "tintori_n_worm_reads_s1", "tintori_n_ercc_reads_s1"):
+                obs[column] = obs[column].astype("int64")
+            for column in ("label_exact", "qc_pass"):
+                obs[column] = obs[column].astype(bool)
+            obs["tintori_estimated_pg_mrna"] = obs["tintori_estimated_pg_mrna"].astype(float)
+        var_columns = {"cole": ["ws290_name", "source_identifier", "biotype"], "tintori": ["ws290_name", "source_identifier", "biotype", "tintori_length"], "large": ["ws290_name", "source_identifier", "biotype", "large_elegans_gene_short_name"]}[dataset]
+        var = pd.DataFrame({column: categorical(genes) for column in var_columns}, index=genes)
+        if dataset == "tintori":
+            var["tintori_length"] = pd.Series([1, 1, 1], index=genes, dtype="int64")
+        X = np.asarray([[index + 1, index + 2, index + 3] for index in range(len(specs))], dtype=np.int64)
+        return anndata.AnnData(X=X, obs=obs, var=var)
+
+    cole_adata = build_adata("cole", cole_specs)
+    tintori_adata = build_adata("tintori", tintori_specs)
+    large_adata = build_adata("large", large_specs)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=pd.errors.Pandas4Warning)
+        cole_adata.write_h5ad(h5ad_dir / "cole.h5ad")
+        tintori_adata.write_h5ad(h5ad_dir / "tintori.h5ad")
+        large_adata.write_h5ad(h5ad_dir / "large.h5ad")
+
+    cole_obs = anchor_module.observations(cole_adata.obs.copy())
+    tintori_obs = anchor_module.observations(tintori_adata.obs.copy())
+    large_obs = anchor_module.observations(large_adata.obs.copy())
+    cole_obs.to_csv(anchors_dir / "observations_cole.tsv", sep="\t", index=False)
+    tintori_obs.to_csv(anchors_dir / "observations_tintori.tsv", sep="\t", index=False)
+    large_obs.to_csv(anchors_dir / "observations_large.tsv", sep="\t", index=False)
+
+    lineage_cells = sorted(set(cole_obs.label_set) | set(tintori_obs.label_set) | set(large_obs.label_set))
+    pd.DataFrame(
+        {
+            "name": lineage_cells,
+            "parent": [""] * len(lineage_cells),
+            "birth_time": [0.0] * len(lineage_cells),
+            "division_time": [100.0] * len(lineage_cells),
+            "clade": lineage_cells,
+            "generation_within_clade": ["0"] * len(lineage_cells),
+            "annotation_name": lineage_cells,
+            "dies": [False] * len(lineage_cells),
+            "n_children": [0] * len(lineage_cells),
+        }
+    ).to_csv(ontology_dir / "sulston_cells.tsv", sep="\t", index=False)
+    spread_rows = [
+        {"cell": cell, "event": event, "s6_time": 0, "n_embryos": 1, "median_residual": 0.0, "max_abs_dev": 0.0, "spread": 1.0, "source": "fixture"}
+        for cell in lineage_cells
+        for event in ("birth", "division")
+    ]
+    pd.DataFrame(spread_rows).to_csv(timing_dir / "cshaper_spread.tsv", sep="\t", index=False)
+
+    def interval_rows(obs: pd.DataFrame, rule: str) -> pd.DataFrame:
+        rows = []
+        for row in obs.itertuples(index=False):
+            rows.append(
+                {
+                    "dataset": row.dataset,
+                    "obs_id": row.obs_id,
+                    "embryo_id": row.embryo_id,
+                    "batch": row.batch,
+                    "stage_nominal": row.stage_nominal,
+                    "large_time": row.large_time,
+                    "cell": row.label_set,
+                    "life_lo": 0.0,
+                    "life_hi": 100.0,
+                    "time_lo": 0.0,
+                    "time_hi": 100.0,
+                    "empty": False,
+                    "phase_lo": 0.0,
+                    "phase_hi": 1.0,
+                    "rule": rule,
+                    "reason": "",
+                }
+            )
+        return pd.DataFrame(rows)
+
+    cole_intervals = interval_rows(cole_obs, "stage_window")
+    large_intervals = interval_rows(large_obs, "large_lifespan")
+    tintori_intervals = interval_rows(tintori_obs, "stage_window")
+    cole_intervals.to_csv(timing_dir / "intervals_cole.tsv", sep="\t", index=False)
+    large_intervals.to_csv(timing_dir / "intervals_large_a.tsv", sep="\t", index=False)
+    large_intervals.assign(rule="large_band").to_csv(timing_dir / "intervals_large_b.tsv", sep="\t", index=False)
+    tintori_intervals.to_csv(timing_dir / "intervals_tintori.tsv", sep="\t", index=False)
+
+    cl_unitwin = []
+    for cell in cl_cells:
+        unit_id = cl_unit_ids[cell]
+        complete = ";".join(f"cl_{cell}_{index}" for index in range(2))
+        cl_unitwin.append(unitwin_row(unit_id, cell, "15", "", complete_a=complete))
+    cl_unitwin.append(
+        unitwin_row(
+            cl_unit_ids["ABal"],
+            "ABal",
+            "28",
+            "",
+            complete_a="br_ABal_0;br_ABal_1",
+        )
+    )
+    pd.DataFrame(cl_unitwin).to_csv(census / "unitwin_cole_large.tsv", sep="\t", index=False)
+
+    tc_unitwin = []
+    for unit_id, cell, stage_a, stage_b in tc_units:
+        complete_a = ";".join(f"tc_t_{cell}_{index}" for index in range(2))
+        complete_b = ";".join(f"tc_{cell}_{index}" for index in range(2))
+        tc_unitwin.append(unitwin_row(unit_id, cell, stage_a, stage_b, "primary", complete_a, complete_b))
+    tc_unitwin.extend(
+        [
+            unitwin_row("U0073", "Ea", "16-cell", "15", "bracket", ";".join(f"br_t_Ea_{i}" for i in range(4)), ";".join(f"ea_15_{i}" for i in range(3))),
+            unitwin_row("U0073", "Ea", "16-cell", "28", "bracket", ";".join(f"br_t_Ea_{i}" for i in range(4)), ";".join(f"ea_28_{i}" for i in range(4))),
+            unitwin_row("U0008", "ABalx", "16-cell", "15", "bracket", ";".join(f"br_t_ABalx_{i}" for i in range(4)), ""),
+            unitwin_row("U0028", "ABarx", "16-cell", "15", "bracket", ";".join(f"br_t_ABarx_{i}" for i in range(4)), ""),
+        ]
+    )
+    pd.DataFrame(tc_unitwin).to_csv(census / "unitwin_tintori_cole.tsv", sep="\t", index=False)
+
+    bracket_rows = []
+    for label, cell in (("ABalx", "ABal"), ("ABarx", "ABar")):
+        for index in range(4):
+            bracket_rows.append(
+                {
+                    "cell": f"{label}{index}",
+                    "tintori_label": label,
+                    "earlier": cell,
+                    "later": cell,
+                    "n_cover_cole15": 2,
+                    "n_complete_cole15": 2,
+                    "n_cover_cole28": 2,
+                    "n_complete_cole28": 2,
+                    "same_cell_all_three": False,
+                    "interpolation_check_unit": False,
+                }
+            )
+    bracket_rows.append(
+        {
+            "cell": "Ea",
+            "tintori_label": "Ea",
+            "earlier": "Ea",
+            "later": "Ea",
+            "n_cover_cole15": 3,
+            "n_complete_cole15": 3,
+            "n_cover_cole28": 4,
+            "n_complete_cole28": 4,
+            "same_cell_all_three": True,
+            "interpolation_check_unit": True,
+        }
+    )
+    pd.DataFrame(bracket_rows).to_csv(census / "tintori_bracket.tsv", sep="\t", index=False)
+
+    def pseudobulk_table(adata: anndata.AnnData, obs: pd.DataFrame, rows: list[dict[str, object]], side: str, eligibility: pd.DataFrame | None = None) -> pd.DataFrame:
+        records = []
+        for row in rows:
+            metadata, values = pseudobulk.replicate_pseudobulks(row, side, obs, adata, eligibility=eligibility)
+            for index, meta in metadata.iterrows():
+                record = {"unit_id": row["unit_id"], "replicate": meta["replicate"]}
+                record.update(dict(zip(genes, values[index], strict=True)))
+                records.append(record)
+        return pd.DataFrame(records, columns=["unit_id", "replicate", *genes])
+
+    cl_rows_for_pseudobulk = [row for row in cl_unitwin if str(row["stage_a"]) == "15"]
+    cl_eligibility = pd.DataFrame(
+        {
+            "unit_id": [cl_unit_ids[cell] for cell in cl_cells for _ in range(30)],
+            "stage_a": ["15"] * (len(cl_cells) * 30),
+            "obs_id": large_obs["obs_id"].tolist(),
+            "eligible_b": [True] * len(large_obs),
+        }
+    )
+    pseudobulk_table(cole_adata, cole_obs, cl_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
+    pseudobulk_table(large_adata, large_obs, cl_rows_for_pseudobulk, "b", cl_eligibility).to_csv(expr / "pseudobulk_cl_large.tsv", sep="\t", index=False)
+    tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["unit_id"].startswith("T")]
+    pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False)
+    pseudobulk_table(cole_adata, cole_obs, tc_rows_for_pseudobulk, "b").to_csv(expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False)
+
+    r0_rows = []
+    for method in ("B0", "B1", "B1g"):
+        for segment, anchor_set in (("cl", "candidate"), ("tc", "primary")):
+            schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+            for scheme in schemes:
+                for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
+                    r0_rows.append({"method": method, "segment": segment, "scheme": scheme, "anchor_set": anchor_set, "tau_sim": tau, "kappa_sim": kappa, "ell0": ell0, "r0": 1.0, "tau_hat_mean": 0.0, "tau_hat_sd": 1.0, "kappa_hat_mean": 0.0, "kappa_hat_sd": 1.0, "ell_hat_mean": 0.0, "ell_hat_sd": 1.0})
+    pd.DataFrame(r0_rows).to_csv(prereg / "r0.tsv", sep="\t", index=False)
+    availability_rows = []
+    for segment in ("cl", "tc"):
+        for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
+            availability_rows.append({"segment": segment, "tau": tau, "kappa": kappa, "ell0": ell0, "sufficient": segment == "cl", "adverse_valid": True, "validity_upper": 0.0, "power_lower": 1.0, "power_min": 0.8, "validity_max": 0.05, "adverse_upper": 0.0, "d2_q99": 1.0})
+    pd.DataFrame(availability_rows).to_csv(prereg / "availability.tsv", sep="\t", index=False)
+    pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(prereg / "e2prime_r0.tsv", sep="\t", index=False)
+    return root
 
 
 def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
@@ -1505,3 +2041,36 @@ def test_phase1_driver_does_not_fallback_when_lobo_inputs_are_missing(tmp_path: 
 
     with pytest.raises(DataContractError, match="LOBO refit input is missing"):
         run(tmp_path)
+
+
+def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> None:
+    """P36: run() writes every §12 table on one layout-faithful hand-sized root."""
+    root = _phase1_fixture_root(tmp_path)
+    output = run(root)
+    phase1 = output.parent
+    expected = {
+        "d7_results.tsv",
+        "d7_summary.tsv",
+        "bootstrap_index_matrix.tsv",
+        "bootstrap.tsv",
+        "descriptives.tsv",
+        "contrasts.tsv",
+        "v9.tsv",
+        "late_gene_rules.tsv",
+        "e2prime.tsv",
+        "h_ab.tsv",
+        "v6.tsv",
+        "phase3.tsv",
+        "phase1_summary.tsv",
+    }
+    assert expected == {path.name for path in phase1.glob("*.tsv")}
+    assert {"method", "scheme", "r_tilde", "category"}.issubset(
+        pd.read_csv(phase1 / "d7_results.tsv", sep="\t").columns
+    )
+    assert {"method", "scheme", "mean_r_tilde"}.issubset(
+        pd.read_csv(phase1 / "d7_summary.tsv", sep="\t").columns
+    )
+    assert {"segment", "draw", "source_indices", "target_indices"}.issubset(
+        pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t").columns
+    )
+    assert pd.read_csv(phase1 / "phase3.tsv", sep="\t").loc[0, "primary"] == "B1"
