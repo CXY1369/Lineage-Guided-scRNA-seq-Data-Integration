@@ -66,7 +66,12 @@ from lgi.tables import write_tsv
 
 def _input(root: Path, name: str) -> Path:
     """Find one synthetic input at the root or in its standard subdirectory."""
-    candidates = (root / name, root / "expr0c2" / name, root / "prereg0d1" / name)
+    candidates = (
+        root / name,
+        root / "expr0c2" / name,
+        root / "prereg0d1" / name,
+        root / "census0c1" / name,
+    )
     for path in candidates:
         if path.is_file():
             return path
@@ -532,25 +537,63 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
         & _flag(gene_index[expressed_column])
     ).to_numpy()
     if not evaluation_mask.any():
-        evaluation_mask = np.ones(len(genes), dtype=bool)
-    if "cells" in anchor_rows:
-        clades = [
-            _clade_from_cells(value, segment=segment) for value in anchor_rows["cells"].astype(str)
-        ]
-        groups_by_window = [
-            founder_group(str(value).split("|")[0]) for value in anchor_rows["cells"]
-        ]
-    else:
-        if "clade" not in anchor_rows:
-            raise DataContractError("Phase 1 anchors need frozen cells or clade metadata")
-        clades = anchor_rows["clade"].astype(str).tolist()
-        groups_by_window = ["AB"] * len(anchor_rows)
+        raise DataContractError(f"No held-out evaluation genes for {segment}")
+
+    unitwin_name = (
+        "unitwin_cole_large.tsv" if segment == "cl" else "unitwin_tintori_cole.tsv"
+    )
+    unitwin = _read(root, unitwin_name)
+    key_columns = ["unit_id", "stage_a", "stage_b"]
+    missing_columns = [column for column in [*key_columns, "cells"] if column not in unitwin]
+    if missing_columns:
+        raise DataContractError(
+            f"{unitwin_name} is missing columns {sorted(missing_columns)}"
+        )
+    for frame in (anchor_rows, unitwin):
+        for column in key_columns:
+            frame[column] = frame[column].astype(str)
+    selected_unitwin = unitwin.loc[:, [*key_columns, "cells"]].copy()
+    selected_unitwin = selected_unitwin.loc[
+        selected_unitwin.set_index(key_columns).index.isin(
+            anchor_rows.set_index(key_columns).index
+        )
+    ]
+    if selected_unitwin.duplicated(key_columns).any():
+        repeated = selected_unitwin.loc[
+            selected_unitwin.duplicated(key_columns, keep=False), key_columns
+        ].astype(str).agg("/".join, axis=1)
+        raise DataContractError(f"{unitwin_name} has repeated unit-window key {repeated.iloc[0]!r}")
+    try:
+        anchor_rows = anchor_rows.merge(
+            selected_unitwin,
+            on=key_columns,
+            how="left",
+            validate="one_to_one",
+            indicator=True,
+        )
+    except (KeyError, pd.errors.MergeError, ValueError) as error:
+        raise DataContractError(f"{unitwin_name} cannot join anchor unit-window keys") from error
+    missing = anchor_rows.loc[anchor_rows["_merge"].ne("both"), key_columns]
+    if not missing.empty:
+        key = "/".join(str(value) for value in missing.iloc[0])
+        raise DataContractError(f"{unitwin_name} has no cells row for {key}")
+    anchor_rows = anchor_rows.drop(columns="_merge")
+    anchor_rows["cells"] = anchor_rows["cells"].astype(str)
+    if anchor_rows["cells"].eq("").any():
+        key = "/".join(
+            str(value) for value in anchor_rows.loc[anchor_rows["cells"].eq(""), key_columns].iloc[0]
+        )
+        raise DataContractError(f"{unitwin_name} has no cells for {key}")
+    clades = [_clade_from_cells(value, segment=segment) for value in anchor_rows["cells"]]
+    groups_by_window = [founder_group(str(value).split("|")[0]) for value in anchor_rows["cells"]]
     anchor_rows["clade"] = clades
     anchor_rows["group"] = groups_by_window
     anchor_rows["stage"] = anchor_rows["stage_a"].astype(str)
     anchor_rows["batch"] = ["|".join(dict.fromkeys(labels)) for labels in target_labels]
     design = {
-        "anchors": anchor_rows[["unit_id", "clade", "group", "stage", "batch"]].copy(),
+        "anchors": anchor_rows[
+            ["unit_id", "cells", "clade", "group", "stage", "batch"]
+        ].copy(),
         "n_source": [len(values) for values in source_arrays],
         "n_target": [len(values) for values in target_arrays],
         "source_replicates": source_labels,

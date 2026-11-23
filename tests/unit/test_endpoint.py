@@ -47,6 +47,7 @@ from scripts.phase1_d7 import (
     _late_gene_rules,
     _lobo_refit,
     _lobo_refit_draws,
+    _observed_segment,
     _score_segment,
     _v9_phase1,
     run,
@@ -66,14 +67,20 @@ def _phase1_fixture_root(root: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
 
     genes = ["g1", "g2", "late"]
-    cl_cells = ["ABal", "ABar", "C", "E", "MS"]
-    cl_unit_ids = {cell: f"U{index:04d}" for index, cell in enumerate(cl_cells, start=1)}
+    cl_cells = ["ABal", "ABar", "ABala|ABalp|ABara|ABarp", "C", "MS"]
+    cl_unit_ids = {
+        "ABal": "U0001",
+        "ABar": "U0002",
+        "ABala|ABalp|ABara|ABarp": "U0037",
+        "C": "U0264",
+        "MS": "U0286",
+    }
     tc_units = [
-        ("T0001", "P0", "1-cell", "1"),
-        ("T0002", "P1", "2-cell", "2"),
-        ("T0003", "C", "4-cell", "4"),
-        ("T0004", "E", "8-cell", "8"),
-        ("T0005", "MS", "8-cell", "8"),
+        ("U0097", "P0", "1-cell", "1"),
+        ("U0022", "ABal|ABar", "2-cell", "2"),
+        ("U0060", "C", "4-cell", "4"),
+        ("U0071", "E", "8-cell", "8"),
+        ("U0079", "MS", "8-cell", "8"),
     ]
 
     anchor_rows: list[dict[str, object]] = []
@@ -424,7 +431,13 @@ def _phase1_fixture_root(root: Path) -> Path:
     tintori_obs.to_csv(anchors_dir / "observations_tintori.tsv", sep="\t", index=False)
     large_obs.to_csv(anchors_dir / "observations_large.tsv", sep="\t", index=False)
 
-    lineage_cells = sorted(set(cole_obs.label_set) | set(tintori_obs.label_set) | set(large_obs.label_set))
+    lineage_cells = sorted(
+        {
+            cell
+            for value in set(cole_obs.label_set) | set(tintori_obs.label_set) | set(large_obs.label_set)
+            for cell in str(value).split("|")
+        }
+    )
     pd.DataFrame(
         {
             "name": lineage_cells,
@@ -486,7 +499,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     cl_unitwin.append(
         unitwin_row(
             cl_unit_ids["ABal"],
-            "ABal",
+            "ABar",
             "28",
             "",
             complete_a="br_ABal_0;br_ABal_1",
@@ -555,7 +568,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     cl_rows_for_pseudobulk = [row for row in cl_unitwin if str(row["stage_a"]) == "15"]
     cl_eligibility = pd.DataFrame(
         {
-            "unit_id": [cl_unit_ids[cell] for cell in cl_cells for _ in range(30)],
+            "unit_id": large_obs["label_set"].map(cl_unit_ids).tolist(),
             "stage_a": ["15"] * (len(cl_cells) * 30),
             "obs_id": large_obs["obs_id"].tolist(),
             "eligible_b": [True] * len(large_obs),
@@ -563,7 +576,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     )
     pseudobulk_table(cole_adata, cole_obs, cl_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
     pseudobulk_table(large_adata, large_obs, cl_rows_for_pseudobulk, "b", cl_eligibility).to_csv(expr / "pseudobulk_cl_large.tsv", sep="\t", index=False)
-    tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["unit_id"].startswith("T")]
+    tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["layer"] == "primary"]
     pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False)
     pseudobulk_table(cole_adata, cole_obs, tc_rows_for_pseudobulk, "b").to_csv(expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False)
 
@@ -582,6 +595,46 @@ def _phase1_fixture_root(root: Path) -> Path:
     pd.DataFrame(availability_rows).to_csv(prereg / "availability.tsv", sep="\t", index=False)
     pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(prereg / "e2prime_r0.tsv", sep="\t", index=False)
     return root
+
+
+def test_observed_segment_loads_cells_and_resolves_repeated_unit_ids_by_stage(
+    tmp_path: Path,
+) -> None:
+    """FR5-1.2/F1: cells come from unit-windows and the full key disambiguates repeats."""
+    root = _phase1_fixture_root(tmp_path)
+    config = _observed_segment(root, "cl")
+    anchors = config["design"]["anchors"].set_index("unit_id")
+    assert anchors.loc["U0001", "cells"] == "ABal"
+    assert anchors.loc["U0001", "clade"] == "ABal"
+    assert anchors.loc["U0037", "clade"] == "ABal|ABar"
+
+    tc = _observed_segment(root, "tc")["design"]["anchors"].set_index("unit_id")
+    assert tc.loc["U0022", "cells"] == "ABal|ABar"
+    assert tc.loc["U0022", "clade"] == "ABal|ABar"
+
+
+def test_observed_segment_rejects_a_missing_unit_window_cells_row(tmp_path: Path) -> None:
+    """FR5-1.2/F2: an anchor without a unit-window cell row is a contract error."""
+    root = _phase1_fixture_root(tmp_path)
+    path = root / "census0c1" / "unitwin_cole_large.tsv"
+    frame = pd.read_csv(path, sep="\t", keep_default_na=False)
+    frame = frame.loc[
+        ~((frame["unit_id"].astype(str) == "U0001") & (frame["stage_a"].astype(str) == "15"))
+    ]
+    frame.to_csv(path, sep="\t", index=False)
+    with pytest.raises(DataContractError, match="U0001"):
+        _observed_segment(root, "cl")
+
+
+def test_observed_segment_rejects_an_empty_evaluation_mask(tmp_path: Path) -> None:
+    """FR5-1.2/F3: no held-out evaluation genes cannot use an all-gene fallback."""
+    root = _phase1_fixture_root(tmp_path)
+    path = root / "expr0c2" / "gene_groups.tsv"
+    frame = pd.read_csv(path, sep="\t", keep_default_na=False)
+    frame["eval_reason"] = ""
+    frame.to_csv(path, sep="\t", index=False)
+    with pytest.raises(DataContractError, match="evaluation"):
+        _observed_segment(root, "cl")
 
 
 def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(

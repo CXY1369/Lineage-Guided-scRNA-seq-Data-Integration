@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from lgi.paths import DERIVED_DIR
-from scripts.phase1_d7 import _rebuild_lobo_eligibility
+from scripts.phase1_d7 import _observed_segment, _rebuild_lobo_eligibility
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
 
@@ -262,3 +262,16 @@ def test_p29_reproduces_the_frozen_lobo_chain_sort_order() -> None:
     frame = pd.read_csv(path, sep="\t", keep_default_na=False, dtype={"stage_a": str})
     rebuilt = _rebuild_lobo_eligibility(DERIVED_DIR)
     pd.testing.assert_frame_equal(rebuilt, frame, check_dtype=False)
+
+
+@pytest.mark.data
+def test_p38_phase1_loader_uses_the_frozen_unit_window_cells() -> None:
+    """P38: load both frozen segments without fitting, scoring, or running the driver."""
+    cl = _observed_segment(DERIVED_DIR, "cl")
+    tc = _observed_segment(DERIVED_DIR, "tc")
+    cl_anchors = cl["design"]["anchors"].set_index("unit_id")
+    tc_anchors = tc["design"]["anchors"].set_index("unit_id")
+    assert cl_anchors.loc["U0037", "clade"] == "ABal|ABar"
+    assert tc_anchors.loc["U0022", "clade"] == "ABal|ABar"
+    assert cl_anchors["cells"].astype(str).ne("").all()
+    assert tc_anchors["cells"].astype(str).ne("").all()
