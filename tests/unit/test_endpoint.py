@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import warnings
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-import warnings
 
 import anndata
 import numpy as np
@@ -19,6 +19,7 @@ from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
     BootstrapDiscard,
+    _bootstrap_resample_status,
     _clade_from_cells,
     _r0_lattice,
     category,
@@ -32,7 +33,6 @@ from lgi.endpoint import (
     phase3_choice,
     r0_inverse,
     r_raw,
-    _bootstrap_resample_status,
     v6_alignment,
     v6_positions,
     v9,
@@ -50,9 +50,9 @@ from scripts.phase1_d7 import (
     _late_gene_rules,
     _lobo_refit,
     _lobo_refit_draws,
-    _rebuild_lobo_eligibility,
     _observed_segment,
     _phase1_contrasts,
+    _rebuild_lobo_eligibility,
     _score_segment,
     _v9_phase1,
     run,
@@ -105,7 +105,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "same_partition": "false",
             }
         )
-    for unit_id, cell, stage_a, stage_b in tc_units:
+    for unit_id, _cell, stage_a, stage_b in tc_units:
         anchor_rows.append(
             {
                 "segment": "tc",
@@ -242,9 +242,14 @@ def _phase1_fixture_root(root: Path) -> Path:
         for stage in ("15", "28"):
             for replicate in range(2):
                 cole_specs.append(
-                    (f"br_{cell}_{stage}_{replicate}", cell, stage, f"br_{cell}_{stage}_{replicate}")
+                    (
+                        f"br_{cell}_{stage}_{replicate}",
+                        cell,
+                        stage,
+                        f"br_{cell}_{stage}_{replicate}",
+                    )
                 )
-    for unit_id, cell, stage_a, stage_b in tc_units:
+    for _unit_id, cell, _stage_a, stage_b in tc_units:
         for replicate in range(2):
             cole_specs.append((f"tc_{cell}_{replicate}", cell, stage_b, f"tc_{cell}_{replicate}"))
     for stage, count in (("15", 3), ("28", 4)):
@@ -254,10 +259,14 @@ def _phase1_fixture_root(root: Path) -> Path:
     tintori_specs: list[tuple[str, str, str, str]] = []
     for _unit_id, cell, stage_a, _stage_b in tc_units:
         for replicate in range(2):
-            tintori_specs.append((f"tc_t_{cell}_{replicate}", cell, stage_a, f"tc_t_{cell}_{replicate}"))
+            tintori_specs.append(
+                (f"tc_t_{cell}_{replicate}", cell, stage_a, f"tc_t_{cell}_{replicate}")
+            )
     for cell in ("Ea", "ABalx", "ABarx"):
         for replicate in range(4):
-            tintori_specs.append((f"br_t_{cell}_{replicate}", cell, "16-cell", f"br_t_{cell}_{replicate}"))
+            tintori_specs.append(
+                (f"br_t_{cell}_{replicate}", cell, "16-cell", f"br_t_{cell}_{replicate}")
+            )
     tintori_specs.append(("p0_t_0", "P0", "1-cell", "p0_t_0"))
 
     large_specs: list[tuple[str, str, str, str]] = []
@@ -405,22 +414,47 @@ def _phase1_fixture_root(root: Path) -> Path:
             obs["large_germline_pseudotime"] = obs["large_germline_pseudotime"].astype(float)
             obs["large_mt_frac"] = obs["large_mt_frac"].astype(float)
         elif dataset == "cole":
-            for column in ("cells_per_library", "n_counts", "n_genes_detected", "cole_n_transcripts_s5", "cole_cells_collected_s1"):
+            for column in (
+                "cells_per_library",
+                "n_counts",
+                "n_genes_detected",
+                "cole_n_transcripts_s5",
+                "cole_cells_collected_s1",
+            ):
                 obs[column] = obs[column].astype("int64")
             for column in ("label_exact", "qc_pass"):
                 obs[column] = obs[column].astype(bool)
             obs["cole_misalignment_ratio"] = obs["cole_misalignment_ratio"].astype(float)
         else:
-            for column in ("cells_per_library", "n_counts", "n_genes_detected", "tintori_replicate", "tintori_n_genes_detected_s1", "tintori_n_worm_reads_s1", "tintori_n_ercc_reads_s1"):
+            for column in (
+                "cells_per_library",
+                "n_counts",
+                "n_genes_detected",
+                "tintori_replicate",
+                "tintori_n_genes_detected_s1",
+                "tintori_n_worm_reads_s1",
+                "tintori_n_ercc_reads_s1",
+            ):
                 obs[column] = obs[column].astype("int64")
             for column in ("label_exact", "qc_pass"):
                 obs[column] = obs[column].astype(bool)
             obs["tintori_estimated_pg_mrna"] = obs["tintori_estimated_pg_mrna"].astype(float)
-        var_columns = {"cole": ["ws290_name", "source_identifier", "biotype"], "tintori": ["ws290_name", "source_identifier", "biotype", "tintori_length"], "large": ["ws290_name", "source_identifier", "biotype", "large_elegans_gene_short_name"]}[dataset]
+        var_columns = {
+            "cole": ["ws290_name", "source_identifier", "biotype"],
+            "tintori": ["ws290_name", "source_identifier", "biotype", "tintori_length"],
+            "large": [
+                "ws290_name",
+                "source_identifier",
+                "biotype",
+                "large_elegans_gene_short_name",
+            ],
+        }[dataset]
         var = pd.DataFrame({column: categorical(genes) for column in var_columns}, index=genes)
         if dataset == "tintori":
             var["tintori_length"] = pd.Series([1, 1, 1], index=genes, dtype="int64")
-        X = np.asarray([[index + 1, index + 2, index + 3] for index in range(len(specs))], dtype=np.int64)
+        X = np.asarray(
+            [[index + 1, index + 2, index + 3] for index in range(len(specs))], dtype=np.int64
+        )
         return anndata.AnnData(X=X, obs=obs, var=var)
 
     cole_adata = build_adata("cole", cole_specs)
@@ -442,7 +476,9 @@ def _phase1_fixture_root(root: Path) -> Path:
     lineage_cells = sorted(
         {
             cell
-            for value in set(cole_obs.label_set) | set(tintori_obs.label_set) | set(large_obs.label_set)
+            for value in set(cole_obs.label_set)
+            | set(tintori_obs.label_set)
+            | set(large_obs.label_set)
             for cell in str(value).split("|")
         }
     )
@@ -460,7 +496,16 @@ def _phase1_fixture_root(root: Path) -> Path:
         }
     ).to_csv(ontology_dir / "sulston_cells.tsv", sep="\t", index=False)
     spread_rows = [
-        {"cell": cell, "event": event, "s6_time": 0, "n_embryos": 1, "median_residual": 0.0, "max_abs_dev": 0.0, "spread": 1.0, "source": "fixture"}
+        {
+            "cell": cell,
+            "event": event,
+            "s6_time": 0,
+            "n_embryos": 1,
+            "median_residual": 0.0,
+            "max_abs_dev": 0.0,
+            "spread": 1.0,
+            "source": "fixture",
+        }
         for cell in lineage_cells
         for event in ("birth", "division")
     ]
@@ -496,7 +541,9 @@ def _phase1_fixture_root(root: Path) -> Path:
     tintori_intervals = interval_rows(tintori_obs, "stage_window")
     cole_intervals.to_csv(timing_dir / "intervals_cole.tsv", sep="\t", index=False)
     large_intervals.to_csv(timing_dir / "intervals_large_a.tsv", sep="\t", index=False)
-    large_intervals.assign(rule="large_band").to_csv(timing_dir / "intervals_large_b.tsv", sep="\t", index=False)
+    large_intervals.assign(rule="large_band").to_csv(
+        timing_dir / "intervals_large_b.tsv", sep="\t", index=False
+    )
     tintori_intervals.to_csv(timing_dir / "intervals_tintori.tsv", sep="\t", index=False)
 
     cl_unitwin = []
@@ -519,13 +566,47 @@ def _phase1_fixture_root(root: Path) -> Path:
     for unit_id, cell, stage_a, stage_b in tc_units:
         complete_a = ";".join(f"tc_t_{cell}_{index}" for index in range(2))
         complete_b = ";".join(f"tc_{cell}_{index}" for index in range(2))
-        tc_unitwin.append(unitwin_row(unit_id, cell, stage_a, stage_b, "primary", complete_a, complete_b))
+        tc_unitwin.append(
+            unitwin_row(unit_id, cell, stage_a, stage_b, "primary", complete_a, complete_b)
+        )
     tc_unitwin.extend(
         [
-            unitwin_row("U0073", "Ea", "16-cell", "15", "bracket", ";".join(f"br_t_Ea_{i}" for i in range(4)), ";".join(f"ea_15_{i}" for i in range(3))),
-            unitwin_row("U0073", "Ea", "16-cell", "28", "bracket", ";".join(f"br_t_Ea_{i}" for i in range(4)), ";".join(f"ea_28_{i}" for i in range(4))),
-            unitwin_row("U0008", "ABalx", "16-cell", "15", "bracket", ";".join(f"br_t_ABalx_{i}" for i in range(4)), ""),
-            unitwin_row("U0028", "ABarx", "16-cell", "15", "bracket", ";".join(f"br_t_ABarx_{i}" for i in range(4)), ""),
+            unitwin_row(
+                "U0073",
+                "Ea",
+                "16-cell",
+                "15",
+                "bracket",
+                ";".join(f"br_t_Ea_{i}" for i in range(4)),
+                ";".join(f"ea_15_{i}" for i in range(3)),
+            ),
+            unitwin_row(
+                "U0073",
+                "Ea",
+                "16-cell",
+                "28",
+                "bracket",
+                ";".join(f"br_t_Ea_{i}" for i in range(4)),
+                ";".join(f"ea_28_{i}" for i in range(4)),
+            ),
+            unitwin_row(
+                "U0008",
+                "ABalx",
+                "16-cell",
+                "15",
+                "bracket",
+                ";".join(f"br_t_ABalx_{i}" for i in range(4)),
+                "",
+            ),
+            unitwin_row(
+                "U0028",
+                "ABarx",
+                "16-cell",
+                "15",
+                "bracket",
+                ";".join(f"br_t_ABarx_{i}" for i in range(4)),
+                "",
+            ),
         ]
     )
     pd.DataFrame(tc_unitwin).to_csv(census / "unitwin_tintori_cole.tsv", sep="\t", index=False)
@@ -563,10 +644,18 @@ def _phase1_fixture_root(root: Path) -> Path:
     )
     pd.DataFrame(bracket_rows).to_csv(census / "tintori_bracket.tsv", sep="\t", index=False)
 
-    def pseudobulk_table(adata: anndata.AnnData, obs: pd.DataFrame, rows: list[dict[str, object]], side: str, eligibility: pd.DataFrame | None = None) -> pd.DataFrame:
+    def pseudobulk_table(
+        adata: anndata.AnnData,
+        obs: pd.DataFrame,
+        rows: list[dict[str, object]],
+        side: str,
+        eligibility: pd.DataFrame | None = None,
+    ) -> pd.DataFrame:
         records = []
         for row in rows:
-            metadata, values = pseudobulk.replicate_pseudobulks(row, side, obs, adata, eligibility=eligibility)
+            metadata, values = pseudobulk.replicate_pseudobulks(
+                row, side, obs, adata, eligibility=eligibility
+            )
             for index, meta in metadata.iterrows():
                 record = {
                     "unit_id": row["unit_id"],
@@ -585,26 +674,70 @@ def _phase1_fixture_root(root: Path) -> Path:
             "eligible_b": [True] * len(large_obs),
         }
     )
-    pseudobulk_table(cole_adata, cole_obs, cl_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
-    pseudobulk_table(large_adata, large_obs, cl_rows_for_pseudobulk, "b", cl_eligibility).to_csv(expr / "pseudobulk_cl_large.tsv", sep="\t", index=False)
+    pseudobulk_table(cole_adata, cole_obs, cl_rows_for_pseudobulk, "a").to_csv(
+        expr / "pseudobulk_cl_cole.tsv", sep="\t", index=False
+    )
+    pseudobulk_table(large_adata, large_obs, cl_rows_for_pseudobulk, "b", cl_eligibility).to_csv(
+        expr / "pseudobulk_cl_large.tsv", sep="\t", index=False
+    )
     tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["layer"] == "primary"]
-    pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False)
-    pseudobulk_table(cole_adata, cole_obs, tc_rows_for_pseudobulk, "b").to_csv(expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False)
+    pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(
+        expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False
+    )
+    pseudobulk_table(cole_adata, cole_obs, tc_rows_for_pseudobulk, "b").to_csv(
+        expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False
+    )
 
     r0_rows = []
     for method in ("B0", "B1", "B1g"):
         for segment, anchor_set in (("cl", "candidate"), ("tc", "primary")):
-            schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+            schemes = (
+                ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+            )
             for scheme in schemes:
                 for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
-                    r0_rows.append({"method": method, "segment": segment, "scheme": scheme, "anchor_set": anchor_set, "tau_sim": tau, "kappa_sim": kappa, "ell0": ell0, "r0": 1.0, "tau_hat_mean": 0.0, "tau_hat_sd": 1.0, "kappa_hat_mean": 0.0, "kappa_hat_sd": 1.0, "ell_hat_mean": 0.0, "ell_hat_sd": 1.0})
+                    r0_rows.append(
+                        {
+                            "method": method,
+                            "segment": segment,
+                            "scheme": scheme,
+                            "anchor_set": anchor_set,
+                            "tau_sim": tau,
+                            "kappa_sim": kappa,
+                            "ell0": ell0,
+                            "r0": 1.0,
+                            "tau_hat_mean": 0.0,
+                            "tau_hat_sd": 1.0,
+                            "kappa_hat_mean": 0.0,
+                            "kappa_hat_sd": 1.0,
+                            "ell_hat_mean": 0.0,
+                            "ell_hat_sd": 1.0,
+                        }
+                    )
     pd.DataFrame(r0_rows).to_csv(prereg / "r0.tsv", sep="\t", index=False)
     availability_rows = []
     for segment in ("cl", "tc"):
         for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
-            availability_rows.append({"segment": segment, "tau": tau, "kappa": kappa, "ell0": ell0, "sufficient": segment == "cl", "adverse_valid": True, "validity_upper": 0.0 if segment == "cl" else 0.06, "power_lower": 1.0, "power_min": 0.8, "validity_max": 0.05, "adverse_upper": 0.0, "d2_q99": 1.0})
+            availability_rows.append(
+                {
+                    "segment": segment,
+                    "tau": tau,
+                    "kappa": kappa,
+                    "ell0": ell0,
+                    "sufficient": segment == "cl",
+                    "adverse_valid": True,
+                    "validity_upper": 0.0 if segment == "cl" else 0.06,
+                    "power_lower": 1.0,
+                    "power_min": 0.8,
+                    "validity_max": 0.05,
+                    "adverse_upper": 0.0,
+                    "d2_q99": 1.0,
+                }
+            )
     pd.DataFrame(availability_rows).to_csv(prereg / "availability.tsv", sep="\t", index=False)
-    pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(prereg / "e2prime_r0.tsv", sep="\t", index=False)
+    pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(
+        prereg / "e2prime_r0.tsv", sep="\t", index=False
+    )
     return root
 
 
@@ -1959,9 +2092,7 @@ def test_phase1_contrasts_uses_shared_discard_signal_for_short_loco_draw(
         "estimation_mask": np.ones(1, dtype=bool),
         "evaluation_mask": np.ones(1, dtype=bool),
         "design": {
-            "anchors": pd.DataFrame(
-                {"unit_id": units, "clade": ["ABal", "ABar", "C", "MS"]}
-            ),
+            "anchors": pd.DataFrame({"unit_id": units, "clade": ["ABal", "ABar", "C", "MS"]}),
             "source_replicates": [["s1", "s2"]] * 4,
             "target_replicates": [["t1", "t2"]] * 4,
             "n_source": [2] * 4,
@@ -1971,10 +2102,7 @@ def test_phase1_contrasts_uses_shared_discard_signal_for_short_loco_draw(
 
     def fake_run_dataset(*args: object, **kwargs: object) -> list[dict[str, object]]:
         del args, kwargs
-        return [
-            {"method": method, "r_tilde": 1.0, "r0": 1.0}
-            for method in ("B0", "B1", "B1g")
-        ]
+        return [{"method": method, "r_tilde": 1.0, "r0": 1.0} for method in ("B0", "B1", "B1g")]
 
     monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
     monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
@@ -2350,38 +2478,214 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     }
     assert expected == {path.name for path in phase1.glob("*.tsv")}
     schemas = {
-        "d7_results.tsv": (27, ["method", "segment", "scheme", "r_raw", "r_tilde", "r0", "p_star", "out_of_range", "no_p", "d2", "category", "reason", "sufficient", "clearly_insufficient", "adverse_valid", "jackknife_lo", "jackknife_hi", "jackknife_se", "sum_d2", "sum_v", "fold", "n_batches_not_computed", "d2_q99"]),
-        "d7_summary.tsv": (21, ["segment", "method", "scheme", "n_folds", "mean_r_tilde", "n_no_p", "category"]),
-        "bootstrap_index_matrix.tsv": (4000, ["segment", "draw", "source_indices", "target_indices"]),
-        "bootstrap.tsv": (2, ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"]),
-        "descriptives.tsv": (102, ["segment", "method", "scheme", "fold", "stratum", "rho", "slope", "mad_d", "n_terms", "n_genes", "single_target"]),
-        "contrasts.tsv": (8, ["segment", "scheme", "statistic", "estimate", "jackknife_lo", "jackknife_hi", "jackknife_se", "bootstrap_lo", "bootstrap_hi", "bootstrap_discarded", "bootstrap_n", "bootstrap_computed", "gene_count"]),
+        "d7_results.tsv": (
+            27,
+            [
+                "method",
+                "segment",
+                "scheme",
+                "r_raw",
+                "r_tilde",
+                "r0",
+                "p_star",
+                "out_of_range",
+                "no_p",
+                "d2",
+                "category",
+                "reason",
+                "sufficient",
+                "clearly_insufficient",
+                "adverse_valid",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "sum_d2",
+                "sum_v",
+                "fold",
+                "n_batches_not_computed",
+                "d2_q99",
+            ],
+        ),
+        "d7_summary.tsv": (
+            21,
+            ["segment", "method", "scheme", "n_folds", "mean_r_tilde", "n_no_p", "category"],
+        ),
+        "bootstrap_index_matrix.tsv": (
+            4000,
+            ["segment", "draw", "source_indices", "target_indices"],
+        ),
+        "bootstrap.tsv": (
+            2,
+            ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"],
+        ),
+        "descriptives.tsv": (
+            102,
+            [
+                "segment",
+                "method",
+                "scheme",
+                "fold",
+                "stratum",
+                "rho",
+                "slope",
+                "mad_d",
+                "n_terms",
+                "n_genes",
+                "single_target",
+            ],
+        ),
+        "contrasts.tsv": (
+            8,
+            [
+                "segment",
+                "scheme",
+                "statistic",
+                "estimate",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "bootstrap_lo",
+                "bootstrap_hi",
+                "bootstrap_discarded",
+                "bootstrap_n",
+                "bootstrap_computed",
+                "gene_count",
+            ],
+        ),
         "v9.tsv": (20, ["segment", "embryo", "v9_e", "v9", "median", "passes", "gene_count"]),
-        "late_gene_rules.tsv": (1, ["wbgene", "stratum", "flag", "excluded", "gene_count", "decile", "level", "gamma_bar", "ell_bar", "borrowed_value"]),
-        "e2prime.tsv": (2, ["segment", "r_e2prime", "status", "r0", "r_tilde", "jackknife_se", "jackknife_lo", "jackknife_hi", "category"]),
-        "h_ab.tsv": (3, ["segment", "lambda_hat", "status", "unit_id", "jackknife_lo", "jackknife_hi", "jackknife_se", "nearer", "top_contributors", "maternal_genes", "zygotic_genes"]),
-        "v6.tsv": (2, ["segment", "method", "group", "gene", "peak_axis", "group_positions", "alignment_to_b0", "status"]),
+        "late_gene_rules.tsv": (
+            1,
+            [
+                "wbgene",
+                "stratum",
+                "flag",
+                "excluded",
+                "gene_count",
+                "decile",
+                "level",
+                "gamma_bar",
+                "ell_bar",
+                "borrowed_value",
+            ],
+        ),
+        "e2prime.tsv": (
+            2,
+            [
+                "segment",
+                "r_e2prime",
+                "status",
+                "r0",
+                "r_tilde",
+                "jackknife_se",
+                "jackknife_lo",
+                "jackknife_hi",
+                "category",
+            ],
+        ),
+        "h_ab.tsv": (
+            3,
+            [
+                "segment",
+                "lambda_hat",
+                "status",
+                "unit_id",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "nearer",
+                "top_contributors",
+                "maternal_genes",
+                "zygotic_genes",
+            ],
+        ),
+        "v6.tsv": (
+            2,
+            [
+                "segment",
+                "method",
+                "group",
+                "gene",
+                "peak_axis",
+                "group_positions",
+                "alignment_to_b0",
+                "status",
+            ],
+        ),
         "phase3.tsv": (1, ["primary", "benchmark", "z_m", "contrast_b1g_minus_b1"]),
-        "phase1_summary.tsv": (27, ["method", "segment", "scheme", "r_raw", "r_tilde", "r0", "p_star", "out_of_range", "no_p", "d2", "category", "reason", "sufficient", "clearly_insufficient", "adverse_valid", "jackknife_lo", "jackknife_hi", "jackknife_se", "sum_d2", "sum_v", "fold", "n_batches_not_computed", "d2_q99"]),
-        "lobo_eligibility.tsv": (300, ["unit_id", "stage_a", "obs_id", "batch", "large_time", "label_set", "eligible_a", "eligible_b", "reason_b", "failing_cells_b", "band_l", "band_u"]),
+        "phase1_summary.tsv": (
+            27,
+            [
+                "method",
+                "segment",
+                "scheme",
+                "r_raw",
+                "r_tilde",
+                "r0",
+                "p_star",
+                "out_of_range",
+                "no_p",
+                "d2",
+                "category",
+                "reason",
+                "sufficient",
+                "clearly_insufficient",
+                "adverse_valid",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "sum_d2",
+                "sum_v",
+                "fold",
+                "n_batches_not_computed",
+                "d2_q99",
+            ],
+        ),
+        "lobo_eligibility.tsv": (
+            300,
+            [
+                "unit_id",
+                "stage_a",
+                "obs_id",
+                "batch",
+                "large_time",
+                "label_set",
+                "eligible_a",
+                "eligible_b",
+                "reason_b",
+                "failing_cells_b",
+                "band_l",
+                "band_u",
+            ],
+        ),
     }
     for name, (n_rows, columns) in schemas.items():
         frame = pd.read_csv(phase1 / name, sep="\t", keep_default_na=False)
         assert frame.shape == (n_rows, len(columns))
         assert frame.columns.tolist() == columns
 
-    cl_decision = _decision_availability(pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "cl")
-    tc_decision = _decision_availability(pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "tc")
+    cl_decision = _decision_availability(
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "cl"
+    )
+    tc_decision = _decision_availability(
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "tc"
+    )
     assert cl_decision["sufficient"].all() and not tc_decision["sufficient"].any()
     d7 = pd.read_csv(phase1 / "d7_results.tsv", sep="\t", keep_default_na=False)
-    pooled_b1 = d7.loc[(d7["method"] == "B1") & (d7["scheme"] == "LOBO") & (d7["fold"] == "pooled")].iloc[0]
+    pooled_b1 = d7.loc[
+        (d7["method"] == "B1") & (d7["scheme"] == "LOBO") & (d7["fold"] == "pooled")
+    ].iloc[0]
     assert float(pooled_b1["r_tilde"]) == pytest.approx(
         float(pooled_b1["sum_d2"]) / float(pooled_b1["sum_v"])
     )
     assert set(d7.loc[d7["scheme"] == "LOBO", "fold"]) == {"b1", "b2", "pooled"}
     assert pd.read_csv(phase1 / "phase3.tsv", sep="\t").loc[0, "primary"] == "B1"
     matrix = pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t", keep_default_na=False)
-    assert matrix.iloc[0].to_dict() == {"segment": "cl", "draw": 0, "source_indices": "1|0|8|8|4|6|6|1|5|0", "target_indices": "1|1"}
+    assert matrix.iloc[0].to_dict() == {
+        "segment": "cl",
+        "draw": 0,
+        "source_indices": "1|0|8|8|4|6|6|1|5|0",
+        "target_indices": "1|1",
+    }
     bootstrap = pd.read_csv(phase1 / "bootstrap.tsv", sep="\t", keep_default_na=False)
     cl_bootstrap = bootstrap.loc[bootstrap["segment"] == "cl"].iloc[0]
     assert int(cl_bootstrap["discarded"]) == 117 and bool(cl_bootstrap["computed"])
@@ -2396,9 +2700,8 @@ def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -
     )
     original = frozen.copy(deep=True)
     derived = _decision_availability(frozen, "cl")
-    expected = (
-        pd.to_numeric(derived["validity_upper"], errors="coerce")
-        <= pd.to_numeric(derived["validity_max"], errors="coerce")
+    expected = pd.to_numeric(derived["validity_upper"], errors="coerce") <= pd.to_numeric(
+        derived["validity_max"], errors="coerce"
     )
     pd.testing.assert_series_equal(derived["sufficient"], expected, check_names=False)
     pd.testing.assert_frame_equal(frozen, original)

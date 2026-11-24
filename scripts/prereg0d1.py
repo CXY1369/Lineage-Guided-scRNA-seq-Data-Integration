@@ -136,7 +136,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
     kappa = float(task.get("kappa", 0.0))
     ell0 = float(task.get("ell0", 0.0))
     eta = np.zeros_like(data["mu"])
-    if component == "reported" and float(task.get("c", 0.0)):
+    if component == "reported":
         variance = (
             data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
         )

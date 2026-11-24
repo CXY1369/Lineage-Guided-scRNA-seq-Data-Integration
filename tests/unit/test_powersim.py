@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,11 +24,14 @@ from lgi.powersim import (
 )
 from scripts.prereg0d1 import (
     _aggregate_indexed_records,
+    _bootstrap_null_component,
     _bootstrap_probe,
     _dataset_worker,
+    _decision_component,
     _decision_summary,
     _e2prime_component,
     _e2prime_dataset,
+    _evaluate_margin,
     _fixed_bootstrap_values,
     _full_run_components,
     _initialize_worker,
@@ -38,13 +40,16 @@ from scripts.prereg0d1 import (
     _parallel_decision_component,
     _parallel_e2prime_component,
     _parallel_margin_evaluate,
-    _power_table,
+    _parallel_r0_grid_component,
+    _parallel_reported_component,
     _prepare_probe,
     _prereg_input_paths,
+    _probe_availability,
     _probe_mean_time,
     _probe_projection_seconds,
     _probe_worker_context,
     _r0_grid_component,
+    _reported_component,
     _run_component_dataset,
     _time_component,
     main,
@@ -348,18 +353,6 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
     seen: dict[str, object] = {}
     inverse_calls = 0
 
-    def fake_run_component(*args: object, **kwargs: object) -> list[dict[str, object]]:
-        del args, kwargs
-        return [
-            {"method": "B1", "r0": 2.0, "p_star": (0.0, 0.0, 0.0)},
-            {"method": "B1g", "r0": 3.0, "p_star": (0.0, 0.0, 0.0)},
-        ]
-
-    def fake_score(*args: object, **kwargs: object) -> float:
-        del kwargs
-        assert args[-1] in {2.0, 3.0}
-        return 1.0
-
     def fake_bootstrap(
         source: object, target: object, statistic: object, **kwargs: object
     ) -> object:
@@ -379,8 +372,13 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
         value = statistic(pack(source), pack(target))
         return SimpleNamespace(lo=value, hi=value, discarded=0, computed=True)
 
-    monkeypatch.setattr("scripts.prereg0d1._run_component_dataset", fake_run_component)
-    monkeypatch.setattr("scripts.prereg0d1._score_method", fake_score)
+    def fake_inverse(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        nonlocal inverse_calls
+        inverse_calls += 1
+        return (0.0, 1.0, False, 0.0)
+
+    monkeypatch.setattr("lgi.powersim.r0_inverse", fake_inverse)
 
     def forbidden_inverse(*args: object, **kwargs: object) -> object:
         """Reject a resample-time R0 inversion."""
@@ -389,22 +387,21 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
         raise AssertionError("bootstrap resample inverted R0")
 
     monkeypatch.setattr("scripts.prereg0d1._endpoint.r0_inverse", forbidden_inverse)
-    monkeypatch.setattr(
-        "scripts.prereg0d1._run_dataset",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("dataset refit called")),
-    )
     monkeypatch.setattr("scripts.prereg0d1.hierarchical_bootstrap", fake_bootstrap)
+    availability = pd.DataFrame(
+        [{"tau": 0.0, "kappa": 0.0, "ell0": 0.0, "sufficient": True, "adverse_valid": True}]
+    )
     result = _bootstrap_probe(
         data,
         pd.DataFrame(),
-        pd.DataFrame(),
+        availability,
         "cl",
         rng=np.random.default_rng(7),
         n_boot=1,
     )
     assert result.computed
     assert isinstance(seen["source"]["u1"], dict)
-    assert inverse_calls == 0
+    assert inverse_calls == 2
 
 
 def test_fixed_bootstrap_scores_the_windows_present_on_both_sides(
@@ -853,6 +850,132 @@ def test_parallel_workers_are_deterministic_reusable_and_index_ordered(tmp_path)
     assert _aggregate_indexed_records(reversed_records) == ordered_total / 4.0
 
 
+def test_each_component_matches_one_worker_on_a_reduced_configuration() -> None:
+    """P17b(iv)/M69: streams 1--6 use the same indexed serial and worker draws."""
+
+    def component_data(genes: list[str], *, anchor_set: str) -> dict[str, object]:
+        anchors = pd.DataFrame(
+            {
+                "unit_id": [f"u{index}" for index in range(5)],
+                "clade": ["ABal", "ABar", "C", "MS", "E"],
+                "group": ["AB", "AB", "C", "MS", "E"],
+                "stage": ["15", "28", "51", "51", "51"],
+                "batch": ["b0|b1"] * 5,
+            }
+        )
+        source_arrays = [np.asarray([[1.0, 2.0], [2.0, 3.0]]) + index for index in range(5)]
+        target_arrays = [array + 0.5 for array in source_arrays]
+        design = {
+            "anchors": anchors,
+            "n_source": [2] * 5,
+            "n_target": [2] * 5,
+            "source_replicates": [["s1", "s2"]] * 5,
+            "target_replicates": [["b0", "b1"]] * 5,
+            "evaluation_mask": np.ones(len(genes), dtype=bool),
+        }
+        return {
+            "design": design,
+            "mu": np.asarray([array.mean(axis=0) for array in source_arrays]),
+            "s2_source": np.ones((5, len(genes))),
+            "s2_target": np.ones((5, len(genes))),
+            "sigma_source": np.ones(len(genes)) * 0.1,
+            "sigma_target": np.ones(len(genes)) * 0.1,
+            "estimation_mask": np.ones(len(genes), dtype=bool),
+            "evaluation_mask": np.ones(len(genes), dtype=bool),
+            "source_arrays": source_arrays,
+            "target_arrays": target_arrays,
+            "genes": genes,
+            "anchor_set": anchor_set,
+        }
+
+    cl = component_data(["g1", "g2"], anchor_set="candidate")
+    points = ((0.0, 0.0, 0.0),)
+    availability = _probe_availability()
+    serial_r0 = _r0_grid_component(
+        cl, "cl", grid_points=points, n_datasets=5, anchor_set="candidate"
+    )
+    worker_r0 = _parallel_r0_grid_component(
+        cl,
+        "cl",
+        grid_points=points,
+        n_datasets=5,
+        workers=1,
+        anchor_set="candidate",
+    )
+    pd.testing.assert_frame_equal(serial_r0, worker_r0)
+
+    serial_decision = _decision_component(
+        cl,
+        "cl",
+        serial_r0,
+        availability,
+        pd.DataFrame(),
+        points,
+        scenario="null",
+        n_datasets=1,
+    )
+    worker_decision = _parallel_decision_component(
+        cl,
+        "cl",
+        serial_r0,
+        availability,
+        decision_points=points,
+        scenario="null",
+        n_datasets=1,
+        workers=1,
+    )
+    pd.testing.assert_frame_equal(serial_decision, worker_decision)
+
+    serial_margin = _evaluate_margin(
+        0.5,
+        [0],
+        component=cl,
+        segment="cl",
+        point_index=0,
+        tau=0.0,
+        kappa=0.0,
+        ell0=0.0,
+        r0=serial_r0,
+    )
+    worker_margin = _parallel_margin_evaluate(
+        0.5,
+        [0],
+        component=cl,
+        segment="cl",
+        point_index=0,
+        tau=0.0,
+        kappa=0.0,
+        ell0=0.0,
+        r0=serial_r0,
+        workers=1,
+    )
+    assert worker_margin[1] == serial_margin[1]
+    if np.isnan(serial_margin[0]):
+        assert np.isnan(worker_margin[0])
+    else:
+        assert worker_margin[0] == pytest.approx(serial_margin[0])
+
+    serial_reported = _reported_component(cl, "cl", serial_r0, availability, n_datasets=1)
+    worker_reported = _parallel_reported_component(
+        cl, "cl", serial_r0, availability, n_datasets=1, workers=1
+    )
+    pd.testing.assert_frame_equal(serial_reported, worker_reported)
+
+    serial_bootstrap = _bootstrap_null_component(
+        cl, "cl", serial_r0, availability, n_datasets=1, n_boot_sim=1
+    )
+    worker_bootstrap = _parallel_bootstrap_null_component(
+        cl, "cl", serial_r0, availability, n_datasets=1, n_boot_sim=1, workers=1
+    )
+    pd.testing.assert_frame_equal(serial_bootstrap, worker_bootstrap)
+
+    tc_genes = ["WBGene00000001", "WBGene00000004"]
+    tc = component_data(tc_genes, anchor_set="primary")
+    serial_e2prime = _e2prime_component(tc, n_datasets=1)
+    worker_e2prime = _parallel_e2prime_component(tc, n_datasets=1, workers=1)
+    assert worker_e2prime == pytest.approx(serial_e2prime)
+
+
 def test_parallel_decision_component_tables_and_worker_reuse(tmp_path) -> None:
     """P17b(i)/(ii): reduced tables and per-index worker draws are deterministic."""
     design = {
@@ -1172,8 +1295,6 @@ def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
 def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
     """Require an out-of-range inverse to suppress the sufficient category."""
     from types import SimpleNamespace
-
-    assert "cell.sufficient and not out_of_range" in inspect.getsource(_run_dataset)
 
     design = {
         "anchors": [
@@ -1525,37 +1646,54 @@ def test_r0_and_power_aggregation_keep_no_point_out_of_the_mean() -> None:
     assert out_of_range.loc[0, "n_no_p"] == 1
 
 
-def test_timing_probe_counts_include_bisection_endpoints() -> None:
+def test_timing_probe_counts_include_bisection_endpoints(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Check P32's six component multipliers and the eleven bisection evaluations."""
-    source = inspect.getsource(timing_probe)
-    for expression in (
-        '"R0-grid dataset", "r0_grid", 270 * N_R0, 5',
-        '"decision dataset with jackknife", "decision", 36 * 2 * N_SIM, 5',
-        '"margin-bisection dataset at one c", "margin", 36 * N_R0 * 11, 5',
-        '"reported scenario with jackknife", "reported", 9 * N_SIM, 5',
-        '"bootstrap-null resample", "bootstrap_null", 200 * N_BOOT_SIM, 20',
-        '"E2-prime dataset", "e2prime", N_SIM, 5',
-    ):
-        assert expression in source
-    n_sim = 1000
-    n_r0 = 200
-    n_boot_sim = 200
-    counts = {
-        "grid": 270 * n_r0,
-        "decision": 36 * 2 * n_sim,
-        "margin": 36 * n_r0 * 11,
-        "reported": 9 * n_sim,
-        "bootstrap": 200 * n_boot_sim,
-        "e2prime": n_sim,
-    }
-    assert counts == {
-        "grid": 54_000,
-        "decision": 72_000,
-        "margin": 79_200,
-        "reported": 9_000,
-        "bootstrap": 40_000,
-        "e2prime": 1_000,
-    }
+
+    class Future:
+        def result(self) -> int:
+            return 1
+
+    class Executor:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+
+        def __enter__(self) -> Executor:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+        def submit(self, *args: object, **kwargs: object) -> Future:
+            del args, kwargs
+            return Future()
+
+    monkeypatch.setattr("scripts.prereg0d1.PREREG_WORKERS", 1)
+    monkeypatch.setattr(
+        "scripts.prereg0d1._prepare_probe",
+        lambda _segment: {
+            "data": {},
+            "table": pd.DataFrame(),
+            "availability": pd.DataFrame(),
+            "table_build_seconds": 0.0,
+            "lattice_build_seconds": 0.0,
+        },
+    )
+    monkeypatch.setattr("scripts.prereg0d1.ProcessPoolExecutor", Executor)
+    monkeypatch.setattr("scripts.prereg0d1._probe_worker_context", lambda _preparation: {})
+    monkeypatch.setattr("scripts.prereg0d1._initialize_worker", lambda _context: None)
+    monkeypatch.setattr("scripts.prereg0d1._time_component", lambda *args, **kwargs: 1.0)
+    monkeypatch.setattr("scripts.prereg0d1._probe_tasks", lambda *args, **kwargs: [])
+    monkeypatch.setattr("scripts.prereg0d1._pool_results", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        "scripts.prereg0d1._probe_projection_seconds",
+        lambda *args: 0.0,
+    )
+    timing_probe()
+    output = capsys.readouterr().out
+    for count in (54_000, 72_000, 79_200, 9_000, 40_000, 1_000):
+        assert f"x {count} =" in output
 
 
 def test_timing_component_stream_five_uses_table_index(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1568,24 +1706,86 @@ def test_timing_component_stream_five_uses_table_index(monkeypatch: pytest.Monke
     _time_component(
         5,
         1,
-        1,
+        2,
         prepared={"data": {}, "table": pd.DataFrame(), "availability": {}, "e2prime_states": {}},
     )
-    expected = np.random.default_rng([5, 1, 0, 0, PREREG_SEED]).normal()
-    assert seen == pytest.approx([expected])
+    expected = [np.random.default_rng([5, 1, 0, index, PREREG_SEED]).normal() for index in range(2)]
+    assert seen == pytest.approx(expected)
 
 
-def test_r0_and_power_components_keep_the_frozen_output_contract() -> None:
+def test_r0_and_power_components_keep_the_frozen_output_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Check P18/P23 source paths retain the full grid and d² output columns."""
-    r0_source = inspect.getsource(_r0_grid_component)
-    power_source = inspect.getsource(_power_table)
-    full_source = inspect.getsource(_full_run_components)
-    assert "product(TAU_GRID, KAPPA_GRID, ELL0_GRID)" in r0_source
-    assert "TAU_DEC" not in r0_source
-    assert "run_scenario" in power_source
-    assert '"d2_q99"' in full_source
-    assert '"d2_q99": d2_q99' in full_source
-    assert '"power.tsv": power' in full_source
+    monkeypatch.setattr("scripts.prereg0d1.simulate", lambda *args, **kwargs: object())
+    monkeypatch.setattr("scripts.prereg0d1._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+    monkeypatch.setattr("scripts.prereg0d1._score_method", lambda *args: 1.0)
+    r0 = _r0_grid_component(
+        {
+            "design": {},
+            "mu": np.zeros((1, 1)),
+            "s2_source": np.zeros((1, 1)),
+            "s2_target": np.zeros((1, 1)),
+            "sigma_source": np.ones(1),
+            "sigma_target": np.ones(1),
+            "estimation_mask": np.ones(1, dtype=bool),
+        },
+        "cl",
+        n_datasets=1,
+    )
+    assert len(r0) == 270 * 3 * 4
+
+    point = (0.0, 0.0, 0.0)
+    null = pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "tau": point[0],
+                "kappa": point[1],
+                "ell0": point[2],
+                "p_sufficient_lower": 0.9,
+                "p_clearly_upper": 0.01,
+                "d2_median": 2.0,
+                "d2_q99": 2.98,
+                "n_no_p": 0,
+            }
+        ]
+    )
+    null.attrs["records"] = [
+        {"segment": "cl", "scenario": "null", "d2": 1.0, "no_p": False},
+        {"segment": "cl", "scenario": "null", "d2": 3.0, "no_p": False},
+    ]
+    margin = null.copy()
+    margin["p_sufficient_upper"] = 0.01
+    calibration = pd.DataFrame(
+        [{"segment": "cl", "tau": 0.0, "kappa": 0.0, "ell0": 0.0, "c_m": 1.0, "p_sufficient": 0.9}]
+    )
+    monkeypatch.setattr("scripts.prereg0d1._r0_grid_component", lambda *args, **kwargs: r0)
+    monkeypatch.setattr(
+        "scripts.prereg0d1._calibration_component", lambda *args, **kwargs: calibration
+    )
+    monkeypatch.setattr(
+        "scripts.prereg0d1._decision_component",
+        lambda *args, **kwargs: null if kwargs.get("scenario") == "null" else margin,
+    )
+    monkeypatch.setattr(
+        "scripts.prereg0d1._reported_component", lambda *args, **kwargs: pd.DataFrame()
+    )
+    monkeypatch.setattr(
+        "scripts.prereg0d1._bootstrap_null_component",
+        lambda *args, **kwargs: pd.DataFrame(),
+    )
+    outputs = _full_run_components(
+        {"cl": {"anchor_set": "with_sensitivity"}},
+        segments=("cl",),
+        grid_points=(point,),
+        decision_points=(point,),
+        n_r0=1,
+        n_sim=1,
+        n_boot_sim=1,
+    )
+    assert {"d2_median", "d2_q99", "n_no_p"}.issubset(outputs["power.tsv"].columns)
+    assert outputs["availability.tsv"].loc[0, "d2_q99"] == pytest.approx(2.98)
 
 
 def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:

@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from lgi.paths import DERIVED_DIR
-from scripts.phase1_d7 import _observed_segment, _rebuild_lobo_eligibility
+from scripts.phase1_d7 import _lobo_refit_draws, _observed_segment, _rebuild_lobo_eligibility
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
 
@@ -243,6 +243,12 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
                         all(bool(lookup.loc[v, "adverse_valid"]) for v in vertices)
                     )
         summary_row = summary.loc[summary["segment"] == segment].iloc[0]
+        assert int(summary_row["n_sufficient_points"]) == int(
+            _bool(cells["sufficient"]).sum()
+        )
+        assert int(summary_row["n_adverse_points"]) == int(
+            _bool(cells["adverse_valid"]).sum()
+        )
         assert int(summary_row["n_sufficient_cells"]) == sufficient_cells
         assert int(summary_row["n_adverse_valid_cells"]) == adverse_cells
 
@@ -262,6 +268,47 @@ def test_p29_reproduces_the_frozen_lobo_chain_sort_order() -> None:
     frame = pd.read_csv(path, sep="\t", keep_default_na=False, dtype={"stage_a": str})
     rebuilt = _rebuild_lobo_eligibility(DERIVED_DIR)
     pd.testing.assert_frame_equal(rebuilt, frame, check_dtype=False)
+
+
+@pytest.mark.data
+def test_p13b_lobo_step6_without_batch_exclusion_reproduces_large_pseudobulks() -> None:
+    """P13b: no-exclusion LOBO step 6 reproduces all 11 frozen Large windows."""
+    config = _segment_inputs("cl", anchor_set="candidate")
+    refits = _lobo_refit_draws(DERIVED_DIR, config, exclude_batches=())
+    frozen = pd.read_csv(
+        DERIVED_DIR / "expr0c2" / "pseudobulk_cl_large.tsv",
+        sep="\t",
+        keep_default_na=False,
+    )
+    frozen["stage_a"] = frozen["stage_a"].astype(str)
+    genes = list(config["genes"])
+    expected = frozen.set_index(["unit_id", "stage_a", "replicate"])[genes]
+    design, draw = next(iter(refits.values()))
+    assert len(draw.target_replicates) == 11
+    observed_rows: list[dict[str, object]] = []
+    for anchor, labels, values in zip(
+        design["anchors"].itertuples(index=False),
+        design["target_replicates"],
+        draw.target_replicates,
+        strict=True,
+    ):
+        assert len(labels) == values.shape[0]
+        for label, value in zip(labels, values, strict=True):
+            observed_rows.append(
+                {
+                    "unit_id": str(anchor.unit_id),
+                    "stage_a": str(anchor.stage),
+                    "replicate": str(label),
+                    **dict(zip(genes, value, strict=True)),
+                }
+            )
+    observed = pd.DataFrame(observed_rows).set_index(
+        ["unit_id", "stage_a", "replicate"]
+    )
+    pd.testing.assert_index_equal(observed.index, expected.loc[observed.index].index)
+    np.testing.assert_allclose(
+        observed[genes].to_numpy(), expected.loc[observed.index].to_numpy(), rtol=0, atol=5e-6
+    )
 
 
 @pytest.mark.data

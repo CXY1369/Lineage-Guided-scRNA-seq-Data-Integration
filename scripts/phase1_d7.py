@@ -36,9 +36,9 @@ from lgi.b1 import (
     predict_b1g,
 )
 from lgi.endpoint import (
+    Z_CI,
     BootstrapDiscard,
     _bootstrap_resample_status,
-    Z_CI,
     _clade_from_cells,
     category,
     e2prime,
@@ -97,7 +97,10 @@ def _decision_availability(availability: pd.DataFrame, segment: str) -> pd.DataF
         raise DataContractError(f"availability has no rows for segment {segment!r}")
     upper = pd.to_numeric(result["validity_upper"], errors="coerce")
     maximum = pd.to_numeric(result["validity_max"], errors="coerce")
-    if not np.isfinite(upper.to_numpy(float)).all() or not np.isfinite(maximum.to_numpy(float)).all():
+    if (
+        not np.isfinite(upper.to_numpy(float)).all()
+        or not np.isfinite(maximum.to_numpy(float)).all()
+    ):
         raise DataContractError(f"availability validity bounds are not finite for {segment!r}")
     result["sufficient"] = upper <= maximum
     return result
@@ -262,7 +265,10 @@ def _lobo_refit(
 
 
 def _lobo_refit_draws(
-    root: Path, config: dict[str, object]
+    root: Path,
+    config: dict[str, object],
+    *,
+    exclude_batches: Sequence[str] | None = None,
 ) -> dict[str, tuple[dict[str, object], SimulationResult]]:
     """Build one refitted Large draw and design for each held-out LOBO batch."""
     required = (
@@ -298,6 +304,9 @@ def _lobo_refit_draws(
     units = anchor_module.build_units(obs_cole, obs_large)
     windows = census.unit_windows(units, obs_cole, obs_large, "cole", "large")
     window_rows: dict[tuple[str, str], tuple[object, dict[str, object]]] = {}
+    refit_exclusions = (
+        None if exclude_batches is None else tuple(str(value) for value in exclude_batches)
+    )
     base_band = timing.large_time_band(obs_large, times, exclude_batches=())
     base_intervals_b = timing.member_intervals(
         obs_large, times, spread, rule="large_band", band=base_band
@@ -323,15 +332,15 @@ def _lobo_refit_draws(
         window_rows[(str(window.unit.unit_id), str(window.stage_a))] = (window, row)
     anchors = config["design"]["anchors"]
     result: dict[str, tuple[dict[str, object], SimulationResult]] = {}
+    target_cache: dict[tuple[str, ...], tuple[list[np.ndarray], list[list[str]], list[int]]] = {}
     large_adata = anndata.read_h5ad(required[6], backed="r")
     try:
         gene_positions = large_adata.var_names.get_indexer([str(gene) for gene in config["genes"]])
         if (gene_positions < 0).any():
             raise DataContractError("Large AnnData is missing Phase 1 genes")
         for fold in folds("LOBO", anchors, segment="cl"):
-            band = timing.large_time_band(
-                obs_large, times, exclude_batches=(str(fold.held_out_batch),)
-            )
+            held_out = (str(fold.held_out_batch),) if refit_exclusions is None else refit_exclusions
+            band = timing.large_time_band(obs_large, times, exclude_batches=held_out)
             intervals_large_b = timing.member_intervals(
                 obs_large,
                 times,
@@ -340,33 +349,38 @@ def _lobo_refit_draws(
                 band=band,
             )
             timing_refit = {"band": band, "intervals_large_b": intervals_large_b}
-            target_arrays: list[np.ndarray] = []
-            target_labels: list[list[str]] = []
-            kept_positions: list[int] = []
-            for position, row in enumerate(anchors.itertuples(index=False)):
-                window, window_row = window_rows[(str(row.unit_id), str(row.stage))]
-                refit = _lobo_refit(
-                    window=window,
-                    obs_large=obs_large,
-                    times=times,
-                    spread=spread,
-                    intervals_cole=intervals_cole,
-                    intervals_large_a=intervals_large_a,
-                    exclude_batches=(str(fold.held_out_batch),),
-                    timing_refit=timing_refit,
-                )
-                metadata, values = pseudobulk.replicate_pseudobulks(
-                    window_row,
-                    "b",
-                    obs_large,
-                    large_adata,
-                    eligibility=refit["eligibility"],
-                )
-                if metadata.empty:
-                    continue
-                kept_positions.append(position)
-                target_arrays.append(values[:, gene_positions])
-                target_labels.append(metadata["replicate"].astype(str).tolist())
+            cached = target_cache.get(held_out)
+            if cached is None:
+                target_arrays = []
+                target_labels = []
+                kept_positions = []
+                for position, row in enumerate(anchors.itertuples(index=False)):
+                    window, window_row = window_rows[(str(row.unit_id), str(row.stage))]
+                    refit = _lobo_refit(
+                        window=window,
+                        obs_large=obs_large,
+                        times=times,
+                        spread=spread,
+                        intervals_cole=intervals_cole,
+                        intervals_large_a=intervals_large_a,
+                        exclude_batches=held_out,
+                        timing_refit=timing_refit,
+                    )
+                    metadata, values = pseudobulk.replicate_pseudobulks(
+                        window_row,
+                        "b",
+                        obs_large,
+                        large_adata,
+                        eligibility=refit["eligibility"],
+                    )
+                    if metadata.empty:
+                        continue
+                    kept_positions.append(position)
+                    target_arrays.append(values[:, gene_positions])
+                    target_labels.append(metadata["replicate"].astype(str).tolist())
+                target_cache[held_out] = (target_arrays, target_labels, kept_positions)
+            else:
+                target_arrays, target_labels, kept_positions = cached
             if not target_arrays:
                 result[str(fold.held_out_batch)] = (
                     {**config["design"], "anchors": anchors.iloc[[]].copy()},
@@ -578,29 +592,25 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     if not evaluation_mask.any():
         raise DataContractError(f"No held-out evaluation genes for {segment}")
 
-    unitwin_name = (
-        "unitwin_cole_large.tsv" if segment == "cl" else "unitwin_tintori_cole.tsv"
-    )
+    unitwin_name = "unitwin_cole_large.tsv" if segment == "cl" else "unitwin_tintori_cole.tsv"
     unitwin = _read(root, unitwin_name)
     key_columns = ["unit_id", "stage_a", "stage_b"]
     missing_columns = [column for column in [*key_columns, "cells"] if column not in unitwin]
     if missing_columns:
-        raise DataContractError(
-            f"{unitwin_name} is missing columns {sorted(missing_columns)}"
-        )
+        raise DataContractError(f"{unitwin_name} is missing columns {sorted(missing_columns)}")
     for frame in (anchor_rows, unitwin):
         for column in key_columns:
             frame[column] = frame[column].astype(str)
     selected_unitwin = unitwin.loc[:, [*key_columns, "cells"]].copy()
     selected_unitwin = selected_unitwin.loc[
-        selected_unitwin.set_index(key_columns).index.isin(
-            anchor_rows.set_index(key_columns).index
-        )
+        selected_unitwin.set_index(key_columns).index.isin(anchor_rows.set_index(key_columns).index)
     ]
     if selected_unitwin.duplicated(key_columns).any():
-        repeated = selected_unitwin.loc[
-            selected_unitwin.duplicated(key_columns, keep=False), key_columns
-        ].astype(str).agg("/".join, axis=1)
+        repeated = (
+            selected_unitwin.loc[selected_unitwin.duplicated(key_columns, keep=False), key_columns]
+            .astype(str)
+            .agg("/".join, axis=1)
+        )
         raise DataContractError(f"{unitwin_name} has repeated unit-window key {repeated.iloc[0]!r}")
     try:
         anchor_rows = anchor_rows.merge(
@@ -620,7 +630,8 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     anchor_rows["cells"] = anchor_rows["cells"].astype(str)
     if anchor_rows["cells"].eq("").any():
         key = "/".join(
-            str(value) for value in anchor_rows.loc[anchor_rows["cells"].eq(""), key_columns].iloc[0]
+            str(value)
+            for value in anchor_rows.loc[anchor_rows["cells"].eq(""), key_columns].iloc[0]
         )
         raise DataContractError(f"{unitwin_name} has no cells for {key}")
     clades = [_clade_from_cells(value, segment=segment) for value in anchor_rows["cells"]]
@@ -630,9 +641,7 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     anchor_rows["stage"] = anchor_rows["stage_a"].astype(str)
     anchor_rows["batch"] = ["|".join(dict.fromkeys(labels)) for labels in target_labels]
     design = {
-        "anchors": anchor_rows[
-            ["unit_id", "cells", "clade", "group", "stage", "batch"]
-        ].copy(),
+        "anchors": anchor_rows[["unit_id", "cells", "clade", "group", "stage", "batch"]].copy(),
         "n_source": [len(values) for values in source_arrays],
         "n_target": [len(values) for values in target_arrays],
         "source_replicates": source_labels,
@@ -1812,9 +1821,7 @@ def run(data_root: Path) -> Path:
     descriptive_tables = [_descriptive_rows(config, segment) for segment, config in configs.items()]
     write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
     contrast_tables = [
-        _phase1_contrasts(
-            config, r0, decision_availability[segment], segment, index_table
-        )
+        _phase1_contrasts(config, r0, decision_availability[segment], segment, index_table)
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
