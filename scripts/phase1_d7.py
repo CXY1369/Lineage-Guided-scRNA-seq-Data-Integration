@@ -272,6 +272,7 @@ def _lobo_refit_draws(
         root / "timing" / "intervals_large_a.tsv",
         root / "h5ad" / "large.h5ad",
         root / "h5ad" / "cole.h5ad",
+        root / "h5ad" / "tintori.h5ad",
     )
     missing = next((path for path in required if not path.is_file()), None)
     if missing is not None:
@@ -287,6 +288,7 @@ def _lobo_refit_draws(
 
     obs_cole = read_observations(required[7])
     obs_large = read_observations(required[6])
+    obs_tintori = read_observations(required[8])
     times = timing.read_lineage_times(required[2])
     spread = pd.read_csv(required[3], sep="\t", keep_default_na=False)
     intervals_cole = pd.read_csv(required[4], sep="\t", keep_default_na=False)
@@ -300,7 +302,14 @@ def _lobo_refit_draws(
     )
     intervals_large = pd.concat([intervals_large_a, base_intervals_b], ignore_index=True)
     for window in windows:
-        row = census.check_unit_window(window, obs_cole, obs_large, intervals_cole, intervals_large)
+        row = census.check_unit_window(
+            window,
+            obs_cole,
+            obs_large,
+            intervals_cole,
+            intervals_large,
+            obs_tintori=obs_tintori,
+        )
         row.update(
             {
                 "unit_id": window.unit.unit_id,
@@ -310,13 +319,13 @@ def _lobo_refit_draws(
             }
         )
         window_rows[(str(window.unit.unit_id), str(window.stage_a))] = (window, row)
-    large_adata = anndata.read_h5ad(required[6], backed="r")
-    gene_positions = large_adata.var_names.get_indexer([str(gene) for gene in config["genes"]])
-    if (gene_positions < 0).any():
-        raise DataContractError("Large AnnData is missing Phase 1 genes")
     anchors = config["design"]["anchors"]
     result: dict[str, tuple[dict[str, object], SimulationResult]] = {}
+    large_adata = anndata.read_h5ad(required[6], backed="r")
     try:
+        gene_positions = large_adata.var_names.get_indexer([str(gene) for gene in config["genes"]])
+        if (gene_positions < 0).any():
+            raise DataContractError("Large AnnData is missing Phase 1 genes")
         for fold in folds("LOBO", anchors, segment="cl"):
             band = timing.large_time_band(
                 obs_large, times, exclude_batches=(str(fold.held_out_batch),)
@@ -378,6 +387,7 @@ def _lobo_refit_draws(
             design["source_replicates"] = [
                 config["design"]["source_replicates"][index] for index in kept_positions
             ]
+            design["n_source"] = [config["design"]["n_source"][index] for index in kept_positions]
             design["n_target"] = [len(values) for values in target_arrays]
             design["target_replicates"] = target_labels
             source_arrays = [config["source_arrays"][index] for index in kept_positions]

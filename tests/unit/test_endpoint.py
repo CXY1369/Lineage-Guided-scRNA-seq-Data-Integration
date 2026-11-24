@@ -1278,10 +1278,13 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
             "anchors": anchors,
             "source_replicates": [["s1"], ["s2"]],
             "target_replicates": [["f1"], ["f2"]],
-            "n_source": [1, 1],
+            "n_source": [2, 3],
             "n_target": [1, 1],
         },
-        "source_arrays": [np.array([[1.0]]), np.array([[2.0]])],
+        "source_arrays": [
+            np.array([[1.0], [1.1]]),
+            np.array([[2.0], [2.1], [2.2]]),
+        ],
     }
     for relative in (
         "anchors/observations_cole.tsv",
@@ -1297,6 +1300,7 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     (tmp_path / "h5ad").mkdir()
     (tmp_path / "h5ad/large.h5ad").write_text("placeholder\n", encoding="utf-8")
     (tmp_path / "h5ad/cole.h5ad").write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad/tintori.h5ad").write_text("placeholder\n", encoding="utf-8")
 
     obs = pd.DataFrame({"obs_id": ["o1", "o2"], "batch": ["b1", "b2"]})
 
@@ -1336,7 +1340,7 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     )
     monkeypatch.setattr(
         "scripts.phase1_d7.census.check_unit_window",
-        lambda window, *args: {"unit_id": window.unit.unit_id, "stage_a": window.stage_a},
+        lambda window, *args, **kwargs: {"unit_id": window.unit.unit_id, "stage_a": window.stage_a},
     )
 
     def fake_eligibility(window, _obs, _cole, intervals, rule):
@@ -1374,9 +1378,57 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     b1_design, b1_draw = result["b1"]
     assert b1_design["target_replicates"] == [["b2"]]
     assert b1_design["source_replicates"] == [["s1"]]
+    assert b1_design["n_source"] == [2]
     assert b1_design["anchors"]["unit_id"].tolist() == ["u1"]
     assert b1_design["anchors"]["batch"].tolist() == ["b2"]
     np.testing.assert_allclose(b1_draw.target_means[:, 0], [2.0])
+
+
+def test_lobo_refit_closes_large_handle_when_gene_contract_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR5-1.5/D-12: the backed Large handle closes on the early error path."""
+    for relative in (
+        "anchors/observations_cole.tsv",
+        "anchors/observations_large.tsv",
+        "ontology/sulston_cells.tsv",
+        "timing/cshaper_spread.tsv",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "timing/intervals_cole.tsv").write_text("dataset\ncole\n", encoding="utf-8")
+    (tmp_path / "timing/intervals_large_a.tsv").write_text("dataset\nlarge\n", encoding="utf-8")
+    (tmp_path / "h5ad").mkdir()
+    (tmp_path / "h5ad/large.h5ad").write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad/cole.h5ad").write_text("placeholder\n", encoding="utf-8")
+    (tmp_path / "h5ad/tintori.h5ad").write_text("placeholder\n", encoding="utf-8")
+
+    closed: list[bool] = []
+
+    class _Backed:
+        obs = pd.DataFrame()
+        var_names = pd.Index(["g1"])
+
+        def __init__(self) -> None:
+            self.file = SimpleNamespace(close=lambda: closed.append(True))
+
+    monkeypatch.setattr("scripts.phase1_d7.anndata.read_h5ad", lambda *args, **kwargs: _Backed())
+    monkeypatch.setattr("scripts.phase1_d7.anchor_module.observations", lambda frame: frame.copy())
+    monkeypatch.setattr("scripts.phase1_d7.timing.read_lineage_times", lambda _path: pd.DataFrame())
+    monkeypatch.setattr("scripts.phase1_d7.anchor_module.build_units", lambda *_args: [])
+    monkeypatch.setattr(
+        "scripts.phase1_d7.timing.large_time_band",
+        lambda *_args, **_kwargs: pd.DataFrame({"large_time": [], "l": [], "u": []}),
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.timing.member_intervals",
+        lambda *_args, **_kwargs: pd.DataFrame(),
+    )
+    config = {"genes": ["missing"], "design": {"anchors": pd.DataFrame()}}
+    with pytest.raises(DataContractError, match="missing Phase 1 genes"):
+        _lobo_refit_draws(tmp_path, config)
+    assert len(closed) == 4
 
 
 def test_clade_from_cells_uses_frozen_lineage_prefixes() -> None:
