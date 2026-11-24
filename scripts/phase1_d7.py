@@ -414,15 +414,24 @@ def _rebuild_lobo_eligibility(derived_dir: Path) -> pd.DataFrame:
     """Rebuild the frozen Cole--Large eligibility table through LOBO steps 1--5."""
     anchors_dir = derived_dir / "anchors"
     timing_dir = derived_dir / "timing"
-    obs_cole = pd.read_csv(anchors_dir / "observations_cole.tsv", sep="\t", keep_default_na=False)
-    obs_large = pd.read_csv(anchors_dir / "observations_large.tsv", sep="\t", keep_default_na=False)
-    obs_large["large_time"] = pd.to_numeric(obs_large["large_time"], errors="coerce")
-    times = timing.read_lineage_times(derived_dir / "ontology" / "sulston_cells.tsv")
-    spread = pd.read_csv(timing_dir / "cshaper_spread.tsv", sep="\t", keep_default_na=False)
-    intervals_cole = pd.read_csv(timing_dir / "intervals_cole.tsv", sep="\t", keep_default_na=False)
-    intervals_large_a = pd.read_csv(
-        timing_dir / "intervals_large_a.tsv", sep="\t", keep_default_na=False
+    required = (
+        anchors_dir / "observations_cole.tsv",
+        anchors_dir / "observations_large.tsv",
+        derived_dir / "ontology" / "sulston_cells.tsv",
+        timing_dir / "cshaper_spread.tsv",
+        timing_dir / "intervals_cole.tsv",
+        timing_dir / "intervals_large_a.tsv",
     )
+    missing = next((path for path in required if not path.is_file()), None)
+    if missing is not None:
+        raise DataContractError(f"LOBO eligibility input is missing: {missing}")
+    obs_cole = pd.read_csv(required[0], sep="\t", keep_default_na=False)
+    obs_large = pd.read_csv(required[1], sep="\t", keep_default_na=False)
+    obs_large["large_time"] = pd.to_numeric(obs_large["large_time"], errors="coerce")
+    times = timing.read_lineage_times(required[2])
+    spread = pd.read_csv(required[3], sep="\t", keep_default_na=False)
+    intervals_cole = pd.read_csv(required[4], sep="\t", keep_default_na=False)
+    intervals_large_a = pd.read_csv(required[5], sep="\t", keep_default_na=False)
     band = timing.large_time_band(obs_large, times, exclude_batches=())
     intervals_large_b = timing.member_intervals(
         obs_large, times, spread, rule="large_band", band=band
@@ -1759,7 +1768,7 @@ def run(data_root: Path) -> Path:
     d2_references = {segment: _availability_d2_q99(availability, segment) for segment in configs}
     d7_results["d2_q99"] = d7_results["segment"].map(d2_references)
     write_tsv(d7_results, output_dir / "d7_results.tsv")
-    if "cl" in configs and (data_root / "anchors" / "observations_large.tsv").is_file():
+    if "cl" in configs:
         lobo = _rebuild_lobo_eligibility(data_root)
         write_tsv(lobo, output_dir / "lobo_eligibility.tsv")
     summaries: list[dict[str, object]] = []

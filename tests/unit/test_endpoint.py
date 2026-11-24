@@ -50,6 +50,7 @@ from scripts.phase1_d7 import (
     _late_gene_rules,
     _lobo_refit,
     _lobo_refit_draws,
+    _rebuild_lobo_eligibility,
     _observed_segment,
     _phase1_contrasts,
     _score_segment,
@@ -2316,6 +2317,14 @@ def test_phase1_driver_does_not_fallback_when_lobo_inputs_are_missing(tmp_path: 
 
     with pytest.raises(DataContractError, match="LOBO refit input is missing"):
         run(tmp_path)
+
+
+def test_lobo_eligibility_rebuild_names_missing_large_observations(tmp_path: Path) -> None:
+    """FR5-1.7/R5.9-8: the eligibility step does not skip a missing input."""
+    root = _phase1_fixture_root(tmp_path)
+    (root / "anchors/observations_large.tsv").unlink()
+    with pytest.raises(DataContractError, match="observations_large.tsv"):
+        _rebuild_lobo_eligibility(root)
 
 
 def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> None:
