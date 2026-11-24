@@ -1374,6 +1374,8 @@ def _phase1_contrasts(
     index_table: pd.DataFrame,
 ) -> pd.DataFrame:
     """Compute the paired Phase 1 B-family contrasts and their intervals."""
+    if "segment" in availability.columns:
+        availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
     source = {
         unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
@@ -1887,7 +1889,9 @@ def run(data_root: Path) -> Path:
         output_dir / "v6.tsv",
     )
     primary_contrast = contrasts.loc[
-        (contrasts["segment"].astype(str).eq("cl")) & (contrasts["scheme"].astype(str).eq("LOAO"))
+        (contrasts["segment"].astype(str).eq("cl"))
+        & (contrasts["scheme"].astype(str).eq("LOAO"))
+        & (contrasts["statistic"].astype(str).eq("B1g_minus_B1"))
     ]
     if len(primary_contrast) != 1:
         raise DataContractError("Phase 3 needs one cl LOAO B1g-minus-B1 contrast")

@@ -48,6 +48,7 @@ from scripts.phase1_d7 import (
     _lobo_refit,
     _lobo_refit_draws,
     _observed_segment,
+    _phase1_contrasts,
     _score_segment,
     _v9_phase1,
     run,
@@ -635,6 +636,91 @@ def test_observed_segment_rejects_an_empty_evaluation_mask(tmp_path: Path) -> No
     frame.to_csv(path, sep="\t", index=False)
     with pytest.raises(DataContractError, match="evaluation"):
         _observed_segment(root, "cl")
+
+
+def test_phase1_contrasts_receives_only_its_segment_availability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR5-1.3/D-2/P36(a): the contrast path gets one segment's availability rows."""
+    anchors = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3"],
+            "group": ["AB", "AB", "C"],
+            "clade": ["ABal", "ABar", "C"],
+            "stage": ["15", "28", "51"],
+            "batch": ["b1", "b2", "b3"],
+        }
+    )
+    draw = SimulationResult(
+        [np.ones((1, 1))] * 3,
+        [np.ones((1, 1))] * 3,
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.zeros(1),
+        np.ones(1),
+    )
+    config = {
+        "genes": ["g1"],
+        "draw": draw,
+        "design": {
+            "anchors": anchors,
+            "source_replicates": [["s1"], ["s2"], ["s3"]],
+            "target_replicates": [["t1"], ["t2"], ["t3"]],
+            "n_source": [1, 1, 1],
+            "n_target": [1, 1, 1],
+        },
+        "source_arrays": [np.ones((1, 1))] * 3,
+        "target_arrays": [np.ones((1, 1))] * 3,
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+        "evaluation_mask": np.ones(1, dtype=bool),
+    }
+    availability = pd.DataFrame(
+        {
+            "segment": ["cl", "tc"],
+            "tau": [0.0, 0.0],
+            "kappa": [0.0, 0.0],
+            "ell0": [0.0, 0.0],
+        }
+    )
+    seen: list[pd.DataFrame] = []
+
+    def fake_run_dataset(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        seen.append(args[6])
+        return [
+            {"method": method, "scheme": kwargs["schemes"][0], "r_tilde": 1.0, "r0": 1.0}
+            for method in ("B0", "B1", "B1g")
+        ]
+
+    monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
+    monkeypatch.setattr("scripts.phase1_d7._delete_replicate", lambda *args: draw)
+    monkeypatch.setattr(
+        "scripts.phase1_d7._score_method",
+        lambda _draw, _design, _segment, _scheme, method, *_args: 2.0 if method == "B1g" else 1.0,
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.jackknife",
+        lambda *_args: SimpleNamespace(lo=0.0, hi=0.0, se=0.0),
+    )
+    monkeypatch.setattr(
+        "scripts.phase1_d7.hierarchical_bootstrap",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            lo=0.0, hi=0.0, discarded=0, n_boot=1, computed=True
+        ),
+    )
+    index_table = pd.DataFrame(
+        {"draw": [0], "source_indices": ["0|1|2"], "target_indices": ["0|1|2"]}
+    )
+    _phase1_contrasts(
+        config,
+        pd.DataFrame(),
+        availability,
+        "cl",
+        index_table,
+    )
+    assert seen and all(set(frame["segment"]) == {"cl"} for frame in seen)
 
 
 def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
