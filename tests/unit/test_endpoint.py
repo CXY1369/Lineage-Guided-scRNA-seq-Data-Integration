@@ -41,6 +41,7 @@ from lgi.powersim import SimulationResult
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
     _bootstrap_summary,
+    _decision_availability,
     _e2prime_phase1,
     _e2prime_states,
     _hab_phase1,
@@ -2213,3 +2214,35 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t").columns
     )
     assert pd.read_csv(phase1 / "phase3.tsv", sep="\t").loc[0, "primary"] == "B1"
+
+
+def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -> None:
+    """FR5-1.4/P37: the driver derives validity sufficiency without rewriting frozen data."""
+    from lgi.paths import DERIVED_DIR
+
+    frozen = pd.read_csv(
+        DERIVED_DIR / "prereg0d1" / "availability.tsv", sep="\t", keep_default_na=False
+    )
+    original = frozen.copy(deep=True)
+    derived = _decision_availability(frozen, "cl")
+    expected = (
+        pd.to_numeric(derived["validity_upper"], errors="coerce")
+        <= pd.to_numeric(derived["validity_max"], errors="coerce")
+    )
+    pd.testing.assert_series_equal(derived["sufficient"], expected, check_names=False)
+    pd.testing.assert_frame_equal(frozen, original)
+
+
+def test_phase1_availability_rejects_one_high_validity_vertex() -> None:
+    """FR5-1.4/P37: one high validity vertex is not sufficient."""
+    availability = pd.DataFrame(
+        {
+            "segment": ["cl", "cl"],
+            "validity_upper": [0.01, 0.06],
+            "validity_max": [0.05, 0.05],
+            "sufficient": [True, True],
+        }
+    )
+    derived = _decision_availability(availability, "cl")
+    assert derived["sufficient"].tolist() == [True, False]
+    assert availability["sufficient"].tolist() == [True, True]

@@ -83,6 +83,24 @@ def _read(root: Path, name: str) -> pd.DataFrame:
     return pd.read_csv(_input(root, name), sep="\t", keep_default_na=False)
 
 
+def _decision_availability(availability: pd.DataFrame, segment: str) -> pd.DataFrame:
+    """Build the Phase 1 decision lattice from the segment's validity bounds."""
+    required = {"segment", "validity_upper", "validity_max"}
+    if not required.issubset(availability.columns):
+        raise DataContractError(
+            f"availability is missing columns {sorted(required - set(availability.columns))}"
+        )
+    result = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
+    if result.empty:
+        raise DataContractError(f"availability has no rows for segment {segment!r}")
+    upper = pd.to_numeric(result["validity_upper"], errors="coerce")
+    maximum = pd.to_numeric(result["validity_max"], errors="coerce")
+    if not np.isfinite(upper.to_numpy(float)).all() or not np.isfinite(maximum.to_numpy(float)).all():
+        raise DataContractError(f"availability validity bounds are not finite for {segment!r}")
+    result["sufficient"] = upper <= maximum
+    return result
+
+
 def _flag(values: pd.Series) -> pd.Series:
     """Normalize serialized booleans from a TSV."""
 
@@ -1696,12 +1714,17 @@ def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
     availability = _read(data_root, "availability.tsv")
+    decision_availability = {
+        segment: _decision_availability(availability, segment) for segment in ("cl", "tc")
+    }
     configs: dict[str, dict[str, object]] = {}
     records: list[dict[str, object]] = []
     for segment in ("cl", "tc"):
         config = _observed_segment(data_root, segment)
         configs[segment] = config
-        records.extend(_score_segment(data_root, config, r0, availability, segment))
+        records.extend(
+            _score_segment(data_root, config, r0, decision_availability[segment], segment)
+        )
     if not records:
         raise DataContractError("Phase 1 found no segment data")
     output_dir = data_root / "phase1"
@@ -1741,14 +1764,22 @@ def run(data_root: Path) -> Path:
         output_dir / "bootstrap_index_matrix.tsv",
     )
     bootstrap_tables = [
-        _bootstrap_summary(config, r0, availability, segment, index_table=index_table)
+        _bootstrap_summary(
+            config,
+            r0,
+            decision_availability[segment],
+            segment,
+            index_table=index_table,
+        )
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
     descriptive_tables = [_descriptive_rows(config, segment) for segment, config in configs.items()]
     write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
     contrast_tables = [
-        _phase1_contrasts(config, r0, availability, segment, index_table)
+        _phase1_contrasts(
+            config, r0, decision_availability[segment], segment, index_table
+        )
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
