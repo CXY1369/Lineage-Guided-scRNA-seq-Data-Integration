@@ -43,12 +43,14 @@ fit_b1 = importlib.import_module("lgi.b1").fit_b1
 predict_b1 = importlib.import_module("lgi.b1").predict_b1
 _endpoint = importlib.import_module("lgi.endpoint")
 _clade_from_cells = _endpoint._clade_from_cells
+BootstrapDiscard = _endpoint.BootstrapDiscard
 _r0_lattice = _endpoint._r0_lattice
 decision_cell = _endpoint.decision_cell
 e2prime = _endpoint.e2prime
 folds = _endpoint.folds
 hierarchical_bootstrap = _endpoint.hierarchical_bootstrap
-DataContractError = importlib.import_module("lgi.errors").DataContractError
+_errors = importlib.import_module("lgi.errors")
+DataContractError = _errors.DataContractError
 DERIVED_DIR = importlib.import_module("lgi.paths").DERIVED_DIR
 _powersim = importlib.import_module("lgi.powersim")
 PREREG_SEED = _powersim.PREREG_SEED
@@ -1206,8 +1208,11 @@ def _fixed_bootstrap_values(
     """Score B1 and B1g on labelled draws with the full-data R0 values."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
     kept_units = [unit for unit in units if unit in source_draw and unit in target_draw]
-    if len(kept_units) < 4:
-        raise DataContractError("bootstrap left fewer than four paired LOAO windows")
+    kept_units, discard = _endpoint._bootstrap_resample_status(
+        "LOAO", data["design"]["anchors"], source_draw, target_draw, segment=segment
+    )
+    if discard:
+        raise BootstrapDiscard("bootstrap left fewer than four paired LOAO windows")
     kept_indices = [units.index(unit) for unit in kept_units]
     source_arrays = [source_draw[unit][1] for unit in kept_units]
     target_arrays = [target_draw[unit][1] for unit in kept_units]
@@ -1243,7 +1248,7 @@ def _fixed_bootstrap_values(
             fixed_r0[method],
         )
         if not np.isfinite(value):
-            raise DataContractError(f"bootstrap {method} statistic is unavailable")
+            raise BootstrapDiscard(f"bootstrap {method} statistic has no tested term")
         values[method] = float(value)
     return values
 

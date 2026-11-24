@@ -18,6 +18,7 @@ from lgi import pseudobulk
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
+    BootstrapDiscard,
     _clade_from_cells,
     _r0_lattice,
     category,
@@ -31,6 +32,7 @@ from lgi.endpoint import (
     phase3_choice,
     r0_inverse,
     r_raw,
+    _bootstrap_resample_status,
     v6_alignment,
     v6_positions,
     v9,
@@ -69,13 +71,13 @@ def _phase1_fixture_root(root: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
 
     genes = ["g1", "g2", "late"]
-    cl_cells = ["ABal", "ABar", "ABala|ABalp|ABara|ABarp", "C", "MS"]
+    cl_cells = ["ABal|ABar", "ABala|ABalp|ABara|ABarp", "C", "E", "MS"]
     cl_unit_ids = {
-        "ABal": "U0001",
-        "ABar": "U0002",
-        "ABala|ABalp|ABara|ABarp": "U0037",
-        "C": "U0264",
-        "MS": "U0286",
+        "ABal|ABar": "U0002",
+        "ABala|ABalp|ABara|ABarp": "U0001",
+        "C": "U0003",
+        "E": "U0004",
+        "MS": "U0006",
     }
     tc_units = [
         ("U0097", "P0", "1-cell", "1"),
@@ -236,8 +238,11 @@ def _phase1_fixture_root(root: Path) -> Path:
         for replicate in range(2):
             cole_specs.append((f"cl_{cell}_{replicate}", cell, "15", f"cl_{cell}_{replicate}"))
     for cell in ("ABal", "ABar"):
-        for replicate in range(2):
-            cole_specs.append((f"br_{cell}_{replicate}", cell, "28", f"br_{cell}_{replicate}"))
+        for stage in ("15", "28"):
+            for replicate in range(2):
+                cole_specs.append(
+                    (f"br_{cell}_{stage}_{replicate}", cell, stage, f"br_{cell}_{stage}_{replicate}")
+                )
     for unit_id, cell, stage_a, stage_b in tc_units:
         for replicate in range(2):
             cole_specs.append((f"tc_{cell}_{replicate}", cell, stage_b, f"tc_{cell}_{replicate}"))
@@ -256,7 +261,7 @@ def _phase1_fixture_root(root: Path) -> Path:
 
     large_specs: list[tuple[str, str, str, str]] = []
     for cell in cl_cells:
-        for replicate in range(30):
+        for replicate in sorted(range(30), key=str):
             large_specs.append((f"large_{cell}_{replicate}", cell, "15", f"b{replicate % 2 + 1}"))
 
     def categorical(values: list[object]) -> pd.Series:
@@ -500,11 +505,11 @@ def _phase1_fixture_root(root: Path) -> Path:
         cl_unitwin.append(unitwin_row(unit_id, cell, "15", "", complete_a=complete))
     cl_unitwin.append(
         unitwin_row(
-            cl_unit_ids["ABal"],
-            "ABar",
+            cl_unit_ids["ABal|ABar"],
+            "ABal|ABar",
             "28",
             "",
-            complete_a="br_ABal_0;br_ABal_1",
+            complete_a="br_ABal_0;br_ABar_0",
         )
     )
     pd.DataFrame(cl_unitwin).to_csv(census / "unitwin_cole_large.tsv", sep="\t", index=False)
@@ -562,7 +567,10 @@ def _phase1_fixture_root(root: Path) -> Path:
         for row in rows:
             metadata, values = pseudobulk.replicate_pseudobulks(row, side, obs, adata, eligibility=eligibility)
             for index, meta in metadata.iterrows():
-                record = {"unit_id": row["unit_id"], "replicate": meta["replicate"]}
+                record = {
+                    "unit_id": row["unit_id"],
+                    "replicate": str(meta["replicate"]).replace("|", "_"),
+                }
                 record.update(dict(zip(genes, values[index], strict=True)))
                 records.append(record)
         return pd.DataFrame(records, columns=["unit_id", "replicate", *genes])
@@ -593,7 +601,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     availability_rows = []
     for segment in ("cl", "tc"):
         for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
-            availability_rows.append({"segment": segment, "tau": tau, "kappa": kappa, "ell0": ell0, "sufficient": segment == "cl", "adverse_valid": True, "validity_upper": 0.0, "power_lower": 1.0, "power_min": 0.8, "validity_max": 0.05, "adverse_upper": 0.0, "d2_q99": 1.0})
+            availability_rows.append({"segment": segment, "tau": tau, "kappa": kappa, "ell0": ell0, "sufficient": segment == "cl", "adverse_valid": True, "validity_upper": 0.0 if segment == "cl" else 0.06, "power_lower": 1.0, "power_min": 0.8, "validity_max": 0.05, "adverse_upper": 0.0, "d2_q99": 1.0})
     pd.DataFrame(availability_rows).to_csv(prereg / "availability.tsv", sep="\t", index=False)
     pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(prereg / "e2prime_r0.tsv", sep="\t", index=False)
     return root
@@ -606,9 +614,10 @@ def test_observed_segment_loads_cells_and_resolves_repeated_unit_ids_by_stage(
     root = _phase1_fixture_root(tmp_path)
     config = _observed_segment(root, "cl")
     anchors = config["design"]["anchors"].set_index("unit_id")
-    assert anchors.loc["U0001", "cells"] == "ABal"
-    assert anchors.loc["U0001", "clade"] == "ABal"
-    assert anchors.loc["U0037", "clade"] == "ABal|ABar"
+    assert anchors.loc["U0001", "cells"] == "ABala|ABalp|ABara|ABarp"
+    assert anchors.loc["U0001", "clade"] == "ABal|ABar"
+    assert anchors.loc["U0002", "cells"] == "ABal|ABar"
+    assert anchors.loc["U0002", "clade"] == "ABal|ABar"
 
     tc = _observed_segment(root, "tc")["design"]["anchors"].set_index("unit_id")
     assert tc.loc["U0022", "cells"] == "ABal|ABar"
@@ -1792,7 +1801,7 @@ def test_hierarchical_bootstrap_resamples_shared_labels_and_discards_empty_windo
         """Discard a resample that emptied the third window."""
         del target_draw
         if "u3" not in source_draw:
-            raise DataContractError("u3 was emptied")
+            raise BootstrapDiscard("u3 was emptied")
         return 1.0
 
     dropped = hierarchical_bootstrap(
@@ -1895,14 +1904,151 @@ def test_hierarchical_bootstrap_keeps_four_paired_windows_after_one_drop() -> No
     assert result.values.size == 1
 
 
+def test_bootstrap_resample_status_applies_scheme_training_rules() -> None:
+    """D13: LOCO uses three training windows and LOAO keeps four paired windows."""
+    three = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3"],
+            "clade": ["ABal", "ABar", "C"],
+        }
+    )
+    source = {unit: {"s": np.ones((1, 1))} for unit in three["unit_id"]}
+    target = {unit: {"t": np.ones((1, 1))} for unit in three["unit_id"]}
+    kept, discard = _bootstrap_resample_status("LOCO", three, source, target, segment="cl")
+    assert kept == ["u1", "u2", "u3"]
+    assert discard
+
+    four = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3", "u4"],
+            "clade": ["ABal", "ABar", "C", "MS"],
+        }
+    )
+    source = {unit: {"s": np.ones((1, 1))} for unit in four["unit_id"]}
+    target = {unit: {"t": np.ones((1, 1))} for unit in four["unit_id"]}
+    kept, discard = _bootstrap_resample_status("LOCO", four, source, target, segment="cl")
+    assert kept == ["u1", "u2", "u3", "u4"]
+    assert not discard
+    kept, discard = _bootstrap_resample_status("LOAO", three, source, target, segment="cl")
+    assert kept == ["u1", "u2", "u3"]
+    assert discard
+
+
+def test_phase1_contrasts_uses_shared_discard_signal_for_short_loco_draw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D13: a LOCO draw whose folds train on two windows is explicitly discarded."""
+    units = ["u1", "u2", "u3", "u4"]
+    arrays = [np.ones((2, 1)) for _ in units]
+    config = {
+        "genes": ["g1"],
+        "draw": SimulationResult(
+            arrays,
+            arrays,
+            np.ones((4, 1)),
+            np.ones((4, 1)),
+            np.ones((4, 1)),
+            np.zeros(1),
+            np.ones(1),
+        ),
+        "source_arrays": arrays,
+        "target_arrays": arrays,
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
+        "estimation_mask": np.ones(1, dtype=bool),
+        "evaluation_mask": np.ones(1, dtype=bool),
+        "design": {
+            "anchors": pd.DataFrame(
+                {"unit_id": units, "clade": ["ABal", "ABar", "C", "MS"]}
+            ),
+            "source_replicates": [["s1", "s2"]] * 4,
+            "target_replicates": [["t1", "t2"]] * 4,
+            "n_source": [2] * 4,
+            "n_target": [2] * 4,
+        },
+    }
+
+    def fake_run_dataset(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        del args, kwargs
+        return [
+            {"method": method, "r_tilde": 1.0, "r0": 1.0}
+            for method in ("B0", "B1", "B1g")
+        ]
+
+    monkeypatch.setattr("scripts.phase1_d7._run_dataset", fake_run_dataset)
+    monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
+
+    def fake_bootstrap(source, target, statistic, **kwargs):
+        del source, target
+        if kwargs["min_train_windows"] == 4:
+            return SimpleNamespace(lo=0.0, hi=0.0, discarded=0, n_boot=1, computed=True)
+        short = {unit: (["s1"], np.ones((1, 1))) for unit in units[:3]}
+        with pytest.raises(BootstrapDiscard, match="training"):
+            statistic(short, short)
+        return SimpleNamespace(lo=0.0, hi=0.0, discarded=1, n_boot=1, computed=True)
+
+    monkeypatch.setattr("scripts.phase1_d7.hierarchical_bootstrap", fake_bootstrap)
+    result = _phase1_contrasts(
+        config,
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "cl",
+        pd.DataFrame({"draw": [], "source_indices": [], "target_indices": []}),
+    )
+    assert not result.empty
+
+
+def test_bootstrap_no_test_term_is_discarded_but_contract_breach_propagates() -> None:
+    """D14: NaN means no tested term; a nonpositive tested variance is a breach."""
+    source = {f"u{i}": {f"s{i}": np.ones((1, 1))} for i in range(4)}
+    target = {f"u{i}": {f"t{i}": np.ones((1, 1))} for i in range(4)}
+    no_term = hierarchical_bootstrap(
+        source,
+        target,
+        lambda left, right: float("nan"),
+        rng=np.random.default_rng(8),
+        n_boot=1,
+        min_train_windows=1,
+    )
+    assert no_term.discarded == 1 and not no_term.computed
+
+    def contract_breach(left, right):
+        del left, right
+        raise DataContractError("sum V is non-positive")
+
+    with pytest.raises(DataContractError, match="sum V"):
+        hierarchical_bootstrap(
+            source,
+            target,
+            contract_breach,
+            rng=np.random.default_rng(8),
+            n_boot=1,
+            min_train_windows=1,
+        )
+
+    def unrelated_failure(left, right):
+        del left, right
+        raise RuntimeError("unrelated failure")
+
+    with pytest.raises(RuntimeError, match="unrelated"):
+        hierarchical_bootstrap(
+            source,
+            target,
+            unrelated_failure,
+            rng=np.random.default_rng(8),
+            n_boot=1,
+            min_train_windows=1,
+        )
+
+
 def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """P36(k)/M79: Phase 1 keeps a draw after one window is emptied."""
     units = ["u1", "u2", "u3", "u4", "u5"]
     arrays = [np.array([[1.0], [2.0]]) for _ in units]
-    labels = [["s0", "s1"], ["s0", "s1"], ["s0", "s1"], ["s2", "s2"], ["s3", "s3"]]
-    target_labels = [["t0", "t1"], ["t0", "t1"], ["t0", "t1"], ["t2", "t2"], ["t3", "t3"]]
+    labels = [["s0", "s1"], ["s0", "s1"], ["s0", "s1"], ["s2", "s3"], ["s3", "s2"]]
+    target_labels = [["t0", "t1"], ["t0", "t1"], ["t0", "t1"], ["t2", "t3"], ["t3", "t2"]]
     draw = SimulationResult(
         arrays,
         arrays,
@@ -1989,7 +2135,7 @@ def test_bootstrap_reports_not_computed_when_discard_share_is_too_large() -> Non
         nonlocal calls
         calls += 1
         if calls > 1:
-            raise DataContractError("deliberate discard")
+            raise BootstrapDiscard("deliberate discard")
         return float(left["u1"][1].mean() - right["u1"][1].mean())
 
     partial = hierarchical_bootstrap(
@@ -2043,9 +2189,9 @@ def test_bootstrap_discard_is_scoped_to_scheme_and_statistic() -> None:
         """Require all three Cole embryos used by the tc LOCO test window."""
         del left
         if "U0022" not in right:
-            raise DataContractError("tc LOCO test window lost a Cole embryo")
+            raise BootstrapDiscard("tc LOCO test window lost a Cole embryo")
         if set(right["U0022"][1][:, 0]) != {0.0, 1.0, 2.0}:
-            raise DataContractError("tc LOCO test window lost a Cole embryo")
+            raise BootstrapDiscard("tc LOCO test window lost a Cole embryo")
         return float(right["U0022"][1].mean())
 
     def stage_statistic(
@@ -2164,71 +2310,8 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
 
 def test_phase1_driver_does_not_fallback_when_lobo_inputs_are_missing(tmp_path: Path) -> None:
     """P13/R5.9-8: the Phase 1 driver names missing LOBO inputs instead of substituting."""
-    pd.DataFrame(
-        {
-            "segment": ["cl"],
-            "unit_id": ["u1"],
-            "stage_a": ["15"],
-            "cells": ["ABalapa"],
-            "in_cl_candidate": ["true"],
-            "in_tc_primary": ["false"],
-        }
-    ).to_csv(tmp_path / "anchor_sets.tsv", sep="\t", index=False)
-    pd.DataFrame(
-        {
-            "wbgene": ["g1"],
-            "in_cl": ["true"],
-            "group_cl": ["estimation"],
-            "late_tc": ["false"],
-        }
-    ).to_csv(tmp_path / "gene_groups.tsv", sep="\t", index=False)
-    pd.DataFrame(
-        {
-            "unit_id": ["u1", "u1"],
-            "replicate": ["r1", "r2"],
-            "g1": [1.0, 1.0],
-        }
-    ).to_csv(tmp_path / "pseudobulk_cl_cole.tsv", sep="\t", index=False)
-    pd.DataFrame(
-        {
-            "unit_id": ["u1", "u1"],
-            "replicate": ["b1", "b2"],
-            "g1": [1.0, 1.0],
-        }
-    ).to_csv(tmp_path / "pseudobulk_cl_large.tsv", sep="\t", index=False)
-    pd.DataFrame(
-        [
-            {
-                "segment": segment,
-                "dataset": dataset,
-                "anchor_set": "candidate",
-                "wbgene": "g1",
-                "sigma": 1.0,
-            }
-            for dataset in ("cole", "large")
-            for segment in ("cl",)
-        ]
-    ).to_csv(tmp_path / "noise_ceiling.tsv", sep="\t", index=False)
-    pd.DataFrame(
-        [
-            {
-                "method": method,
-                "segment": "cl",
-                "scheme": scheme,
-                "anchor_set": "candidate",
-                "tau_sim": 0.0,
-                "kappa_sim": 0.0,
-                "ell0": 0.0,
-                "r0": 1.0,
-            }
-            for method in ("B0", "B1", "B1g")
-            for scheme in ("LOAO", "LOCO", "LOBO", "stage")
-        ]
-    ).to_csv(tmp_path / "r0.tsv", sep="\t", index=False)
-    pd.DataFrame([{"segment": "cl", "tau": 0.0, "kappa": 0.0, "ell0": 0.0, "d2_q99": 1.0}]).to_csv(
-        tmp_path / "availability.tsv", sep="\t", index=False
-    )
-
+    _phase1_fixture_root(tmp_path)
+    (tmp_path / "anchors/observations_large.tsv").unlink()
     from scripts.phase1_d7 import run
 
     with pytest.raises(DataContractError, match="LOBO refit input is missing"):
@@ -2249,6 +2332,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "contrasts.tsv",
         "v9.tsv",
         "late_gene_rules.tsv",
+        "lobo_eligibility.tsv",
         "e2prime.tsv",
         "h_ab.tsv",
         "v6.tsv",
@@ -2256,16 +2340,42 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "phase1_summary.tsv",
     }
     assert expected == {path.name for path in phase1.glob("*.tsv")}
-    assert {"method", "scheme", "r_tilde", "category"}.issubset(
-        pd.read_csv(phase1 / "d7_results.tsv", sep="\t").columns
+    schemas = {
+        "d7_results.tsv": (27, ["method", "segment", "scheme", "r_raw", "r_tilde", "r0", "p_star", "out_of_range", "no_p", "d2", "category", "reason", "sufficient", "clearly_insufficient", "adverse_valid", "jackknife_lo", "jackknife_hi", "jackknife_se", "sum_d2", "sum_v", "fold", "n_batches_not_computed", "d2_q99"]),
+        "d7_summary.tsv": (21, ["segment", "method", "scheme", "n_folds", "mean_r_tilde", "n_no_p", "category"]),
+        "bootstrap_index_matrix.tsv": (4000, ["segment", "draw", "source_indices", "target_indices"]),
+        "bootstrap.tsv": (2, ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"]),
+        "descriptives.tsv": (102, ["segment", "method", "scheme", "fold", "stratum", "rho", "slope", "mad_d", "n_terms", "n_genes", "single_target"]),
+        "contrasts.tsv": (8, ["segment", "scheme", "statistic", "estimate", "jackknife_lo", "jackknife_hi", "jackknife_se", "bootstrap_lo", "bootstrap_hi", "bootstrap_discarded", "bootstrap_n", "bootstrap_computed", "gene_count"]),
+        "v9.tsv": (20, ["segment", "embryo", "v9_e", "v9", "median", "passes", "gene_count"]),
+        "late_gene_rules.tsv": (1, ["wbgene", "stratum", "flag", "excluded", "gene_count", "decile", "level", "gamma_bar", "ell_bar", "borrowed_value"]),
+        "e2prime.tsv": (2, ["segment", "r_e2prime", "status", "r0", "r_tilde", "jackknife_se", "jackknife_lo", "jackknife_hi", "category"]),
+        "h_ab.tsv": (3, ["segment", "lambda_hat", "status", "unit_id", "jackknife_lo", "jackknife_hi", "jackknife_se", "nearer", "top_contributors", "maternal_genes", "zygotic_genes"]),
+        "v6.tsv": (2, ["segment", "method", "group", "gene", "peak_axis", "group_positions", "alignment_to_b0", "status"]),
+        "phase3.tsv": (1, ["primary", "benchmark", "z_m", "contrast_b1g_minus_b1"]),
+        "phase1_summary.tsv": (27, ["method", "segment", "scheme", "r_raw", "r_tilde", "r0", "p_star", "out_of_range", "no_p", "d2", "category", "reason", "sufficient", "clearly_insufficient", "adverse_valid", "jackknife_lo", "jackknife_hi", "jackknife_se", "sum_d2", "sum_v", "fold", "n_batches_not_computed", "d2_q99"]),
+        "lobo_eligibility.tsv": (300, ["unit_id", "stage_a", "obs_id", "batch", "large_time", "label_set", "eligible_a", "eligible_b", "reason_b", "failing_cells_b", "band_l", "band_u"]),
+    }
+    for name, (n_rows, columns) in schemas.items():
+        frame = pd.read_csv(phase1 / name, sep="\t", keep_default_na=False)
+        assert frame.shape == (n_rows, len(columns))
+        assert frame.columns.tolist() == columns
+
+    cl_decision = _decision_availability(pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "cl")
+    tc_decision = _decision_availability(pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "tc")
+    assert cl_decision["sufficient"].all() and not tc_decision["sufficient"].any()
+    d7 = pd.read_csv(phase1 / "d7_results.tsv", sep="\t", keep_default_na=False)
+    pooled_b1 = d7.loc[(d7["method"] == "B1") & (d7["scheme"] == "LOBO") & (d7["fold"] == "pooled")].iloc[0]
+    assert float(pooled_b1["r_tilde"]) == pytest.approx(
+        float(pooled_b1["sum_d2"]) / float(pooled_b1["sum_v"])
     )
-    assert {"method", "scheme", "mean_r_tilde"}.issubset(
-        pd.read_csv(phase1 / "d7_summary.tsv", sep="\t").columns
-    )
-    assert {"segment", "draw", "source_indices", "target_indices"}.issubset(
-        pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t").columns
-    )
+    assert set(d7.loc[d7["scheme"] == "LOBO", "fold"]) == {"b1", "b2", "pooled"}
     assert pd.read_csv(phase1 / "phase3.tsv", sep="\t").loc[0, "primary"] == "B1"
+    matrix = pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t", keep_default_na=False)
+    assert matrix.iloc[0].to_dict() == {"segment": "cl", "draw": 0, "source_indices": "1|0|8|8|4|6|6|1|5|0", "target_indices": "1|1"}
+    bootstrap = pd.read_csv(phase1 / "bootstrap.tsv", sep="\t", keep_default_na=False)
+    cl_bootstrap = bootstrap.loc[bootstrap["segment"] == "cl"].iloc[0]
+    assert int(cl_bootstrap["discarded"]) == 117 and bool(cl_bootstrap["computed"])
 
 
 def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -> None:

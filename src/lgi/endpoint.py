@@ -37,6 +37,10 @@ LOOKUP_STEP = (0.1, 0.05, 0.1)
 RANGE_SD = 2.0
 
 
+class BootstrapDiscard(Exception):
+    """A bootstrap draw is discarded for one of the two documented reasons."""
+
+
 @dataclass(frozen=True)
 class Fold:
     """Describe one deterministic training/test split."""
@@ -850,7 +854,7 @@ def _labelled_bootstrap(
             continue
         try:
             result = float(statistic(resampled["source"], resampled["target"]))
-        except (DataContractError, ValueError, FloatingPointError):
+        except BootstrapDiscard:
             discarded += 1
             continue
         if not np.isfinite(result):
@@ -869,6 +873,34 @@ def _labelled_bootstrap(
         n_boot,
         True,
     )
+
+
+def _bootstrap_resample_status(
+    scheme: str,
+    anchors: pd.DataFrame | Sequence[Mapping[str, Any]],
+    source_draw: Mapping[str, object],
+    target_draw: Mapping[str, object],
+    *,
+    segment: str,
+) -> tuple[list[str], bool]:
+    """Return paired windows and whether a scheme must discard this resample."""
+    frame = _anchor_frame(anchors)
+    source_units = {str(unit) for unit in source_draw}
+    target_units = {str(unit) for unit in target_draw}
+    paired = [
+        str(unit)
+        for unit in frame["unit_id"]
+        if str(unit) in source_units and str(unit) in target_units
+    ]
+    normalized = scheme.lower().replace("leave_one_", "").replace("_", "")
+    if normalized in {"loao", "anchor", "anchorout"}:
+        return paired, len(paired) < 4
+    scheme_folds = folds(
+        scheme,
+        frame.loc[frame["unit_id"].isin(paired)].reset_index(drop=True),
+        segment=segment,
+    )
+    return paired, any(len(fold.train) < 3 for fold in scheme_folds)
 
 
 def hierarchical_bootstrap(

@@ -36,6 +36,8 @@ from lgi.b1 import (
     predict_b1g,
 )
 from lgi.endpoint import (
+    BootstrapDiscard,
+    _bootstrap_resample_status,
     Z_CI,
     _clade_from_cells,
     category,
@@ -788,9 +790,11 @@ def _bootstrap_summary(
         source_draw: dict[str, tuple[list[str], np.ndarray]],
         target_draw: dict[str, tuple[list[str], np.ndarray]],
     ) -> float:
-        paired_units = [unit for unit in units if unit in source_draw and unit in target_draw]
-        if len(paired_units) < 4:
-            raise DataContractError("bootstrap left fewer than four paired LOAO windows")
+        paired_units, discard = _bootstrap_resample_status(
+            "LOAO", config["design"]["anchors"], source_draw, target_draw, segment=segment
+        )
+        if discard:
+            raise BootstrapDiscard("bootstrap left fewer than four paired LOAO windows")
         design = dict(config["design"])
         positions = [units.index(unit) for unit in paired_units]
         source_arrays = [source_draw[unit][1] for unit in paired_units]
@@ -821,7 +825,7 @@ def _bootstrap_summary(
             full_r0,
         )
         if not np.isfinite(value):
-            raise DataContractError("bootstrap B1 statistic is unavailable")
+            raise BootstrapDiscard("bootstrap B1 statistic has no tested term")
         return float(value)
 
     result = hierarchical_bootstrap(
@@ -1491,9 +1495,15 @@ def _phase1_contrasts(
             current_r0: dict[str, float] = fixed_r0,
         ) -> float:
             """Score the paired B1g-minus-B1 bootstrap contrast."""
-            paired = [unit for unit in units if unit in source_draw and unit in target_draw]
-            if len(paired) < (4 if current_scheme == "LOAO" else 3):
-                raise DataContractError("bootstrap contrast has too few paired windows")
+            paired, discard = _bootstrap_resample_status(
+                current_scheme,
+                config["design"]["anchors"],
+                source_draw,
+                target_draw,
+                segment=segment,
+            )
+            if discard:
+                raise BootstrapDiscard("bootstrap contrast has too few training windows")
             positions = [units.index(unit) for unit in paired]
             design = dict(config["design"])
             design["anchors"] = design["anchors"].iloc[positions].reset_index(drop=True)
@@ -1526,7 +1536,10 @@ def _phase1_contrasts(
                 )
                 for method in ("B1", "B1g")
             }
-            return float(values["B1g"] - values["B1"])
+            contrast_value = float(values["B1g"] - values["B1"])
+            if not np.isfinite(contrast_value):
+                raise BootstrapDiscard("bootstrap contrast has no tested term")
+            return contrast_value
 
         bootstrap = hierarchical_bootstrap(
             source,
@@ -1563,7 +1576,10 @@ def _phase1_contrasts(
                 "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
             }
         )
-    return pd.DataFrame(rows)
+    result = pd.DataFrame(rows)
+    if "bootstrap_computed" in result:
+        result["bootstrap_computed"] = result["bootstrap_computed"].astype("boolean")
+    return result
 
 
 def _late_gene_rules(
