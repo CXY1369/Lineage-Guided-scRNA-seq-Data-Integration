@@ -136,7 +136,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
     kappa = float(task.get("kappa", 0.0))
     ell0 = float(task.get("ell0", 0.0))
     eta = np.zeros_like(data["mu"])
-    if component == "reported":
+    if component == "reported" and float(task.get("c", 0.0)):
         variance = (
             data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
         )
@@ -1207,7 +1207,6 @@ def _fixed_bootstrap_values(
 ) -> dict[str, float]:
     """Score B1 and B1g on labelled draws with the full-data R0 values."""
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
-    kept_units = [unit for unit in units if unit in source_draw and unit in target_draw]
     kept_units, discard = _endpoint._bootstrap_resample_status(
         "LOAO", data["design"]["anchors"], source_draw, target_draw, segment=segment
     )
@@ -1962,12 +1961,16 @@ def _reported_records(
         rng = np.random.default_rng(
             [4, 0 if segment == "cl" else 1, scenario_index, dataset_index, PREREG_SEED]
         )
-        if scenario.startswith("reported_group"):
-            group_noise = {group: rng.normal(0.0, np.sqrt(variance[0])) for group in unique_groups}
-            xi = np.asarray([group_noise[group] for group in groups])
-        else:
-            xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
-        eta = c * xi
+        eta = np.zeros_like(data["mu"])
+        if c != 0:
+            if scenario.startswith("reported_group"):
+                group_noise = {
+                    group: rng.normal(0.0, np.sqrt(variance[0])) for group in unique_groups
+                }
+                xi = np.asarray([group_noise[group] for group in groups])
+            else:
+                xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
+            eta = c * xi
         draw = simulate(
             data["design"],
             data["mu"],

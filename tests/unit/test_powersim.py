@@ -850,8 +850,9 @@ def test_parallel_workers_are_deterministic_reusable_and_index_ordered(tmp_path)
     assert _aggregate_indexed_records(reversed_records) == ordered_total / 4.0
 
 
-def test_each_component_matches_one_worker_on_a_reduced_configuration() -> None:
+def test_each_component_matches_one_worker_on_a_reduced_configuration(monkeypatch) -> None:
     """P17b(iv)/M69: streams 1--6 use the same indexed serial and worker draws."""
+    import scripts.prereg0d1 as prereg
 
     def component_data(genes: list[str], *, anchor_set: str) -> dict[str, object]:
         anchors = pd.DataFrame(
@@ -892,46 +893,47 @@ def test_each_component_matches_one_worker_on_a_reduced_configuration() -> None:
     points = ((0.0, 0.0, 0.0),)
     availability = _probe_availability()
     serial_r0 = _r0_grid_component(
-        cl, "cl", grid_points=points, n_datasets=5, anchor_set="candidate"
+        cl, "cl", grid_points=points, n_datasets=2, anchor_set="candidate"
     )
     worker_r0 = _parallel_r0_grid_component(
         cl,
         "cl",
         grid_points=points,
-        n_datasets=5,
+        n_datasets=2,
         workers=1,
         anchor_set="candidate",
     )
     pd.testing.assert_frame_equal(serial_r0, worker_r0)
 
+    decision_points = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
     serial_decision = _decision_component(
         cl,
         "cl",
         serial_r0,
         availability,
         pd.DataFrame(),
-        points,
+        decision_points,
         scenario="null",
-        n_datasets=1,
+        n_datasets=2,
     )
     worker_decision = _parallel_decision_component(
         cl,
         "cl",
         serial_r0,
         availability,
-        decision_points=points,
+        decision_points=decision_points,
         scenario="null",
-        n_datasets=1,
+        n_datasets=2,
         workers=1,
     )
     pd.testing.assert_frame_equal(serial_decision, worker_decision)
 
     serial_margin = _evaluate_margin(
         0.5,
-        [0],
+        [0, 1],
         component=cl,
         segment="cl",
-        point_index=0,
+        point_index=1,
         tau=0.0,
         kappa=0.0,
         ell0=0.0,
@@ -939,10 +941,10 @@ def test_each_component_matches_one_worker_on_a_reduced_configuration() -> None:
     )
     worker_margin = _parallel_margin_evaluate(
         0.5,
-        [0],
+        [0, 1],
         component=cl,
         segment="cl",
-        point_index=0,
+        point_index=1,
         tau=0.0,
         kappa=0.0,
         ell0=0.0,
@@ -955,24 +957,30 @@ def test_each_component_matches_one_worker_on_a_reduced_configuration() -> None:
     else:
         assert worker_margin[0] == pytest.approx(serial_margin[0])
 
-    serial_reported = _reported_component(cl, "cl", serial_r0, availability, n_datasets=1)
+    serial_reported = _reported_component(cl, "cl", serial_r0, availability, n_datasets=2)
     worker_reported = _parallel_reported_component(
-        cl, "cl", serial_r0, availability, n_datasets=1, workers=1
+        cl, "cl", serial_r0, availability, n_datasets=2, workers=1
     )
     pd.testing.assert_frame_equal(serial_reported, worker_reported)
 
     serial_bootstrap = _bootstrap_null_component(
-        cl, "cl", serial_r0, availability, n_datasets=1, n_boot_sim=1
+        cl, "cl", serial_r0, availability, n_datasets=2, n_boot_sim=2
     )
     worker_bootstrap = _parallel_bootstrap_null_component(
-        cl, "cl", serial_r0, availability, n_datasets=1, n_boot_sim=1, workers=1
+        cl, "cl", serial_r0, availability, n_datasets=2, n_boot_sim=2, workers=1
     )
     pd.testing.assert_frame_equal(serial_bootstrap, worker_bootstrap)
 
     tc_genes = ["WBGene00000001", "WBGene00000004"]
     tc = component_data(tc_genes, anchor_set="primary")
-    serial_e2prime = _e2prime_component(tc, n_datasets=1)
-    worker_e2prime = _parallel_e2prime_component(tc, n_datasets=1, workers=1)
+    states = {
+        "cole15": np.asarray([[1.0, 2.0], [2.0, 3.0], [3.0, 4.0]]),
+        "cole28": np.asarray([[2.0, 3.0], [3.0, 4.0], [4.0, 5.0], [5.0, 6.0]]),
+        "tintori": np.asarray([[1.5, 2.5], [2.5, 3.5], [3.5, 4.5], [4.5, 5.5]]),
+    }
+    monkeypatch.setattr(prereg, "_read_e2prime_unit", lambda _genes: states)
+    serial_e2prime = _e2prime_component(tc, n_datasets=2)
+    worker_e2prime = _parallel_e2prime_component(tc, n_datasets=2, workers=1)
     assert worker_e2prime == pytest.approx(serial_e2prime)
 
 
