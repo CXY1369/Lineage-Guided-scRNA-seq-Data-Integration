@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import warnings
 from itertools import product
 from pathlib import Path
@@ -39,7 +40,7 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from lgi.powersim import SimulationResult
+from lgi.powersim import PREREG_SEED, SimulationResult
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
     _bootstrap_summary,
@@ -680,6 +681,16 @@ def _phase1_fixture_root(root: Path) -> Path:
     pseudobulk_table(large_adata, large_obs, cl_rows_for_pseudobulk, "b", cl_eligibility).to_csv(
         expr / "pseudobulk_cl_large.tsv", sep="\t", index=False
     )
+    # For the P36 hand calculation, make the cl source and target expression values
+    # identical while retaining the target's b1/b2 replicate labels and all frozen
+    # layout columns.  The LOBO refits still use the Large AnnData path above.
+    cl_source = pd.read_csv(expr / "pseudobulk_cl_cole.tsv", sep="\t")
+    cl_target = pd.read_csv(expr / "pseudobulk_cl_large.tsv", sep="\t")
+    for unit_id in cl_source["unit_id"].astype(str).unique():
+        source_rows = cl_source.loc[cl_source["unit_id"].astype(str).eq(unit_id), genes]
+        target_mask = cl_target["unit_id"].astype(str).eq(unit_id)
+        cl_target.loc[target_mask, genes] = source_rows.to_numpy()
+    cl_target.to_csv(expr / "pseudobulk_cl_large.tsv", sep="\t", index=False)
     tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["layer"] == "primary"]
     pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(
         expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False
@@ -2176,8 +2187,8 @@ def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
     """P36(k)/M79: Phase 1 keeps a draw after one window is emptied."""
     units = ["u1", "u2", "u3", "u4", "u5"]
     arrays = [np.array([[1.0], [2.0]]) for _ in units]
-    labels = [["s0", "s1"], ["s0", "s1"], ["s0", "s1"], ["s2", "s3"], ["s3", "s2"]]
-    target_labels = [["t0", "t1"], ["t0", "t1"], ["t0", "t1"], ["t2", "t3"], ["t3", "t2"]]
+    labels = [["s0", "s1"], ["s0", "s1"], ["s0", "s1"], ["s2", "s3"], ["s3", "s4"]]
+    target_labels = [["t0", "t1"], ["t0", "t1"], ["t0", "t1"], ["t2", "t3"], ["t3", "t4"]]
     draw = SimulationResult(
         arrays,
         arrays,
@@ -2211,8 +2222,10 @@ def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
     index_table = pd.DataFrame(
         {
             "draw": np.arange(2000),
-            "source_indices": ["0|0|1|2"] * 2000,
-            "target_indices": ["0|0|1|2"] * 2000,
+            # The selected labels are s0, s0, s1, s2, s2 (and the analogous t labels):
+            # u5 is empty, while u1--u4 remain paired.
+            "source_indices": ["0|0|1|2|2"] * 2000,
+            "target_indices": ["0|0|1|2|2"] * 2000,
         }
     )
     result = _bootstrap_summary(
@@ -2669,26 +2682,114 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     tc_decision = _decision_availability(
         pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "tc"
     )
-    assert cl_decision["sufficient"].all() and not tc_decision["sufficient"].any()
+    cl_cell = decision_cell((0.2, 0.2, -0.1), cl_decision)
+    tc_cell = decision_cell((0.2, 0.2, -0.1), tc_decision)
+    assert cl_cell.sufficient and not tc_cell.sufficient
     d7 = pd.read_csv(phase1 / "d7_results.tsv", sep="\t", keep_default_na=False)
-    pooled_b1 = d7.loc[
-        (d7["method"] == "B1") & (d7["scheme"] == "LOBO") & (d7["fold"] == "pooled")
+    cl_b1_loao = d7.loc[
+        (d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOAO")
     ].iloc[0]
-    assert float(pooled_b1["r_tilde"]) == pytest.approx(
-        float(pooled_b1["sum_d2"]) / float(pooled_b1["sum_v"])
-    )
-    assert set(d7.loc[d7["scheme"] == "LOBO", "fold"]) == {"b1", "b2", "pooled"}
-    assert pd.read_csv(phase1 / "phase3.tsv", sep="\t").loc[0, "primary"] == "B1"
-    matrix = pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t", keep_default_na=False)
-    assert matrix.iloc[0].to_dict() == {
-        "segment": "cl",
-        "draw": 0,
-        "source_indices": "1|0|8|8|4|6|6|1|5|0",
-        "target_indices": "1|1",
+    # The fixture makes cl source and target pseudobulks equal.  Thus B1's jackknife
+    # interval is [0, 0], within 1 + 0.25, and the cl cell makes the hand category
+    # Plan A is sufficient; reading tc's unavailable cell would give Insufficient evidence.
+    assert cl_b1_loao["category"] == "Plan A is sufficient"
+
+    lobo = d7.loc[(d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOBO")]
+    expected_lobo = {
+        "b1": (0.01479230367, 0.1397318384),
+        "b2": (0.03299395239, 0.1431882616),
+        "pooled": (0.04778625606, 0.2829201),
     }
-    bootstrap = pd.read_csv(phase1 / "bootstrap.tsv", sep="\t", keep_default_na=False)
-    cl_bootstrap = bootstrap.loc[bootstrap["segment"] == "cl"].iloc[0]
-    assert int(cl_bootstrap["discarded"]) == 117 and bool(cl_bootstrap["computed"])
+    assert set(lobo["fold"]) == set(expected_lobo)
+    for fold, (sum_d2, sum_v) in expected_lobo.items():
+        row = lobo.loc[lobo["fold"] == fold].iloc[0]
+        # Direct arithmetic on the root's four LOBO terms gives these fold sums;
+        # pooling adds numerators and denominators before dividing by R0_LOBO = 1.
+        assert ast.literal_eval(str(row["p_star"])) == (0.0, 0.0, -1.0)
+        assert float(row["r0"]) == pytest.approx(1.0)
+        assert float(row["sum_d2"]) == pytest.approx(sum_d2)
+        assert float(row["sum_v"]) == pytest.approx(sum_v)
+        assert float(row["r_tilde"]) == pytest.approx(sum_d2 / sum_v)
+    assert float(lobo.loc[lobo["fold"] == "pooled", "r_tilde"].iloc[0]) == pytest.approx(
+        (expected_lobo["b1"][0] + expected_lobo["b2"][0])
+        / (expected_lobo["b1"][1] + expected_lobo["b2"][1])
+    )
+    assert float(lobo.loc[lobo["fold"] == "b1", "r_tilde"].iloc[0]) != pytest.approx(
+        float(lobo.loc[lobo["fold"] == "b2", "r_tilde"].iloc[0])
+    )
+
+    # Hand-built contrast intervals exercise both Phase 3 branches independently of
+    # this root's zero B1g-minus-B1 contrast.
+    assert phase3_choice(
+        {"lo": -0.4, "hi": -0.1, "jackknife_hi": -0.2, "bootstrap_computed": True}, [], []
+    ).primary == "B1g"
+    assert phase3_choice(
+        {"jackknife_hi": -0.2, "bootstrap_computed": False}, [], []
+    ).primary == "B1"
+    matrix = pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t", keep_default_na=False)
+    assert matrix.groupby("segment").size().to_dict() == {"cl": 2000, "tc": 2000}
+    for segment, design in (("cl", _observed_segment(root, "cl")["design"]), ("tc", _observed_segment(root, "tc")["design"])):
+        segment_matrix = matrix.loc[matrix["segment"] == segment].sort_values("draw")
+        source_labels = list(dict.fromkeys(label for row in design["source_replicates"] for label in row))
+        target_labels = list(dict.fromkeys(label for row in design["target_replicates"] for label in row))
+        for row in segment_matrix.itertuples(index=False):
+            source_indices = [int(value) for value in str(row.source_indices).split("|")]
+            target_indices = [int(value) for value in str(row.target_indices).split("|")]
+            assert len(source_indices) == len(source_labels)
+            assert len(target_indices) == len(target_labels)
+            assert all(0 <= value < len(source_labels) for value in source_indices)
+            assert all(0 <= value < len(target_labels) for value in target_indices)
+        # The stream table draws all source labels first, then all target labels.
+        rng = np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED])
+        expected_source = rng.integers(0, len(source_labels), size=len(source_labels))
+        expected_target = rng.integers(0, len(target_labels), size=len(target_labels))
+        first = segment_matrix.iloc[0]
+        assert str(first["source_indices"]) == "|".join(map(str, expected_source))
+        assert str(first["target_indices"]) == "|".join(map(str, expected_target))
+
+    config = _observed_segment(root, "cl")
+    good_source = "0|1|2|3|4|5|6|7|0|1"
+    good_target = "0|1"
+    bad_source = "0|1|2|3|4|5|0|1|2|3"
+    bad_target = "0|1"
+    table_one = pd.DataFrame(
+        {
+            "draw": np.arange(2000),
+            "source_indices": [good_source] * 1999 + [bad_source],
+            "target_indices": [good_target] * 2000,
+        }
+    )
+    first_bootstrap = _bootstrap_summary(
+        config,
+        pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"),
+        "cl",
+        index_table=table_one,
+    ).iloc[0]
+    # Repeating the first draw leaves U0002, U0001, U0003, and U0004.  The root's
+    # LOAO arithmetic on those four windows is sum(D²)=0 because source==target,
+    # sum(V)>0, and full-data R0=1, so both quantiles are the hand value 0.
+    assert int(first_bootstrap["discarded"]) == 1
+    assert bool(first_bootstrap["computed"])
+    assert float(first_bootstrap["lo"]) == pytest.approx(0.0)
+    assert float(first_bootstrap["hi"]) == pytest.approx(0.0)
+
+    table_two = pd.DataFrame(
+        {
+            "draw": np.arange(2000),
+            "source_indices": [good_source] * 999 + [bad_source] * 1001,
+            "target_indices": [good_target] * 2000,
+        }
+    )
+    second_bootstrap = _bootstrap_summary(
+        config,
+        pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"),
+        "cl",
+        index_table=table_two,
+    ).iloc[0]
+    assert int(second_bootstrap["discarded"]) == 1001
+    assert not bool(second_bootstrap["computed"])
 
 
 def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -> None:
