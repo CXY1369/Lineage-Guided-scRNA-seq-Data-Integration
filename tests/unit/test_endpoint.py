@@ -2692,31 +2692,72 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
 
 
 def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -> None:
-    """FR5-1.4/P37: the driver derives validity sufficiency without rewriting frozen data."""
+    """P37: both frozen segment lattices are fully valid under the driver rule."""
     from lgi.paths import DERIVED_DIR
+    from scripts.prereg0d1 import TAU_DEC, KAPPA_DEC, ELL0_DEC
 
     frozen = pd.read_csv(
         DERIVED_DIR / "prereg0d1" / "availability.tsv", sep="\t", keep_default_na=False
     )
     original = frozen.copy(deep=True)
-    derived = _decision_availability(frozen, "cl")
-    expected = pd.to_numeric(derived["validity_upper"], errors="coerce") <= pd.to_numeric(
-        derived["validity_max"], errors="coerce"
-    )
-    pd.testing.assert_series_equal(derived["sufficient"], expected, check_names=False)
+    expected_points = set(product(TAU_DEC, KAPPA_DEC, ELL0_DEC))
+    assert frozen.loc[frozen["segment"] == "cl", "sufficient"].sum() == 19
+    assert frozen.loc[frozen["segment"] == "tc", "sufficient"].sum() == 10
+    for segment in ("cl", "tc"):
+        derived = _decision_availability(frozen, segment)
+        points = set(derived[["tau", "kappa", "ell0"]].itertuples(index=False, name=None))
+        assert derived.shape[0] == 36
+        assert points == expected_points
+        # The frozen row values certify every decision-lattice point under r5.11 D1.
+        assert derived["sufficient"].tolist() == [True] * 36
     pd.testing.assert_frame_equal(frozen, original)
 
 
 def test_phase1_availability_rejects_one_high_validity_vertex() -> None:
-    """FR5-1.4/P37: one high validity vertex is not sufficient."""
+    """P37: only cells containing one invalid vertex are unavailable."""
+    from scripts.prereg0d1 import ELL0_DEC, KAPPA_DEC, TAU_DEC
+
+    bad_vertex = (1.0, 0.5, 0.0)
     availability = pd.DataFrame(
-        {
-            "segment": ["cl", "cl"],
-            "validity_upper": [0.01, 0.06],
-            "validity_max": [0.05, 0.05],
-            "sufficient": [True, True],
-        }
+        [
+            {
+                "segment": "cl",
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell0,
+                "validity_upper": 0.06 if (tau, kappa, ell0) == bad_vertex else 0.01,
+                "validity_max": 0.05,
+                "power_lower": 0.79,
+                "sufficient": False,
+                "adverse_valid": True,
+            }
+            for tau, kappa, ell0 in product(TAU_DEC, KAPPA_DEC, ELL0_DEC)
+        ]
     )
     derived = _decision_availability(availability, "cl")
-    assert derived["sufficient"].tolist() == [True, False]
-    assert availability["sufficient"].tolist() == [True, True]
+    unavailable_cells: set[tuple[int, int, int]] = set()
+    expected_cells: set[tuple[int, int, int]] = set()
+    for i, (tau_lo, tau_hi) in enumerate(zip(TAU_DEC, TAU_DEC[1:])):
+        for j, (kappa_lo, kappa_hi) in enumerate(zip(KAPPA_DEC, KAPPA_DEC[1:])):
+            for k, (ell_lo, ell_hi) in enumerate(zip(ELL0_DEC, ELL0_DEC[1:])):
+                cell_vertices = {
+                    (tau, kappa, ell0)
+                    for tau in (tau_lo, tau_hi)
+                    for kappa in (kappa_lo, kappa_hi)
+                    for ell0 in (ell_lo, ell_hi)
+                }
+                # The invalid vertex (1, .5, 0) belongs to the 8 cells with its three
+                # adjacent intervals: tau [0.5,1]/[1,2], kappa [0,.5]/[.5,1],
+                # and ell0 [-1,0]/[0,1].
+                if bad_vertex in cell_vertices:
+                    expected_cells.add((i, j, k))
+                point = (
+                    (tau_lo + tau_hi) / 2.0,
+                    (kappa_lo + kappa_hi) / 2.0,
+                    (ell_lo + ell_hi) / 2.0,
+                )
+                result = decision_cell(point, derived)
+                if not result.sufficient:
+                    unavailable_cells.add((i, j, k))
+    assert unavailable_cells == expected_cells
+    assert len(unavailable_cells) == 8
