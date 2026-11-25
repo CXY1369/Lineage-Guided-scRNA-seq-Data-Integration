@@ -265,6 +265,25 @@ def test_worker_uses_task_i_and_j_for_stream_five_seed(monkeypatch: pytest.Monke
     assert result["j"] == 1
 
 
+def test_worker_uses_independent_generators_for_multiple_datasets() -> None:
+    """Check P17b(ii): each worker dataset has its own indexed generator."""
+    tasks = [
+        {
+            "component": "random_probe",
+            "stream": 5,
+            "segment": 1,
+            "i": 0,
+            "j": index,
+        }
+        for index in (0, 1)
+    ]
+    results = [_dataset_worker(task) for task in tasks]
+    expected = [
+        np.random.default_rng([5, 1, 0, index, PREREG_SEED]).normal() for index in (0, 1)
+    ]
+    assert [result["value"] for result in results] == pytest.approx(expected)
+
+
 def test_stream_five_and_six_component_tasks_use_table_indices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1301,7 +1320,7 @@ def test_run_dataset_executes_b_family_fits_jackknife_and_category() -> None:
 
 
 def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
-    """Require an out-of-range inverse to suppress the sufficient category."""
+    """Require an out-of-range cell to suppress the sufficient category."""
     from types import SimpleNamespace
 
     design = {
@@ -1333,7 +1352,17 @@ def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
         )
         records = _run_dataset(
             design,
-            object(),
+            simulate(
+                design,
+                np.ones((3, 1)),
+                np.ones((3, 1)),
+                np.ones((3, 1)),
+                0.0,
+                0.0,
+                0.0,
+                np.zeros((3, 1)),
+                rng=np.random.default_rng(12),
+            ),
             np.ones(1),
             np.ones(1),
             np.ones(1, dtype=bool),
@@ -1346,6 +1375,7 @@ def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
         )
     finally:
         monkeypatch.undo()
+    assert "jackknife_hi" not in records[0]
     assert records[0]["category"] == "Insufficient evidence"
 
 
@@ -1462,11 +1492,11 @@ def test_simulator_uses_window_specific_variance_and_affine_truth() -> None:
 
 def test_calibrate_margin_uses_common_random_numbers_and_checks_bracket() -> None:
     """Check P11b's deterministic bisection, endpoint checks, and bracket error."""
-    draws = np.arange(5, dtype=float)
+    draws = np.zeros(5, dtype=float)
 
     def mean_ratio(c: float, base_draws: np.ndarray) -> float:
         """Return a monotone common-random-number mean."""
-        return float(c + base_draws.mean() * 0.0)
+        return float(c + base_draws.mean())
 
     result = calibrate_margin(mean_ratio, base_draws=draws, target=1.0, tolerance=0.005)
     assert result.c_m == pytest.approx(1.0, abs=0.005)
@@ -1521,9 +1551,9 @@ def test_lobo_with_fewer_than_three_training_windows_is_not_computed() -> None:
             }
         ),
         "n_source": [2, 2, 2],
-        "n_target": [2, 2, 2],
+        "n_target": [3, 3, 3],
         "source_replicates": [["s1", "s2"]] * 3,
-        "target_replicates": [["t1", "t2"]] * 3,
+        "target_replicates": [["b1", "b2", "b3"]] * 3,
         "evaluation_mask": np.array([True]),
     }
     draw = simulate(

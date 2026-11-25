@@ -940,16 +940,19 @@ def test_late_gene_rules_report_the_three_specified_strata() -> None:
     """P21/P25/P36(f): late, borrowed, and outside-tc genes use distinct flags."""
     groups = pd.DataFrame(
         {
-            "wbgene": ["late", "borrowed", "outside", "anchored"],
-            "in_tc": [False, True, False, True],
-            "in_cl": [True, True, True, True],
-            "no_tc_primary_anchor": [True, True, True, False],
-            "late_tc": [True, False, False, True],
+            "wbgene": ["late", "borrowed", "outside", "anchored", "tc_only"],
+            "in_tc": [False, True, False, True, True],
+            "in_cl": [True, True, True, True, False],
+            "no_tc_primary_anchor": [True, True, True, False, True],
+            "late_tc": [True, False, False, True, False],
         }
     )
     config = {
         "genes": ["late", "borrowed", "outside", "anchored"],
-        "draw": SimpleNamespace(source_means=np.ones((3, 4)), target_means=np.ones((3, 4))),
+        "draw": SimpleNamespace(
+            source_means=np.ones((3, 4)),
+            target_means=np.arange(12, dtype=float).reshape(3, 4),
+        ),
         "estimation_mask": np.ones(4, dtype=bool),
         "sigma_source": np.ones(4),
         "sigma_target": np.ones(4),
@@ -963,6 +966,8 @@ def test_late_gene_rules_report_the_three_specified_strata() -> None:
         "no_tintori_values",
     ]
     assert result.loc[result["stratum"].eq("outside_tc_universe"), "excluded"].item()
+    assert result["level"].eq(1.0).all()
+    assert "tc_only" not in result["wbgene"].tolist()
 
 
 def test_progress_axes_use_widened_timing_midpoints(tmp_path: Path) -> None:
@@ -1500,7 +1505,7 @@ def test_lobo_refit_draws_builds_refitted_labels_and_membership(
     def fake_eligibility(window, _obs, _cole, intervals, rule):
         """Make b1 ineligible only in the b1-held-out refit."""
         del _cole, rule
-        excluded = bool(intervals.iloc[-1]["excluded"])
+        excluded = bool(intervals.iloc[-1].get("excluded", False))
         eligible_b1 = not (excluded and window.unit.unit_id == "u1")
         return pd.DataFrame(
             {
@@ -1610,8 +1615,10 @@ def test_v_weights_use_scale_and_single_target_rules() -> None:
 def test_r_raw_is_a_ratio_of_sums_and_guards_zero_v() -> None:
     """Check P7 and P33's ratio aggregation and contract guard."""
     assert r_raw(np.array([0.0, 2.0]), np.array([1.0, 4.0])) == pytest.approx(0.8)
-    with pytest.raises(DataContractError, match="sum V"):
-        r_raw(np.array([1.0]), np.array([0.0]))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with pytest.raises(DataContractError, match="sum V"):
+            r_raw(np.array([1.0]), np.array([0.0]))
 
 
 def test_r0_inverse_interpolates_and_applies_the_envelopes() -> None:
@@ -1712,6 +1719,19 @@ def test_r0_inverse_uses_one_cached_vectorized_lattice() -> None:
     assert not out and d2 >= 0
     large_d2 = r0_inverse(table, "B1", "cl", "LOAO", (0.2, 0.2, -0.8), anchor_set="candidate")
     assert not large_d2[2] and large_d2[3] > 0
+    inside_envelope = table.copy()
+    inside_envelope[["tau_hat_mean", "kappa_hat_mean", "ell_hat_mean"]] = 0.0
+    inside_envelope[["tau_hat_sd", "kappa_hat_sd", "ell_hat_sd"]] = 1.0
+    large_misfit = r0_inverse(
+        inside_envelope,
+        "B1",
+        "cl",
+        "LOAO",
+        (1.5, 1.5, 1.5),
+        anchor_set="candidate",
+    )
+    # Each coordinate is inside its ±2 SD envelope, while d² = 3 × 1.5² = 6.75.
+    assert not large_misfit[2] and large_misfit[3] == pytest.approx(6.75)
 
 
 def test_r0_inverse_selects_the_requested_anchor_tier_and_rejects_duplicates() -> None:
@@ -1748,6 +1768,15 @@ def test_r0_inverse_selects_the_requested_anchor_tier_and_rejects_duplicates() -
     )
     assert candidate[1] == pytest.approx(2.0)
     assert sensitivity[1] == pytest.approx(9.0)
+
+    swapped = table.loc[table["anchor_set"].eq("candidate")].copy()
+    swapped["r0"] = np.where(swapped["tau_sim"].eq(0.0), 2.0, 9.0)
+    swapped["tau_hat_mean"] = 1.0 - swapped["tau_sim"]
+    generating_coordinate = r0_inverse(
+        swapped, "B1", "cl", "LOAO", (1.0, 0.0, 0.0), anchor_set="candidate"
+    )
+    # The fitted taû=1 row was generated at tau_sim=0, whose R0 is 2.
+    assert generating_coordinate[1] == pytest.approx(2.0)
 
     duplicate = pd.concat([table, table.iloc[[0]]], ignore_index=True)
     with pytest.raises(DataContractError, match="duplicate"):
@@ -1863,7 +1892,14 @@ def test_category_and_phase3_boundaries() -> None:
     assert phase3_choice(contrast, [], [], alpha=0.05).primary == "B1g"
     assert (
         phase3_choice(
-            {"hi": -0.5, "jackknife_hi": -0.5, "bootstrap_computed": False}, [], []
+            {
+                "lo": -0.5,
+                "hi": -0.1,
+                "jackknife_hi": -0.5,
+                "bootstrap_computed": False,
+            },
+            [],
+            [],
         ).primary
         == "B1"
     )

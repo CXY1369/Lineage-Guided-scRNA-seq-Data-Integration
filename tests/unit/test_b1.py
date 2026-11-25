@@ -76,15 +76,17 @@ def test_scale_sampling_variance_zero_cases_do_not_warn() -> None:
         )
     np.testing.assert_array_equal(result, np.zeros(2))
 
-    with pytest.raises(ValueError, match="scale_eps"):
-        scale_sampling_variance(
-            np.array([0.0]),
-            np.array([1.0]),
-            np.array([0.1]),
-            np.array([0.1]),
-            4,
-            scale_eps=0.0,
-        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with pytest.raises(ValueError, match="scale_eps"):
+            scale_sampling_variance(
+                np.array([0.0]),
+                np.array([1.0]),
+                np.array([0.1]),
+                np.array([0.1]),
+                4,
+                scale_eps=0.0,
+            )
 
 
 def test_b1_log_scale_uses_epsilon_including_flat_genes() -> None:
