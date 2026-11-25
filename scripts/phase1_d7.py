@@ -82,7 +82,10 @@ def _input(root: Path, name: str) -> Path:
 
 def _read(root: Path, name: str) -> pd.DataFrame:
     """Read one required TSV with literal empty strings."""
-    return pd.read_csv(_input(root, name), sep="\t", keep_default_na=False)
+    dtype = {"replicate": str} if name.startswith("pseudobulk_") else None
+    return pd.read_csv(
+        _input(root, name), sep="\t", keep_default_na=False, dtype=dtype
+    )
 
 
 def _decision_availability(availability: pd.DataFrame, segment: str) -> pd.DataFrame:

@@ -314,11 +314,32 @@ def test_p13b_lobo_step6_without_batch_exclusion_reproduces_large_pseudobulks() 
 @pytest.mark.data
 def test_p38_phase1_loader_uses_the_frozen_unit_window_cells() -> None:
     """P38: load both frozen segments without fitting, scoring, or running the driver."""
+    frozen_design = pd.read_csv(
+        DERIVED_DIR / "prereg0d1" / "design.tsv", sep="\t", keep_default_na=False
+    )
     cl = _observed_segment(DERIVED_DIR, "cl")
     tc = _observed_segment(DERIVED_DIR, "tc")
-    cl_anchors = cl["design"]["anchors"].set_index("unit_id")
-    tc_anchors = tc["design"]["anchors"].set_index("unit_id")
-    assert cl_anchors.loc["U0037", "clade"] == "ABal|ABar"
-    assert tc_anchors.loc["U0022", "clade"] == "ABal|ABar"
-    assert cl_anchors["cells"].astype(str).ne("").all()
-    assert tc_anchors["cells"].astype(str).ne("").all()
+    for segment, design in (("cl", cl["design"]), ("tc", tc["design"])):
+        anchors = design["anchors"].set_index("unit_id")
+        assert anchors["cells"].astype(str).ne("").all()
+        expected = frozen_design.loc[frozen_design["segment"].eq(segment)]
+        expected_by_key = expected.set_index(["dataset", "unit_id"])
+        source_dataset, target_dataset = (
+            ("cole", "large") if segment == "cl" else ("tintori", "cole")
+        )
+        for unit_id, anchor in anchors.iterrows():
+            source = expected_by_key.loc[(source_dataset, unit_id)]
+            target = expected_by_key.loc[(target_dataset, unit_id)]
+            assert len(design["source_replicates"][anchors.index.get_loc(unit_id)]) == int(
+                source["n"]
+            )
+            assert len(design["target_replicates"][anchors.index.get_loc(unit_id)]) == int(
+                target["n"]
+            )
+            assert design["source_replicates"][anchors.index.get_loc(unit_id)] == str(
+                source["replicates"]
+            ).split("|")
+            assert design["target_replicates"][anchors.index.get_loc(unit_id)] == str(
+                target["replicates"]
+            ).split("|")
+        assert anchors.loc["U0037" if segment == "cl" else "U0022", "clade"] == "ABal|ABar"
