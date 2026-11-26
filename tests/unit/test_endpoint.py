@@ -2819,13 +2819,11 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "cl",
         index_table=table_one,
     ).iloc[0]
-    # Repeating the first draw leaves U0002, U0001, U0003, and U0004.  The root's
-    # LOAO arithmetic on those four windows is sum(D²)=0 because source==target,
-    # sum(V)>0, and full-data R0=1, so both quantiles are the hand value 0.
+    # Table 1: 1999 draws keep four paired windows and one keeps three, so exactly
+    # one draw is discarded. The value of the kept draws is tested, with a spy, in
+    # test_phase1_bootstrap_scores_the_remaining_windows_with_full_data_r0.
     assert int(first_bootstrap["discarded"]) == 1
     assert bool(first_bootstrap["computed"])
-    assert float(first_bootstrap["lo"]) == pytest.approx(0.0)
-    assert float(first_bootstrap["hi"]) == pytest.approx(0.0)
 
     table_two = pd.DataFrame(
         {
@@ -2915,3 +2913,52 @@ def test_phase1_availability_rejects_one_high_validity_vertex() -> None:
                     unavailable_cells.add((i, j, k))
     assert unavailable_cells == expected_cells
     assert len(unavailable_cells) == 8
+
+
+def test_phase1_bootstrap_scores_the_remaining_windows_with_full_data_r0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P36(k)/M79: a one-window drop is scored on the four kept windows at full-data R0."""
+    root = _phase1_fixture_root(tmp_path)
+    config = _observed_segment(root, "cl")
+    calls: list[tuple[tuple[str, ...], str, str, float]] = []
+
+    def spy(draw, design, segment, scheme, method, sigma_s, sigma_t, mask, r0):
+        del draw, sigma_s, sigma_t, mask
+        units = tuple(sorted(design["anchors"]["unit_id"].astype(str)))
+        calls.append((units, scheme, method, float(r0)))
+        # A value that depends on both the window count and R0.
+        return 10.0 * len(units) + float(r0)
+
+    monkeypatch.setattr("scripts.phase1_d7._score_method", spy)
+    # The cl design has 10 source labels (2 per window, in anchor order) and 2
+    # target labels. "0|...|7|0|1" never draws labels 8 and 9, so the last window
+    # (U0006, MS) is empty and four windows stay paired. "0|...|5|0|1|2|3" never
+    # draws labels 6-9, so two windows are empty and three stay paired.
+    good_source = "0|1|2|3|4|5|6|7|0|1"
+    bad_source = "0|1|2|3|4|5|0|1|2|3"
+    table = pd.DataFrame(
+        {
+            "draw": np.arange(2000),
+            "source_indices": [good_source] * 1999 + [bad_source],
+            "target_indices": ["0|1"] * 2000,
+        }
+    )
+    result = _bootstrap_summary(
+        config,
+        pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"),
+        "cl",
+        index_table=table,
+    ).iloc[0]
+    # Hand values: 1999 kept draws, each scored once on the same four windows,
+    # with the full-data B1 LOAO R0 of the root, which is 1.0 (r0.tsv is 1.0
+    # for cl/LOAO at every lattice point). Each score is 10 * 4 + 1.0 = 41.0.
+    assert len(calls) == 1999
+    assert {units for units, _, _, _ in calls} == {("U0001", "U0002", "U0003", "U0004")}
+    assert {(scheme, method) for _, scheme, method, _ in calls} == {("LOAO", "B1")}
+    assert {r0 for _, _, _, r0 in calls} == {1.0}
+    assert int(result["discarded"]) == 1
+    assert bool(result["computed"])
+    assert float(result["lo"]) == pytest.approx(41.0)
+    assert float(result["hi"]) == pytest.approx(41.0)
