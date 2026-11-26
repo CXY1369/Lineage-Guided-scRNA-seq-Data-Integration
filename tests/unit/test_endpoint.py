@@ -716,7 +716,8 @@ def _phase1_fixture_root(root: Path) -> Path:
                             "tau_sim": tau,
                             "kappa_sim": kappa,
                             "ell0": ell0,
-                            "r0": 1.0,
+                            # cl/LOBO uses R0 = 2 so that R̃ = R_raw / R0 is visible.
+                            "r0": 2.0 if (segment, scheme) == ("cl", "LOBO") else 1.0,
                             "tau_hat_mean": 0.0,
                             "tau_hat_sd": 1.0,
                             "kappa_hat_mean": 0.0,
@@ -2731,28 +2732,44 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     assert cl_b1_loao["category"] == "Plan A is sufficient"
 
     lobo = d7.loc[(d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOBO")]
-    expected_lobo = {
-        "b1": (0.01479230367, 0.1397318384),
-        "b2": (0.03299395239, 0.1431882616),
-        "pooled": (0.04778625606, 0.2829201),
-    }
-    assert set(lobo["fold"]) == set(expected_lobo)
-    for fold, (sum_d2, sum_v) in expected_lobo.items():
-        row = lobo.loc[lobo["fold"] == fold].iloc[0]
-        # Direct arithmetic on the root's four LOBO terms gives these fold sums;
-        # pooling adds numerators and denominators before dividing by R0_LOBO = 1.
-        assert ast.literal_eval(str(row["p_star"])) == (0.0, 0.0, -1.0)
-        assert float(row["r0"]) == pytest.approx(1.0)
-        assert float(row["sum_d2"]) == pytest.approx(sum_d2)
-        assert float(row["sum_v"]) == pytest.approx(sum_v)
-        assert float(row["r_tilde"]) == pytest.approx(sum_d2 / sum_v)
-    assert float(lobo.loc[lobo["fold"] == "pooled", "r_tilde"].iloc[0]) == pytest.approx(
-        (expected_lobo["b1"][0] + expected_lobo["b2"][0])
-        / (expected_lobo["b1"][1] + expected_lobo["b2"][1])
+    assert set(lobo["fold"]) == {"b1", "b2", "pooled"}
+    batch_rows = lobo.loc[lobo["fold"].isin(["b1", "b2"])].set_index("fold")
+    pooled = lobo.loc[lobo["fold"] == "pooled"].iloc[0]
+    all_anchor = d7.loc[
+        (d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOAO")
+    ].iloc[0]
+    # Hand value 1, from the root's construction: r0.tsv sets R0 = 2.0 for cl/LOBO
+    # at every lattice point, so R0_LOBO(p*) = 2.0 wherever p* falls.
+    r0_lobo = 2.0
+    for _, row in lobo.iterrows():
+        # Every batch fold uses the all-anchor h, so its p* is the all-anchor p*.
+        p_star = ast.literal_eval(str(row["p_star"]))
+        assert p_star == ast.literal_eval(str(all_anchor["p_star"]))
+        assert p_star == (0.0, 0.0, -1.0)
+        assert float(row["r0"]) == r0_lobo
+    # Hand value 2, the rule of spec line 281: each batch row is (ΣD² / ΣV) / R0_LOBO.
+    for _, row in batch_rows.iterrows():
+        assert float(row["r_tilde"]) == pytest.approx(
+            float(row["sum_d2"]) / float(row["sum_v"]) / r0_lobo
+        )
+    # Hand value 3, pooling: numerators and denominators are summed over the
+    # batches, then divided once, then divided by R0_LOBO.
+    # The d7 table mixes empty strings into these columns, so cast before summing.
+    pooled_d2 = float(batch_rows["sum_d2"].astype(float).sum())
+    pooled_v = float(batch_rows["sum_v"].astype(float).sum())
+    assert float(pooled["sum_d2"]) == pytest.approx(pooled_d2)
+    assert float(pooled["sum_v"]) == pytest.approx(pooled_v)
+    assert float(pooled["r_tilde"]) == pytest.approx(pooled_d2 / pooled_v / r0_lobo)
+    # The two batches give different ratios, so a mean of ratios is another number.
+    assert float(batch_rows["r_tilde"].astype(float).mean()) != pytest.approx(
+        float(pooled["r_tilde"])
     )
-    assert float(lobo.loc[lobo["fold"] == "b1", "r_tilde"].iloc[0]) != pytest.approx(
-        float(lobo.loc[lobo["fold"] == "b2", "r_tilde"].iloc[0])
-    )
+    # Regression values, not hand values: the batch sums of the run at 8e53a3f on
+    # this root. They only guard against unintended change.
+    assert float(batch_rows.loc["b1", "sum_d2"]) == pytest.approx(0.01479230367)
+    assert float(batch_rows.loc["b1", "sum_v"]) == pytest.approx(0.1397318384)
+    assert float(batch_rows.loc["b2", "sum_d2"]) == pytest.approx(0.03299395239)
+    assert float(batch_rows.loc["b2", "sum_v"]) == pytest.approx(0.1431882616)
 
     # Hand-built contrast intervals exercise both Phase 3 branches independently of
     # this root's zero B1g-minus-B1 contrast.
