@@ -327,6 +327,12 @@ def test_p38_phase1_loader_uses_the_frozen_unit_window_cells() -> None:
         source_dataset, target_dataset = (
             ("cole", "large") if segment == "cl" else ("tintori", "cole")
         )
+        # spec line 843: the loader's windows are exactly design.tsv's windows,
+        # for the source and for the target dataset.
+        for dataset in (source_dataset, target_dataset):
+            assert sorted(anchors.index.astype(str)) == sorted(
+                expected.loc[expected["dataset"].eq(dataset), "unit_id"].astype(str)
+            )
         for unit_id, anchor in anchors.iterrows():
             source = expected_by_key.loc[(source_dataset, unit_id)]
             target = expected_by_key.loc[(target_dataset, unit_id)]
@@ -342,4 +348,6 @@ def test_p38_phase1_loader_uses_the_frozen_unit_window_cells() -> None:
             assert design["target_replicates"][anchors.index.get_loc(unit_id)] == str(
                 target["replicates"]
             ).split("|")
+            assert design["n_source"][anchors.index.get_loc(unit_id)] == int(source["n"])
+            assert design["n_target"][anchors.index.get_loc(unit_id)] == int(target["n"])
         assert anchors.loc["U0037" if segment == "cl" else "U0022", "clade"] == "ABal|ABar"
