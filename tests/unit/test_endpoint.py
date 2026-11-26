@@ -16,7 +16,7 @@ from scipy.stats import norm
 
 from lgi import anchors as anchor_module
 from lgi import pseudobulk
-from lgi.b1 import SCALE_EPS
+from lgi.b1 import SCALE_EPS, fit_b1
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
@@ -41,10 +41,12 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from lgi.powersim import PREREG_SEED, SimulationResult
+from lgi.powersim import PREREG_SEED, SimulationResult, _score_method_terms
 from scripts.phase1_d7 import (
     _bootstrap_index_table,
     _bootstrap_summary,
+    _borrowing_check,
+    _borrowing_genes,
     _decision_availability,
     _e2prime_phase1,
     _e2prime_states,
@@ -1063,6 +1065,128 @@ def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
     assert result["gamma_bar"].tolist() == pytest.approx([2.0, 1.0, 4.0, 2.0])
     ell_c = np.log((2.0 + SCALE_EPS) / (1.0 + SCALE_EPS))
     assert result["ell_bar"].tolist() == pytest.approx([0.0, 0.0, ell_c, 0.0])
+
+
+def test_borrowing_check_gene_sets() -> None:
+    """P31/M43: only tc primary genes that are cl-expressed enter; the rest are counted."""
+    tc_config = _hand_config(
+        ["a", "b", "c", "g", "h"],
+        [[0.0] * 5, [1.0] * 5, [3.0] * 5],
+        [[1.0] * 5, [2.0] * 5, [4.0] * 5],
+        estimation=[True, True, True, False, False],
+        evaluation=[False, False, False, True, True],
+    )
+    cl_config = _cl_hand_config({"a": 1.0, "b": 2.0, "c": 3.0, "g": 2.0})
+    entered, excluded = _borrowing_genes(tc_config, cl_config)
+    assert entered.tolist() == [False, False, False, True, False]
+    assert excluded.tolist() == [False, False, False, False, True]
+
+
+def _borrowing_fixture() -> tuple[pd.DataFrame, dict[str, object], dict[str, object]]:
+    """Three tc windows; g is the one scored gene, h the one excluded gene.
+
+    s is a primary-silent estimation gene at g's level, so it must not enter g's prior.
+    """
+    x = {"a": [0.0, 1.0, 3.0], "b": [0.0, 1.0, 3.0], "c": [0.0, 1.0, 3.0]}
+    z = {"a": [1.0, 2.0, 4.0], "b": [2.0, 3.0, 7.0], "c": [3.0, 4.0, 6.0]}
+    x["g"], z["g"] = [1.0, 2.0, 4.0], [3.0, 5.0, 6.0]
+    x["h"], z["h"] = [0.0, 0.0, 1.0], [5.0, 5.0, 5.0]
+    x["s"], z["s"] = [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]
+    genes = ["a", "b", "c", "g", "h", "s"]
+    tc_config = _hand_config(
+        genes,
+        [[x[gene][window] for gene in genes] for window in range(3)],
+        [[z[gene][window] for gene in genes] for window in range(3)],
+        estimation=[True, True, True, False, False, True],
+        evaluation=[False, False, False, True, True, False],
+    )
+    groups = pd.DataFrame({"wbgene": genes, "no_tc_primary_anchor": [False] * 5 + [True]})
+    # g's cl level 2.0 falls in decile 5 of {1, 2, 3}, whose only estimation gene
+    # with a tc primary anchor is b (r5.13).
+    cl_config = _cl_hand_config({"a": 1.0, "b": 2.0, "c": 3.0, "g": 2.0, "s": 2.0})
+    return groups, tc_config, cl_config
+
+
+def test_borrowing_check_uses_each_folds_training_priors(monkeypatch) -> None:
+    """P36(f)/§7: per-fold decile priors, beta = exp(2 l-bar), and B1's tc LOAO R0."""
+    groups, tc_config, cl_config = _borrowing_fixture()
+    calls: list[tuple[object, ...]] = []
+
+    def spy(table, method, segment, scheme, h, *, anchor_set):
+        calls.append((method, segment, scheme, tuple(h), anchor_set))
+        return (0.0, 0.0, 0.0), 2.0, False, 0.0
+
+    monkeypatch.setattr("scripts.phase1_d7.r0_inverse", spy)
+    result = _borrowing_check(groups, tc_config, cl_config, pd.DataFrame()).set_index("method")
+
+    # Hand values. Each LOAO fold trains on two windows. g borrows b's estimates,
+    # computed on the training windows only; sigma = 0.5 and n = 2 on both sides.
+    x = {"b": [0.0, 1.0, 3.0], "g": [1.0, 2.0, 4.0]}
+    z = {"b": [2.0, 3.0, 7.0], "g": [3.0, 5.0, 6.0]}
+    sum_d2 = sum_v = 0.0
+    for test in range(3):
+        train = [window for window in range(3) if window != test]
+        xb, zb = np.take(x["b"], train), np.take(z["b"], train)
+        gamma = zb.mean() - xb.mean()
+        ell = np.log((zb.std(ddof=1) + SCALE_EPS) / (xb.std(ddof=1) + SCALE_EPS))
+        m_s = np.take(x["g"], train).mean()
+        prediction = m_s + gamma + np.exp(ell) * (x["g"][test] - m_s)
+        sum_d2 += (z["g"][test] - prediction) ** 2
+        sum_v += 0.25 / 2 + np.exp(2 * ell) * 0.25 / 2
+    borrowed = result.loc["borrowed"]
+    assert borrowed["n_genes"] == 1
+    assert borrowed["n_genes_excluded"] == 1
+    assert borrowed["sum_d2"] == pytest.approx(sum_d2)
+    assert borrowed["sum_v"] == pytest.approx(sum_v)
+    assert borrowed["r_raw"] == pytest.approx(sum_d2 / sum_v)
+    assert borrowed["r0"] == 2.0
+    assert borrowed["r_tilde"] == pytest.approx(sum_d2 / sum_v / 2.0)
+    assert result["out_of_range"].tolist() == [False, False]
+
+    # The B1 row is B1's own tc LOAO score restricted to g.
+    design = dict(tc_config["design"])
+    design["evaluation_mask"] = np.array([False, False, False, True, False, False])
+    _, b1_d2, b1_v = _score_method_terms(
+        tc_config["draw"],
+        design,
+        "tc",
+        "LOAO",
+        "B1",
+        tc_config["sigma_source"],
+        tc_config["sigma_target"],
+        tc_config["estimation_mask"],
+        1.0,
+    )
+    assert result.loc["B1", "sum_d2"] == pytest.approx(b1_d2)
+    assert result.loc["B1", "sum_v"] == pytest.approx(b1_v)
+    assert result.loc["B1", "r_tilde"] == pytest.approx(b1_d2 / b1_v / 2.0)
+
+    # One inverse call, for B1 on tc LOAO, keyed by the all-window B1_tc fit.
+    full = fit_b1(
+        tc_config["draw"].source_means,
+        tc_config["draw"].target_means,
+        tc_config["estimation_mask"],
+        tc_config["sigma_source"],
+        tc_config["sigma_target"],
+        np.array([2, 2, 2]),
+        np.array([2, 2, 2]),
+    )
+    assert calls == [("B1", "tc", "LOAO", (full.tau, full.kappa, full.ell_bar), "primary")]
+
+
+def test_borrowing_check_without_a_lattice_point(monkeypatch) -> None:
+    """§4.3/§7: with no p*, the check reports R_raw and no R-tilde."""
+    groups, tc_config, cl_config = _borrowing_fixture()
+    monkeypatch.setattr(
+        "scripts.phase1_d7.r0_inverse",
+        lambda *args, **kwargs: (None, float("nan"), True, float("inf")),
+    )
+    result = _borrowing_check(groups, tc_config, cl_config, pd.DataFrame())
+    assert result["reason"].tolist() == ["no_lattice_point", "no_lattice_point"]
+    assert result["r0"].isna().all()
+    assert result["r_tilde"].isna().all()
+    assert result["out_of_range"].tolist() == [True, True]
+    assert np.isfinite(result["r_raw"]).all()
 
 
 def test_progress_axes_use_widened_timing_midpoints(tmp_path: Path) -> None:
@@ -2613,6 +2737,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "contrasts.tsv",
         "v9.tsv",
         "late_gene_rules.tsv",
+        "borrowing_check.tsv",
         "lobo_eligibility.tsv",
         "e2prime.tsv",
         "h_ab.tsv",
@@ -2709,6 +2834,23 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "decile",
                 "gamma_bar",
                 "ell_bar",
+            ],
+        ),
+        "borrowing_check.tsv": (
+            2,
+            [
+                "segment",
+                "scheme",
+                "method",
+                "n_genes",
+                "n_genes_excluded",
+                "sum_d2",
+                "sum_v",
+                "r_raw",
+                "r0",
+                "r_tilde",
+                "out_of_range",
+                "reason",
             ],
         ),
         "e2prime.tsv": (
@@ -2823,6 +2965,43 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     # interval is [0, 0], within 1 + 0.25, and the cl cell makes the hand category
     # Plan A is sufficient; reading tc's unavailable cell would give Insufficient evidence.
     assert cl_b1_loao["category"] == "Plan A is sufficient"
+
+    # P36(f), §7 on this root, from its own pseudobulk tables. In tc, g1 and g2 are
+    # the estimation and the evaluation genes, both cl-expressed; "late" is late_tc.
+    def window_means(name: str, segment: str, genes: list[str]) -> np.ndarray:
+        anchors = pd.read_csv(root / "expr0c2/anchor_sets.tsv", sep="\t")
+        units = anchors.loc[anchors["segment"].eq(segment), "unit_id"].astype(str)
+        table = pd.read_csv(root / "expr0c2" / name, sep="\t", dtype={"replicate": str})
+        return np.array(
+            [table.loc[table["unit_id"].eq(unit), genes].to_numpy(float).mean(0) for unit in units]
+        )
+
+    x_tc = window_means("pseudobulk_tc_tintori.tsv", "tc", ["g1", "g2"])
+    z_tc = window_means("pseudobulk_tc_cole.tsv", "tc", ["g1", "g2"])
+    gamma_tc = z_tc.mean(0) - x_tc.mean(0)
+    ell_tc = np.log((z_tc.std(0, ddof=1) + SCALE_EPS) / (x_tc.std(0, ddof=1) + SCALE_EPS))
+    levels = window_means("pseudobulk_cl_cole.tsv", "cl", ["g1", "g2", "late"]).mean(0)
+    # Two estimation levels: b_1..b_9 are the linear quantiles of {level g1, level g2}.
+    low, high = sorted(levels[:2])
+    breakpoints = [low + k / 10 * (high - low) for k in range(1, 10)]
+    decile = 1 + sum(levels[2] > point for point in breakpoints)
+    in_decile = [1 + sum(level > point for point in breakpoints) == decile for level in levels[:2]]
+    late = pd.read_csv(phase1 / "late_gene_rules.tsv", sep="\t").iloc[0]
+    assert late["wbgene"] == "late" and late["flag"] == "bracket_offset"
+    assert late["level"] == pytest.approx(levels[2])
+    assert late["decile"] == decile
+    assert late["gamma_bar"] == pytest.approx(gamma_tc[in_decile].mean())
+    assert late["ell_bar"] == pytest.approx(ell_tc[in_decile].mean())
+    borrowing = pd.read_csv(phase1 / "borrowing_check.tsv", sep="\t").set_index("method")
+    assert borrowing["n_genes"].tolist() == [2, 2]
+    assert borrowing["n_genes_excluded"].tolist() == [0, 0]
+    tc_b1_loao = d7.loc[
+        (d7["method"] == "B1") & (d7["segment"] == "tc") & (d7["scheme"] == "LOAO")
+    ].iloc[0]
+    # Every tc evaluation gene is cl-expressed here, so the B1 row is B1's tc LOAO row.
+    assert borrowing.loc["B1", "r_raw"] == pytest.approx(float(tc_b1_loao["r_raw"]))
+    assert borrowing.loc["B1", "r0"] == pytest.approx(float(tc_b1_loao["r0"]))
+    assert borrowing.loc["borrowed", "r0"] == pytest.approx(float(tc_b1_loao["r0"]))
 
     lobo = d7.loc[(d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOBO")]
     assert set(lobo["fold"]) == {"b1", "b2", "pooled"}

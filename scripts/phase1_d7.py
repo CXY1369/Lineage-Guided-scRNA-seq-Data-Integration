@@ -50,9 +50,12 @@ from lgi.endpoint import (
     interpolate_24,
     jackknife,
     phase3_choice,
+    r0_inverse,
+    r_raw,
     v6_alignment,
     v6_positions,
     v9,
+    v_weights,
 )
 from lgi.errors import DataContractError
 from lgi.labels import parse_label_set, serialize_label_set
@@ -1702,6 +1705,101 @@ def _late_gene_rules(
     return result
 
 
+def _borrowing_genes(
+    tc_config: dict[str, object], cl_config: dict[str, object]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the tc primary genes the borrowing check scores, and those it excludes."""
+    cl_expressed = np.isfinite(_cl_levels(tc_config, cl_config))
+    evaluation = np.asarray(tc_config["design"]["evaluation_mask"], dtype=bool)
+    return evaluation & cl_expressed, evaluation & ~cl_expressed
+
+
+def _borrowing_check(
+    groups: pd.DataFrame,
+    tc_config: dict[str, object],
+    cl_config: dict[str, object],
+    r0: pd.DataFrame,
+) -> pd.DataFrame:
+    """Score §7's borrowing check: tc LOAO with each gene's map replaced by its decile priors."""
+    design = tc_config["design"]
+    draw = tc_config["draw"]
+    estimation_mask = np.asarray(tc_config["estimation_mask"], dtype=bool)
+    sigma_source = np.asarray(tc_config["sigma_source"], dtype=float)
+    sigma_target = np.asarray(tc_config["sigma_target"], dtype=float)
+    prior_genes = estimation_mask & _tc_primary_anchored(groups, tc_config)
+    tc_levels = _cl_levels(tc_config, cl_config)
+    entered, excluded = _borrowing_genes(tc_config, cl_config)
+    if not entered.any():
+        raise DataContractError("No tc primary gene is cl-expressed")
+    anchors = design["anchors"]
+    unit_ids = anchors["unit_id"].astype(str).tolist()
+    errors: dict[str, list[np.ndarray]] = {"borrowed": [], "B1": []}
+    variances: dict[str, list[np.ndarray]] = {"borrowed": [], "B1": []}
+    for fold in folds("LOAO", anchors, segment="tc"):
+        x_train, z_train, x_test, z_test, train_counts, test_counts, single_target = _fold_arrays(
+            draw, design, fold, unit_ids
+        )
+        fit = fit_b1(
+            x_train,
+            z_train,
+            estimation_mask,
+            sigma_source,
+            sigma_target,
+            train_counts[:, 0],
+            train_counts[:, 1],
+        )
+        priors = _tc_decile_priors(fit, tc_levels, prior_genes, tc_levels[entered])
+        gamma_bar = priors.gamma_bar[priors.deciles - 1]
+        ell_bar = priors.ell_bar[priors.deciles - 1]
+        if not (np.isfinite(gamma_bar).all() and np.isfinite(ell_bar).all()):
+            raise DataContractError(
+                "A borrowing-check gene falls in a decile with no estimation gene"
+            )
+        predictions = {
+            "borrowed": borrowed_map(x_test[:, entered], fit.m_s[entered], gamma_bar, ell_bar),
+            "B1": predict_b1(fit, x_test)[:, entered],
+        }
+        betas = {"borrowed": np.exp(2.0 * ell_bar), "B1": np.exp(2.0 * fit.ell_star[entered])}
+        for method, prediction in predictions.items():
+            errors[method].append((z_test[:, entered] - prediction).reshape(-1))
+            variances[method].append(
+                v_weights(
+                    sigma_target[entered],
+                    sigma_source[entered],
+                    test_counts[:, 1, None],
+                    test_counts[:, 0, None],
+                    betas[method],
+                    single_target=single_target,
+                ).reshape(-1)
+            )
+    coordinates = _fit_coordinates(draw, design, sigma_source, sigma_target, estimation_mask)
+    p_star, r0_value, out_of_range, _ = r0_inverse(
+        r0, "B1", "tc", "LOAO", coordinates, anchor_set="primary"
+    )
+    rows: list[dict[str, object]] = []
+    for method in ("borrowed", "B1"):
+        error_values = np.concatenate(errors[method])
+        variance_values = np.concatenate(variances[method])
+        raw = r_raw(error_values, variance_values)
+        rows.append(
+            {
+                "segment": "tc",
+                "scheme": "LOAO",
+                "method": method,
+                "n_genes": int(entered.sum()),
+                "n_genes_excluded": int(excluded.sum()),
+                "sum_d2": float(np.sum(error_values**2)),
+                "sum_v": float(np.sum(variance_values)),
+                "r_raw": raw,
+                "r0": r0_value if p_star is not None else np.nan,
+                "r_tilde": raw / r0_value if p_star is not None else np.nan,
+                "out_of_range": bool(out_of_range),
+                "reason": "" if p_star is not None else "no_lattice_point",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
 def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
     """Compute the §4.6 D7 descriptives from every tested fold."""
     rows: list[dict[str, object]] = []
@@ -1856,6 +1954,10 @@ def run(data_root: Path) -> Path:
     groups = _read(data_root, "gene_groups.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     write_tsv(late_output, output_dir / "late_gene_rules.tsv")
+    write_tsv(
+        _borrowing_check(groups, configs["tc"], configs["cl"], r0),
+        output_dir / "borrowing_check.tsv",
+    )
     e2_rows: list[dict[str, object]] = []
     hab_rows: list[dict[str, object]] = []
     v6_rows: list[dict[str, object]] = []
