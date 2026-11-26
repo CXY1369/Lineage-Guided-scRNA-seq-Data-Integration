@@ -273,6 +273,24 @@ def test_decile_priors_and_borrowed_map_use_estimation_levels() -> None:
     np.testing.assert_allclose(mapped, np.array([[3.5]]))
 
 
+def test_decile_priors_average_the_estimation_genes_of_each_decile() -> None:
+    """Check §7's priors: each decile's mean of gamma-hat and l-hat over its estimation genes."""
+    # Breakpoints over the estimation levels {1, 1, 2, 3} (linear, position 3p):
+    # b_1..b_9 = 1, 1, 1, 1.2, 1.5, 1.8, 2.1, 2.4, 2.7. Genes 0 and 1 (level 1) are
+    # both in decile 1; level 2 is in decile 7 (1.8 < 2 <= 2.1); level 3 in decile 10.
+    # Gene 4 is also at level 1 but is not an estimation gene, so its values must
+    # not enter decile 1's mean.
+    priors = decile_priors(
+        np.array([1.0, 1.0, 2.0, 3.0, 1.0]),
+        np.array([1.0, 3.0, 5.0, 7.0, 100.0]),
+        np.array([0.5, 1.5, 0.0, 0.0, 9.0]),
+        np.array([True, True, True, True, False]),
+    )
+    assert priors.deciles.tolist() == [1, 1, 7, 10, 1]
+    assert priors.gamma_bar[0] == pytest.approx(2.0)
+    assert priors.ell_bar[0] == pytest.approx(1.0)
+
+
 def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
     """Check P20/P24's centered bracket offset and shared-cluster deletion variance."""
     interpolated = np.array([[2.0, 4.0], [4.0, 6.0], [6.0, 8.0]])

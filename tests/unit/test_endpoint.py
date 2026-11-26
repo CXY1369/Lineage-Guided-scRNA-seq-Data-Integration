@@ -16,6 +16,7 @@ from scipy.stats import norm
 
 from lgi import anchors as anchor_module
 from lgi import pseudobulk
+from lgi.b1 import SCALE_EPS
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
@@ -937,38 +938,131 @@ def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
     assert len(fit_calls) == 1 + 3 + 4 + 4 + 2 + 2
 
 
-def test_late_gene_rules_report_the_three_specified_strata() -> None:
-    """P21/P25/P36(f): late, borrowed, and outside-tc genes use distinct flags."""
+def _hand_config(
+    genes: list[str],
+    source: list[list[float]],
+    target: list[list[float]],
+    estimation: list[bool],
+    evaluation: list[bool],
+    sigma: float = 0.5,
+) -> dict[str, object]:
+    """Build a segment config whose windows each hold two identical replicates.
+
+    ``source`` and ``target`` are window x gene means, so each window mean is the
+    listed value and every window has n = 2 on both sides.
+    """
+    source_means = np.asarray(source, dtype=float)
+    target_means = np.asarray(target, dtype=float)
+    units = [f"u{index + 1}" for index in range(source_means.shape[0])]
+    source_arrays = [np.vstack([row, row]) for row in source_means]
+    target_arrays = [np.vstack([row, row]) for row in target_means]
+    design = {
+        "anchors": pd.DataFrame({"unit_id": units, "group": ["AB"] * len(units)}),
+        "n_source": [2] * len(units),
+        "n_target": [2] * len(units),
+        "source_replicates": [[f"s_{unit}_0", f"s_{unit}_1"] for unit in units],
+        "target_replicates": [[f"t_{unit}_0", f"t_{unit}_1"] for unit in units],
+        "evaluation_mask": np.asarray(evaluation, dtype=bool),
+    }
+    draw = SimulationResult(
+        source_arrays,
+        target_arrays,
+        source_means,
+        target_means,
+        target_means,
+        np.zeros(len(genes)),
+        np.ones(len(genes)),
+    )
+    return {
+        "genes": genes,
+        "design": design,
+        "draw": draw,
+        "estimation_mask": np.asarray(estimation, dtype=bool),
+        "sigma_source": np.full(len(genes), sigma),
+        "sigma_target": np.full(len(genes), sigma),
+    }
+
+
+def _cl_hand_config(levels: dict[str, float]) -> dict[str, object]:
+    """Build a cl config whose two Cole windows both equal ``levels``.
+
+    The Large side is the Cole side plus 7, so a prior taken from the cl fit
+    would be 7 for every decile, not the B1_tc value.
+    """
+    genes = list(levels)
+    row = [levels[gene] for gene in genes]
+    return _hand_config(
+        genes,
+        [row, row],
+        [[value + 7.0 for value in row]] * 2,
+        [True] * len(genes),
+        [True] * len(genes),
+    )
+
+
+def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
+    """P21/P25/P36(f): the three strata, with priors from B1_tc and cl Cole levels."""
     groups = pd.DataFrame(
         {
-            "wbgene": ["late", "borrowed", "outside", "anchored", "tc_only"],
-            "in_tc": [False, True, False, True, True],
-            "in_cl": [True, True, True, True, False],
-            "no_tc_primary_anchor": [True, True, True, False, True],
-            "late_tc": [True, False, False, True, False],
+            "wbgene": ["late", "borrowed", "outside", "anchored", "tc_only"]
+            + ["a", "b", "c", "d", "e", "s"],
+            "in_tc": [False, True, False, True, True] + [True] * 6,
+            "late_tc": [True, False, False, True, False] + [False] * 5 + [True],
+            "no_tc_primary_anchor": [True, True, True, False, True] + [False] * 5 + [True],
         }
     )
-    config = {
-        "genes": ["late", "borrowed", "outside", "anchored"],
-        "draw": SimpleNamespace(
-            source_means=np.ones((3, 4)),
-            target_means=np.arange(12, dtype=float).reshape(3, 4),
-        ),
-        "estimation_mask": np.ones(4, dtype=bool),
-        "sigma_source": np.ones(4),
-        "sigma_target": np.ones(4),
-        "design": {"n_source": [2, 2, 2], "n_target": [2, 2, 2]},
-    }
-    result = _late_gene_rules(groups, config, None)
-    assert result["stratum"].tolist() == ["borrowed", "late_tc", "outside_tc_universe"]
+    cl_config = _cl_hand_config(
+        {
+            "a": 1.0,
+            "b": 2.0,
+            "c": 3.0,
+            "e": 10.0,
+            "late": 0.5,
+            "borrowed": 2.0,
+            "outside": 9.0,
+            "anchored": 5.0,
+            "s": 2.0,
+        }
+    )
+    # B1_tc on three windows. Tintori x = 0, 1, 2 for every gene.
+    # a: z = x + 1, b: z = x + 2, d: z = x + 100, e: z = x + 50, s: z = x + 20,
+    # so l-hat = 0; c: z = 2x + 3, so gamma-hat = 5 - 1 = 4 and
+    # l-hat = log((2 + eps)/(1 + eps)).
+    x = [0.0, 1.0, 2.0]
+    tc_config = _hand_config(
+        ["a", "b", "c", "d", "e", "s"],
+        [[value] * 6 for value in x],
+        [[value + 1, value + 2, 2 * value + 3, value + 100, value + 50, value + 20] for value in x],
+        estimation=[True, True, True, True, False, True],
+        evaluation=[False, False, False, False, True, False],
+    )
+    result = _late_gene_rules(groups, cl_config, tc_config)
+    assert result["wbgene"].tolist() == ["borrowed", "late", "outside", "s"]
+    assert result["stratum"].tolist() == [
+        "borrowed",
+        "late_tc",
+        "outside_tc_universe",
+        "late_tc",
+    ]
     assert result["flag"].tolist() == [
         "borrowed_offset",
         "bracket_offset",
         "no_tintori_values",
+        "bracket_offset",
     ]
-    assert result.loc[result["stratum"].eq("outside_tc_universe"), "excluded"].item()
-    assert result["level"].eq(1.0).all()
-    assert "tc_only" not in result["wbgene"].tolist()
+    assert result["excluded"].tolist() == [False, False, True, False]
+    assert result["level"].tolist() == [2.0, 0.5, 9.0, 2.0]
+    # Hand breakpoints: the linear quantiles of {1, 2, 3}, the levels of a, b and c,
+    # the tc estimation genes that are cl-expressed and have a tc primary anchor
+    # (d is not cl-expressed, e is not an estimation gene, and s is primary-silent,
+    # r5.13): b_k = 1 + 0.2 k. So a -> 1, b -> 5 (1.8 < 2 <= 2.0), c -> 10, and the
+    # late genes: borrowed 2.0 -> 5, late 0.5 -> 1, outside 9 -> 10, s 2.0 -> 5.
+    # Had s entered, the breakpoints would be those of {1, 2, 2, 3}, which put
+    # borrowed and s in decile 4 (1.9 < 2 <= 2.0), with b and s averaged there.
+    assert result["decile"].tolist() == [5, 1, 10, 5]
+    assert result["gamma_bar"].tolist() == pytest.approx([2.0, 1.0, 4.0, 2.0])
+    ell_c = np.log((2.0 + SCALE_EPS) / (1.0 + SCALE_EPS))
+    assert result["ell_bar"].tolist() == pytest.approx([0.0, 0.0, ell_c, 0.0])
 
 
 def test_progress_axes_use_widened_timing_midpoints(tmp_path: Path) -> None:
@@ -2611,11 +2705,10 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "flag",
                 "excluded",
                 "gene_count",
-                "decile",
                 "level",
+                "decile",
                 "gamma_bar",
                 "ell_bar",
-                "borrowed_value",
             ],
         ),
         "e2prime.tsv": (

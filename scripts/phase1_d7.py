@@ -26,6 +26,8 @@ import pandas as pd
 from lgi import anchors as anchor_module
 from lgi import census, genegroups, pseudobulk, timing
 from lgi.b1 import (
+    B1Fit,
+    DecilePriors,
     borrowed_map,
     decile_priors,
     fit_b1,
@@ -1601,85 +1603,103 @@ def _phase1_contrasts(
     return result
 
 
+def _cl_levels(tc_config: dict[str, object], cl_config: dict[str, object]) -> np.ndarray:
+    """Return each tc gene's cl Cole level, NaN where the gene is not cl-expressed."""
+    levels = np.asarray(cl_config["draw"].source_means, dtype=float).mean(axis=0)
+    by_gene = dict(zip(cl_config["genes"], levels, strict=True))
+    return np.asarray([by_gene.get(gene, np.nan) for gene in tc_config["genes"]], dtype=float)
+
+
+def _tc_primary_anchored(groups: pd.DataFrame, tc_config: dict[str, object]) -> np.ndarray:
+    """Return, for each tc gene, whether it has a tc primary anchor (not primary-silent)."""
+    flags = dict(zip(groups["wbgene"].astype(str), groups["no_tc_primary_anchor"], strict=True))
+    missing = [gene for gene in tc_config["genes"] if gene not in flags]
+    if missing:
+        raise DataContractError(f"gene_groups.tsv has no row for tc genes {missing[:5]}")
+    return np.asarray([not _flag(flags[gene]) for gene in tc_config["genes"]], dtype=bool)
+
+
+def _tc_decile_priors(
+    fit: B1Fit,
+    tc_levels: np.ndarray,
+    prior_genes: np.ndarray,
+    target_levels: np.ndarray,
+) -> DecilePriors:
+    """Compute §7's decile priors from one B1_tc fit over the cl-expressed tc genes.
+
+    ``prior_genes`` marks the estimation genes with a tc primary anchor (r5.13).
+    """
+    cl_expressed = np.isfinite(tc_levels)
+    prior_mask = np.asarray(prior_genes, dtype=bool) & cl_expressed
+    if not prior_mask.any():
+        raise DataContractError("No tc estimation gene with a tc primary anchor is cl-expressed")
+    return decile_priors(
+        tc_levels[cl_expressed],
+        fit.gamma_hat[cl_expressed],
+        fit.ell_hat[cl_expressed],
+        prior_mask[cl_expressed],
+        target_levels=np.asarray(target_levels, dtype=float),
+    )
+
+
 def _late_gene_rules(
     groups: pd.DataFrame,
-    cl_config: dict[str, object] | None,
-    tc_config: dict[str, object] | None,
+    cl_config: dict[str, object],
+    tc_config: dict[str, object],
 ) -> pd.DataFrame:
-    """Classify the three late-gene strata and report computed counts."""
-    required = {"wbgene", "in_tc", "in_cl", "late_tc", "no_tc_primary_anchor"}
+    """Classify the three late-gene strata and attach B1_tc's decile priors (§7)."""
+    required = {"wbgene", "in_tc", "late_tc", "no_tc_primary_anchor"}
     if not required.issubset(groups.columns):
         raise DataContractError(
             f"gene_groups.tsv is missing columns {sorted(required - set(groups))}"
         )
-    cl_genes = set(cl_config["genes"]) if cl_config is not None else set()
-    priors = None
-    levels = None
-    if cl_config is not None:
-        cl_fit = fit_b1(
-            cl_config["draw"].source_means,
-            cl_config["draw"].target_means,
-            cl_config["estimation_mask"],
-            cl_config["sigma_source"],
-            cl_config["sigma_target"],
-            np.asarray(cl_config["design"]["n_source"]),
-            np.asarray(cl_config["design"]["n_target"]),
-        )
-        levels = cl_config["draw"].source_means.mean(axis=0)
-        priors = decile_priors(
-            levels,
-            cl_fit.gamma_hat,
-            cl_fit.ell_hat,
-            cl_config["estimation_mask"],
-        )
+    cl_genes = list(cl_config["genes"])
+    cl_levels = np.asarray(cl_config["draw"].source_means, dtype=float).mean(axis=0)
+    tc_fit = fit_b1(
+        tc_config["draw"].source_means,
+        tc_config["draw"].target_means,
+        tc_config["estimation_mask"],
+        tc_config["sigma_source"],
+        tc_config["sigma_target"],
+        np.asarray(tc_config["design"]["n_source"]),
+        np.asarray(tc_config["design"]["n_target"]),
+    )
     rows: list[dict[str, object]] = []
     for _, row in groups.iterrows():
         gene = str(row["wbgene"])
-        late = bool(_flag(pd.Series([row["late_tc"]]))[0])
-        no_primary = bool(_flag(pd.Series([row["no_tc_primary_anchor"]]))[0])
-        if gene not in cl_genes or not no_primary:
+        if gene not in cl_genes or not _flag(row["no_tc_primary_anchor"]):
             continue
-        if late:
-            stratum = "late_tc"
-            flag = "bracket_offset"
-        elif "in_tc" in groups and bool(_flag(pd.Series([row["in_tc"]])[0])):
-            stratum = "borrowed"
-            flag = "borrowed_offset"
+        if _flag(row["late_tc"]):
+            stratum, flag = "late_tc", "bracket_offset"
+        elif _flag(row["in_tc"]):
+            stratum, flag = "borrowed", "borrowed_offset"
         else:
-            stratum = "outside_tc_universe"
-            flag = "no_tintori_values"
-        output: dict[str, object] = {
-            "wbgene": gene,
-            "stratum": stratum,
-            "flag": flag,
-            "excluded": flag == "no_tintori_values",
-            "gene_count": 1,
-        }
-        if priors is not None and levels is not None:
-            index = cl_config["genes"].index(gene)
-            decile = int(priors.deciles[index])
-            gamma = float(priors.gamma_bar[decile - 1])
-            ell = float(priors.ell_bar[decile - 1])
-            output.update(
-                {
-                    "decile": decile,
-                    "level": float(levels[index]),
-                    "gamma_bar": gamma,
-                    "ell_bar": ell,
-                    "borrowed_value": float(
-                        borrowed_map(
-                            np.asarray([levels[index]]),
-                            np.asarray([levels[index]]),
-                            np.asarray([gamma]),
-                            np.asarray([ell]),
-                        )[0]
-                    ),
-                }
-            )
-        rows.append(output)
+            stratum, flag = "outside_tc_universe", "no_tintori_values"
+        rows.append(
+            {
+                "wbgene": gene,
+                "stratum": stratum,
+                "flag": flag,
+                "excluded": flag == "no_tintori_values",
+                "gene_count": 1,
+                "level": float(cl_levels[cl_genes.index(gene)]),
+            }
+        )
     if not rows:
         raise DataContractError("gene_groups.tsv has no cl-expressed late-gene rows")
-    return pd.DataFrame(rows).sort_values("wbgene", ignore_index=True)
+    result = pd.DataFrame(rows).sort_values("wbgene", ignore_index=True)
+    priors = _tc_decile_priors(
+        tc_fit,
+        _cl_levels(tc_config, cl_config),
+        tc_config["estimation_mask"] & _tc_primary_anchored(groups, tc_config),
+        result["level"].to_numpy(float),
+    )
+    result["decile"] = priors.deciles
+    result["gamma_bar"] = priors.gamma_bar[priors.deciles - 1]
+    result["ell_bar"] = priors.ell_bar[priors.deciles - 1]
+    if not np.isfinite(result[["gamma_bar", "ell_bar"]].to_numpy(float)).all():
+        raise DataContractError("A late gene falls in a decile with no estimation gene")
+    return result
 
 
 def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
@@ -1834,7 +1854,7 @@ def run(data_root: Path) -> Path:
     )
     write_tsv(v9_output, output_dir / "v9.tsv")
     groups = _read(data_root, "gene_groups.tsv")
-    late_output = _late_gene_rules(groups, configs.get("cl"), configs.get("tc"))
+    late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     write_tsv(late_output, output_dir / "late_gene_rules.tsv")
     e2_rows: list[dict[str, object]] = []
     hab_rows: list[dict[str, object]] = []
