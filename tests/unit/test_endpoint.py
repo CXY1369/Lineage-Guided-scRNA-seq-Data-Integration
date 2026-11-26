@@ -2962,3 +2962,28 @@ def test_phase1_bootstrap_scores_the_remaining_windows_with_full_data_r0(
     assert bool(result["computed"])
     assert float(result["lo"]) == pytest.approx(41.0)
     assert float(result["hi"]) == pytest.approx(41.0)
+
+
+def test_bootstrap_resample_status_scopes_each_rule_to_its_scheme() -> None:
+    """P28b/M41: one resample is kept by LOCO and discarded by leave-stage-out."""
+    anchors = pd.DataFrame(
+        {
+            "unit_id": ["U0022", "U0060", "U0071", "U0079", "U0100", "U0001", "U0097", "U0098"],
+            "clade": ["ABal|ABar", "C", "E", "MS", "P3", "pre", "pre", "pre"],
+            "stage": ["1", "2", "4", "8", "8", "1", "2", "4"],
+            "batch": ["b1"] * 8,
+        }
+    )
+    # The resample keeps four windows: U0022, U0060, U0071 and U0001.
+    kept_units = ["U0022", "U0060", "U0071", "U0001"]
+    draw = {unit: (["x"], np.ones((1, 1))) for unit in kept_units}
+    # LOCO: the tc folds hold out one founder clade each; the three test windows
+    # present here each leave 3 training windows, so no fold trains on fewer than 3.
+    kept, loco_discard = _bootstrap_resample_status("LOCO", anchors, draw, draw, segment="tc")
+    assert kept == kept_units
+    assert not loco_discard
+    # Leave-stage-out: stage "1" holds out U0022 and U0001, leaving 2 training
+    # windows, which is fewer than 3, so this scheme discards the same resample.
+    kept, stage_discard = _bootstrap_resample_status("stage", anchors, draw, draw, segment="tc")
+    assert kept == kept_units
+    assert stage_discard
