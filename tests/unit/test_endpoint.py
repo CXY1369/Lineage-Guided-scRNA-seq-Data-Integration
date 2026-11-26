@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import warnings
-from itertools import product
+from itertools import pairwise, product
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2773,18 +2773,28 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
 
     # Hand-built contrast intervals exercise both Phase 3 branches independently of
     # this root's zero B1g-minus-B1 contrast.
-    assert phase3_choice(
-        {"lo": -0.4, "hi": -0.1, "jackknife_hi": -0.2, "bootstrap_computed": True}, [], []
-    ).primary == "B1g"
-    assert phase3_choice(
-        {"jackknife_hi": -0.2, "bootstrap_computed": False}, [], []
-    ).primary == "B1"
+    assert (
+        phase3_choice(
+            {"lo": -0.4, "hi": -0.1, "jackknife_hi": -0.2, "bootstrap_computed": True}, [], []
+        ).primary
+        == "B1g"
+    )
+    assert (
+        phase3_choice({"jackknife_hi": -0.2, "bootstrap_computed": False}, [], []).primary == "B1"
+    )
     matrix = pd.read_csv(phase1 / "bootstrap_index_matrix.tsv", sep="\t", keep_default_na=False)
     assert matrix.groupby("segment").size().to_dict() == {"cl": 2000, "tc": 2000}
-    for segment, design in (("cl", _observed_segment(root, "cl")["design"]), ("tc", _observed_segment(root, "tc")["design"])):
+    for segment, design in (
+        ("cl", _observed_segment(root, "cl")["design"]),
+        ("tc", _observed_segment(root, "tc")["design"]),
+    ):
         segment_matrix = matrix.loc[matrix["segment"] == segment].sort_values("draw")
-        source_labels = list(dict.fromkeys(label for row in design["source_replicates"] for label in row))
-        target_labels = list(dict.fromkeys(label for row in design["target_replicates"] for label in row))
+        source_labels = list(
+            dict.fromkeys(label for row in design["source_replicates"] for label in row)
+        )
+        target_labels = list(
+            dict.fromkeys(label for row in design["target_replicates"] for label in row)
+        )
         for row in segment_matrix.itertuples(index=False):
             source_indices = [int(value) for value in str(row.source_indices).split("|")]
             target_indices = [int(value) for value in str(row.target_indices).split("|")]
@@ -2804,7 +2814,6 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     good_source = "0|1|2|3|4|5|6|7|0|1"
     good_target = "0|1"
     bad_source = "0|1|2|3|4|5|0|1|2|3"
-    bad_target = "0|1"
     table_one = pd.DataFrame(
         {
             "draw": np.arange(2000),
@@ -2846,7 +2855,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
 def test_phase1_availability_derives_sufficient_from_validity_on_frozen_rows() -> None:
     """P37: both frozen segment lattices are fully valid under the driver rule."""
     from lgi.paths import DERIVED_DIR
-    from scripts.prereg0d1 import TAU_DEC, KAPPA_DEC, ELL0_DEC
+    from scripts.prereg0d1 import ELL0_DEC, KAPPA_DEC, TAU_DEC
 
     frozen = pd.read_csv(
         DERIVED_DIR / "prereg0d1" / "availability.tsv", sep="\t", keep_default_na=False
@@ -2889,9 +2898,9 @@ def test_phase1_availability_rejects_one_high_validity_vertex() -> None:
     derived = _decision_availability(availability, "cl")
     unavailable_cells: set[tuple[int, int, int]] = set()
     expected_cells: set[tuple[int, int, int]] = set()
-    for i, (tau_lo, tau_hi) in enumerate(zip(TAU_DEC, TAU_DEC[1:])):
-        for j, (kappa_lo, kappa_hi) in enumerate(zip(KAPPA_DEC, KAPPA_DEC[1:])):
-            for k, (ell_lo, ell_hi) in enumerate(zip(ELL0_DEC, ELL0_DEC[1:])):
+    for i, (tau_lo, tau_hi) in enumerate(pairwise(TAU_DEC)):
+        for j, (kappa_lo, kappa_hi) in enumerate(pairwise(KAPPA_DEC)):
+            for k, (ell_lo, ell_hi) in enumerate(pairwise(ELL0_DEC)):
                 cell_vertices = {
                     (tau, kappa, ell0)
                     for tau in (tau_lo, tau_hi)

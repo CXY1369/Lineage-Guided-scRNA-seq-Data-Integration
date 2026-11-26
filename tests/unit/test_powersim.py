@@ -278,9 +278,7 @@ def test_worker_uses_independent_generators_for_multiple_datasets() -> None:
         for index in (0, 1)
     ]
     results = [_dataset_worker(task) for task in tasks]
-    expected = [
-        np.random.default_rng([5, 1, 0, index, PREREG_SEED]).normal() for index in (0, 1)
-    ]
+    expected = [np.random.default_rng([5, 1, 0, index, PREREG_SEED]).normal() for index in (0, 1)]
     assert [result["value"] for result in results] == pytest.approx(expected)
 
 
