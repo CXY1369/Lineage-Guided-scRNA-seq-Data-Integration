@@ -708,6 +708,41 @@ def category(lo: float, hi: float, available: bool, margin: float = D7_MARGIN) -
     return "Insufficient evidence"
 
 
+def e2prime_category(lo: float, hi: float, margin: float = D7_MARGIN) -> str:
+    """Apply the E2-prime interpolation rule to a normalized jackknife interval.
+
+    Parameters
+    ----------
+    lo, hi : float
+        Lower and upper endpoints of the normalized E2-prime interval.
+    margin : float, default=0.25
+        D7 equivalence margin.
+
+    Returns
+    -------
+    str
+        ``interpolation supported``, ``interpolation rejected``, or ``undetermined``.
+
+    Raises
+    ------
+    DataContractError
+        If the interval is non-finite or reversed.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §8.3. The rule needs no availability certification, and it
+    does not change the D7 category.
+    """
+    if not np.isfinite([lo, hi]).all() or lo > hi:
+        raise DataContractError(f"E2-prime interval is invalid: ({lo}, {hi})")
+    threshold = 1.0 + float(margin)
+    if hi <= threshold:
+        return "interpolation supported"
+    if lo > threshold:
+        return "interpolation rejected"
+    return "undetermined"
+
+
 def jackknife(
     value: float,
     deletion_values: Mapping[str, float],

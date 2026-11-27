@@ -27,6 +27,7 @@ from lgi.endpoint import (
     category,
     decision_cell,
     e2prime,
+    e2prime_category,
     folds,
     hab_position,
     hierarchical_bootstrap,
@@ -887,7 +888,9 @@ def _phase1_fixture_root(root: Path) -> Path:
                 }
             )
     pd.DataFrame(availability_rows).to_csv(prereg / "availability.tsv", sep="\t", index=False)
-    pd.DataFrame({"segment": ["tc"], "r0": [1.0], "r0_se": [0.0]}).to_csv(
+    # E2-prime's null mean differs from every r0.tsv row, so a driver that normalizes
+    # E2-prime by r0.tsv gives another R-tilde.
+    pd.DataFrame({"segment": ["tc"], "r0": [4.0], "r0_se": [0.0]}).to_csv(
         prereg / "e2prime_r0.tsv", sep="\t", index=False
     )
     return root
@@ -1044,62 +1047,194 @@ def test_phase1_contrasts_receives_only_its_segment_availability(
     assert seen and all(set(frame["segment"]) == {"cl"} for frame in seen)
 
 
-def test_e2prime_jackknife_refits_primary_b1_for_each_deletion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """P36(c): every E2-prime jackknife deletion refits B1_tc."""
+def _e2prime_hand_inputs(
+    tintori_labels: tuple[str, ...] = ("e1", "e2", "e3"),
+    cole15_labels: tuple[str, ...] = ("c1", "c2"),
+    cole28_labels: tuple[str, ...] = ("d1", "d2", "d3"),
+) -> tuple[dict[str, np.ndarray], dict[str, object]]:
+    """Build one-gene Ea states and a two-window primary design for E2-prime.
+
+    Primary windows: Tintori (source) s1, s2 | s1, s3 and Cole (target) t1, t2 | t1, t3.
+    """
     states = {
-        "cole15": np.arange(6.0).reshape(3, 2),
-        "cole28": np.arange(8.0).reshape(4, 2),
-        "tintori": np.arange(8.0).reshape(4, 2),
+        "cole15": np.array([[1.0], [3.0]]),
+        "cole28": np.array([[2.0], [4.0], [6.0]]),
+        "tintori": np.array([[0.0], [2.0], [4.0]]),
+        "cole15_labels": np.array(cole15_labels),
+        "cole28_labels": np.array(cole28_labels),
+        "tintori_labels": np.array(tintori_labels),
     }
-    source = [np.array([[1.0, 2.0], [1.1, 2.1]]) for _ in range(3)]
-    target = [np.array([[2.0, 3.0], [2.1, 3.1]]) for _ in range(3)]
+    source = [np.array([[0.0], [2.0]]), np.array([[4.0], [6.0]])]
+    target = [np.array([[1.0], [3.0]]), np.array([[5.0], [7.0]])]
     draw = SimulationResult(
         source,
         target,
         np.asarray([value.mean(axis=0) for value in source]),
         np.asarray([value.mean(axis=0) for value in target]),
         np.asarray([value.mean(axis=0) for value in target]),
-        np.zeros(2),
-        np.ones(2),
+        np.zeros(1),
+        np.ones(1),
     )
     config = {
-        "genes": ["g1", "g2"],
+        "genes": ["g1"],
         "draw": draw,
-        "estimation_mask": np.array([True, True]),
-        "evaluation_mask": np.array([True, True]),
-        "sigma_source": np.ones(2),
-        "sigma_target": np.ones(2),
+        "estimation_mask": np.array([True]),
+        "evaluation_mask": np.array([True]),
+        "sigma_source": np.ones(1),
+        "sigma_target": np.ones(1),
         "design": {
-            "n_source": [2, 2, 2],
-            "n_target": [2, 2, 2],
-            "source_replicates": [["s1", "s2"]] * 3,
-            "target_replicates": [["t1", "t2"]] * 3,
+            "n_source": [2, 2],
+            "n_target": [2, 2],
+            "source_replicates": [["s1", "s2"], ["s1", "s3"]],
+            "target_replicates": [["t1", "t2"], ["t1", "t3"]],
         },
     }
-    fit_calls: list[tuple[int, int]] = []
+    return states, config
 
-    monkeypatch.setattr("scripts.phase1_d7._e2prime_states", lambda _root, _genes: states)
+
+def _offset_b1(monkeypatch: pytest.MonkeyPatch, fit_calls: list[float]) -> None:
+    """Stub B1 as y = x + (mean target window mean - mean source window mean)."""
 
     def fake_fit(source_means, target_means, *args):
-        fit_calls.append((len(source_means), len(target_means)))
-        return SimpleNamespace(ell_star=np.zeros(2))
+        offset = float(np.mean(target_means) - np.mean(source_means))
+        fit_calls.append(offset)
+        return SimpleNamespace(ell_star=np.zeros(1), offset=offset)
 
     monkeypatch.setattr("scripts.phase1_d7.fit_b1", fake_fit)
     monkeypatch.setattr(
-        "scripts.phase1_d7.predict_b1",
-        lambda _fit, values: np.asarray(values),
+        "scripts.phase1_d7.predict_b1", lambda fit, values: np.asarray(values) + fit.offset
     )
-    monkeypatch.setattr("scripts.phase1_d7.e2prime", lambda *_args: 1.0)
+
+
+@pytest.mark.parametrize("lam", [11.0 / 30.0, 0.5])
+def test_e2prime_hand_values_cover_ea_embryos_and_primary_replicates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lam: float
+) -> None:
+    """P36(c): R-tilde, se_J, [L, U] and the §8.3 category by hand, from e2prime_r0.tsv.
+
+    The second case sets LAMBDA_24 = 0.5, so the interpolation and V must both read it.
+    """
+    states, config = _e2prime_hand_inputs()
+    monkeypatch.setattr("scripts.phase1_d7._e2prime_states", lambda _root, _genes: states)
+    monkeypatch.setattr("scripts.phase1_d7.LAMBDA_24", lam)
+    fit_calls: list[float] = []
+    _offset_b1(monkeypatch, fit_calls)
+
+    def r(c15: list[float], c28: list[float], tin: list[float], offset: float) -> float:
+        """Write §8.3's one-gene statistic out by hand."""
+        error = (1 - lam) * np.mean(c15) + lam * np.mean(c28) - (np.mean(tin) + offset)
+        variance = (1 - lam) ** 2 / len(c15) + lam**2 / len(c28) + 1.0 / len(tin)
+        return float(error**2 / variance)
+
+    c15, c28, tin = [1.0, 3.0], [2.0, 4.0, 6.0], [0.0, 2.0, 4.0]
+    # Full offset: target windows (2, 6) minus source windows (1, 5) = 1.
+    value = r(c15, c28, tin, 1.0)
+    tintori_deletions = [
+        r(c15, c28, [2.0, 4.0], 1.0),  # Ea e1
+        r(c15, c28, [0.0, 4.0], 1.0),  # Ea e2
+        r(c15, c28, [0.0, 2.0], 1.0),  # Ea e3
+        r(c15, c28, tin, 4.0 - 4.0),  # primary s1: source windows (2, 6)
+        r(c15, c28, tin, 4.0 - 2.5),  # primary s2: source windows (0, 5)
+        r(c15, c28, tin, 4.0 - 2.5),  # primary s3: source windows (1, 4)
+    ]
+    cole_deletions = [
+        r([3.0], c28, tin, 1.0),  # Ea c1
+        r([1.0], c28, tin, 1.0),  # Ea c2
+        r(c15, [4.0, 6.0], tin, 1.0),  # Ea d1
+        r(c15, [2.0, 6.0], tin, 1.0),  # Ea d2
+        r(c15, [2.0, 4.0], tin, 1.0),  # Ea d3
+        r(c15, c28, tin, 5.0 - 3.0),  # primary t1: target windows (3, 7)
+        r(c15, c28, tin, 3.5 - 3.0),  # primary t2: target windows (1, 6)
+        r(c15, c28, tin, 3.5 - 3.0),  # primary t3: target windows (2, 5)
+    ]
+    se2 = 0.0
+    for group in (tintori_deletions, cole_deletions):
+        n = len(group)
+        se2 += (n - 1) / n * float(np.sum((np.asarray(group) - np.mean(group)) ** 2))
+    r0 = 2.0
+    se = np.sqrt(se2) / r0
     result = _e2prime_phase1(
         tmp_path,
         config,
-        pd.DataFrame({"segment": ["tc"], "r0": [1.0]}),
+        pd.DataFrame({"segment": ["cl", "tc"], "r0": [9.0, r0]}),
     )
-    assert result["r_tilde"] == pytest.approx(1.0)
-    # Full data, 3 Cole-15, 4 Cole-28, 4 Tintori Ea, and 2+2 primary deletions.
-    assert len(fit_calls) == 1 + 3 + 4 + 4 + 2 + 2
+    assert result["status"] == "computed"
+    assert result["r0"] == pytest.approx(r0)
+    assert result["r_e2prime"] == pytest.approx(value)
+    assert result["r_tilde"] == pytest.approx(value / r0)
+    assert result["jackknife_se"] == pytest.approx(se)
+    assert result["jackknife_lo"] == pytest.approx(value / r0 - 1.6448536 * se)
+    assert result["jackknife_hi"] == pytest.approx(value / r0 + 1.6448536 * se)
+    lo, hi = value / r0 - 1.6448536 * se, value / r0 + 1.6448536 * se
+    assert result["category"] == (
+        "interpolation supported"
+        if hi <= 1.25
+        else "interpolation rejected"
+        if lo > 1.25
+        else "undetermined"
+    )
+    # One full fit, reused by the 8 Ea deletions, and one refit per primary replicate.
+    assert fit_calls == pytest.approx([1.0, 0.0, 1.5, 1.5, 2.0, 0.5, 0.5])
+
+
+@pytest.mark.parametrize(
+    "overlap",
+    [
+        {"tintori_labels": ("e1", "s2", "e3")},
+        {"cole15_labels": ("c1", "t3")},
+        {"cole28_labels": ("d1", "t2", "d3")},
+    ],
+)
+def test_e2prime_rejects_an_ea_embryo_that_is_a_primary_replicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlap: dict[str, tuple[str, ...]]
+) -> None:
+    """G6: separate Ea and primary deletions are valid only for disjoint embryos."""
+    states, config = _e2prime_hand_inputs(**overlap)
+    monkeypatch.setattr("scripts.phase1_d7._e2prime_states", lambda _root, _genes: states)
+    _offset_b1(monkeypatch, [])
+    with pytest.raises(DataContractError, match="also tc primary replicates"):
+        _e2prime_phase1(tmp_path, config, pd.DataFrame({"segment": ["tc"], "r0": [1.0]}))
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        pd.DataFrame({"segment": ["cl"], "r0": [1.0]}),
+        pd.DataFrame({"segment": ["tc", "tc"], "r0": [1.0, 2.0]}),
+        pd.DataFrame({"segment": ["tc"], "r0": [0.0]}),
+        pd.DataFrame({"segment": ["tc"], "r0": [np.nan]}),
+    ],
+)
+def test_e2prime_needs_one_finite_positive_tc_r0(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, table: pd.DataFrame
+) -> None:
+    """G3: E2-prime reads exactly one finite, positive tc row of e2prime_r0.tsv."""
+    states, config = _e2prime_hand_inputs()
+    monkeypatch.setattr("scripts.phase1_d7._e2prime_states", lambda _root, _genes: states)
+    _offset_b1(monkeypatch, [])
+    with pytest.raises(DataContractError, match="e2prime_r0.tsv"):
+        _e2prime_phase1(tmp_path, config, table)
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi", "expected"),
+    [
+        (0.5, 1.25, "interpolation supported"),
+        (0.5, 1.2500001, "undetermined"),
+        (1.25, 2.0, "undetermined"),
+        (1.2500001, 2.0, "interpolation rejected"),
+    ],
+)
+def test_e2prime_category_boundaries(lo: float, hi: float, expected: str) -> None:
+    """G5: §8.3's three strings, with U <= 1 + margin and L > 1 + margin."""
+    assert e2prime_category(lo, hi) == expected
+
+
+@pytest.mark.parametrize(("lo", "hi"), [(np.nan, 1.0), (2.0, 1.0)])
+def test_e2prime_category_rejects_invalid_intervals(lo: float, hi: float) -> None:
+    """G5: an invalid interval raises rather than getting a category."""
+    with pytest.raises(DataContractError, match="E2-prime interval is invalid"):
+        e2prime_category(lo, hi)
 
 
 def _hand_config(
@@ -1548,10 +1683,15 @@ def test_v9_phase1_refits_each_cole_embryo_in_the_chain() -> None:
     assert result["v9_e"].notna().all()
 
 
+@pytest.mark.parametrize("n_tintori", [4, 3])
 def test_e2prime_states_build_from_u0073_h5ad_pseudobulks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, n_tintori: int
 ) -> None:
-    """P36(c): E2-prime states are built from the U0073 bracket windows."""
+    """P36(c): E2-prime states are built from the U0073 bracket windows.
+
+    The Tintori count is checked against the frozen p3_n_complete_a (R-5), so a root
+    with 3 complete Tintori embryos loads 3.
+    """
     from types import SimpleNamespace
 
     for relative in ("unitwin_tintori_cole.tsv", "tintori_bracket.tsv"):
@@ -1569,6 +1709,7 @@ def test_e2prime_states_build_from_u0073_h5ad_pseudobulks(
                         "cells": "Ea",
                         "stage_a": "16-cell",
                         "stage_b": "15",
+                        "p3_n_complete_a": n_tintori,
                         "p3_complete_embryos_a": "T16_r1;T16_r3;T16_r7;T16_r8",
                         "p3_complete_embryos_b": "C15_1;C15_2;C15_3",
                     },
@@ -1615,16 +1756,20 @@ def test_e2prime_states_build_from_u0073_h5ad_pseudobulks(
         calls.append((row["stage_b"], side))
         count = 3 if row["stage_b"] == "15" else 4
         if side == "a":
-            count = 4
+            count = n_tintori
         return pd.DataFrame({"replicate": [f"r{i}" for i in range(count)]}), np.ones((count, 2))
 
     monkeypatch.setattr("scripts.phase1_d7.pseudobulk.replicate_pseudobulks", fake_pseudobulk)
     states = _e2prime_states(tmp_path, ["g1", "g2"])
     assert {key: value.shape[0] for key, value in states.items()} == {
         "cole15": 3,
+        "cole15_labels": 3,
         "cole28": 4,
-        "tintori": 4,
+        "cole28_labels": 4,
+        "tintori": n_tintori,
+        "tintori_labels": n_tintori,
     }
+    assert states["tintori_labels"].tolist() == [f"r{i}" for i in range(n_tintori)]
     assert calls == [("15", "b"), ("28", "b"), ("15", "a")]
 
 
@@ -3344,6 +3489,17 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     assert borrowing.loc["B1", "r_raw"] == pytest.approx(float(tc_b1_loao["r_raw"]))
     assert borrowing.loc["B1", "r0"] == pytest.approx(float(tc_b1_loao["r0"]))
     assert borrowing.loc["borrowed", "r0"] == pytest.approx(float(tc_b1_loao["r0"]))
+
+    # P36(c), G3: E2-prime is normalized by e2prime_r0.tsv (4.0), not by r0.tsv (1.0).
+    e2 = pd.read_csv(phase1 / "e2prime.tsv", sep="\t", keep_default_na=False)
+    e2_tc = e2.loc[e2["segment"] == "tc"].iloc[0]
+    assert e2_tc["status"] == "computed"
+    assert float(e2_tc["r0"]) == 4.0
+    assert float(e2_tc["r_tilde"]) == pytest.approx(float(e2_tc["r_e2prime"]) / 4.0)
+    assert e2_tc["category"] == e2prime_category(
+        float(e2_tc["jackknife_lo"]), float(e2_tc["jackknife_hi"])
+    )
+    assert e2.loc[e2["segment"] == "cl", "status"].tolist() == ["not_applicable"]
 
     lobo = d7.loc[(d7["method"] == "B1") & (d7["segment"] == "cl") & (d7["scheme"] == "LOBO")]
     assert set(lobo["fold"]) == {"b1", "b2", "pooled"}

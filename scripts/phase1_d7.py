@@ -44,8 +44,8 @@ from lgi.endpoint import (
     BootstrapDiscard,
     _bootstrap_resample_status,
     _clade_from_cells,
-    category,
     e2prime,
+    e2prime_category,
     folds,
     hab_position,
     hierarchical_bootstrap,
@@ -708,7 +708,7 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
 
 
 def _e2prime_states(root: Path, genes: Sequence[str]) -> dict[str, np.ndarray]:
-    """Build the U0073 Ea bracket states from the frozen AnnData inputs."""
+    """Build the U0073 Ea bracket states and their embryo labels from the AnnData inputs."""
     unitwin = _read(root, "unitwin_tintori_cole.tsv")
     bracket = _read(root, "tintori_bracket.tsv")
     selected = bracket.loc[bracket["interpolation_check_unit"].map(_flag).astype(bool)]
@@ -734,7 +734,7 @@ def _e2prime_states(root: Path, genes: Sequence[str]) -> dict[str, np.ndarray]:
         tintori_position = tintori_adata.var_names.get_indexer([str(gene) for gene in genes])
         if (tintori_position < 0).any():
             raise DataContractError("Tintori AnnData is missing E2-prime genes")
-        cole_values: dict[str, np.ndarray] = {}
+        states: dict[str, np.ndarray] = {}
         for stage, frame in rows.items():
             metadata, values = pseudobulk.replicate_pseudobulks(
                 frame.iloc[0].to_dict(), "b", cole_obs, cole_adata
@@ -744,17 +744,19 @@ def _e2prime_states(root: Path, genes: Sequence[str]) -> dict[str, np.ndarray]:
                 raise DataContractError(
                     f"U0073 Cole {stage} complete count is {len(metadata)}, expected {expected}"
                 )
-            cole_values[stage] = values[:, position]
+            states[f"cole{stage}"] = values[:, position]
+            states[f"cole{stage}_labels"] = metadata["replicate"].astype(str).to_numpy()
         metadata, values = pseudobulk.replicate_pseudobulks(
             rows["15"].iloc[0].to_dict(), "a", tintori_obs, tintori_adata
         )
-        if len(metadata) != 4:
-            raise DataContractError(f"U0073 Tintori complete count is {len(metadata)}, expected 4")
-        return {
-            "cole15": cole_values["15"],
-            "cole28": cole_values["28"],
-            "tintori": values[:, tintori_position],
-        }
+        expected = int(rows["15"].iloc[0]["p3_n_complete_a"])
+        if len(metadata) != expected:
+            raise DataContractError(
+                f"U0073 Tintori complete count is {len(metadata)}, expected {expected}"
+            )
+        states["tintori"] = values[:, tintori_position]
+        states["tintori_labels"] = metadata["replicate"].astype(str).to_numpy()
+        return states
     finally:
         cole_adata.file.close()
         tintori_adata.file.close()
@@ -903,13 +905,33 @@ def _bootstrap_summary(
 
 
 def _e2prime_phase1(
-    root: Path, config: dict[str, object], r0_table: pd.DataFrame
+    root: Path, config: dict[str, object], e2prime_r0: pd.DataFrame
 ) -> dict[str, object]:
-    """Compute the Phase 1 Ea interpolation statistic and its jackknife."""
+    """Compute the Phase 1 Ea interpolation statistic and its §4.4 jackknife."""
+    r0_rows = e2prime_r0.loc[e2prime_r0["segment"].astype(str).eq("tc")]
+    if "r0" not in r0_rows or len(r0_rows) != 1:
+        raise DataContractError("e2prime_r0.tsv needs exactly one tc R0 row")
+    r0_value = float(r0_rows.iloc[0]["r0"])
+    if not np.isfinite(r0_value) or r0_value <= 0:
+        raise DataContractError("e2prime_r0.tsv has an invalid tc R0")
     states = _e2prime_states(root, config["genes"])
-    cole15 = np.asarray(states["cole15"], dtype=float)
-    cole28 = np.asarray(states["cole28"], dtype=float)
-    tintori = np.asarray(states["tintori"], dtype=float)
+    arrays = {key: np.asarray(states[key], dtype=float) for key in ("cole15", "cole28", "tintori")}
+    labels = {
+        key: [str(label) for label in states[f"{key}_labels"]]
+        for key in ("cole15", "cole28", "tintori")
+    }
+    primary = {
+        side: sorted(
+            {str(label) for row in config["design"][f"{side}_replicates"] for label in row}
+        )
+        for side in ("source", "target")
+    }
+    overlap = sorted(
+        (set(labels["tintori"]) & set(primary["source"]))
+        | ((set(labels["cole15"]) | set(labels["cole28"])) & set(primary["target"]))
+    )
+    if overlap:
+        raise DataContractError(f"E2-prime Ea embryos are also tc primary replicates: {overlap}")
 
     def fit_primary(draw: SimulationResult):
         """Refit B1_tc on one primary-window deletion state."""
@@ -923,83 +945,61 @@ def _e2prime_phase1(
             np.asarray([array.shape[0] for array in draw.target_replicates]),
         )
 
-    fit = fit_primary(config["draw"])
-
-    def score(
-        left15: np.ndarray,
-        left28: np.ndarray,
-        left_tintori: np.ndarray,
-        current_fit: object,
-    ) -> float:
-        interpolation = interpolate_24(left15.mean(axis=0), left28.mean(axis=0))
-        predicted = predict_b1(current_fit, left_tintori.mean(axis=0, keepdims=True))[0]
+    def score(left: Mapping[str, np.ndarray], current_fit: object) -> float:
+        interpolation = interpolate_24(
+            left["cole15"].mean(axis=0), left["cole28"].mean(axis=0), lambda_24=LAMBDA_24
+        )
+        predicted = predict_b1(current_fit, left["tintori"].mean(axis=0, keepdims=True))[0]
         variance = config["sigma_target"] ** 2 * (
-            (1.0 - 11.0 / 30.0) ** 2 / left15.shape[0] + (11.0 / 30.0) ** 2 / left28.shape[0]
+            (1.0 - LAMBDA_24) ** 2 / left["cole15"].shape[0]
+            + LAMBDA_24**2 / left["cole28"].shape[0]
         )
         variance += (
-            np.exp(2.0 * current_fit.ell_star) * config["sigma_source"] ** 2 / left_tintori.shape[0]
+            np.exp(2.0 * current_fit.ell_star)
+            * config["sigma_source"] ** 2
+            / left["tintori"].shape[0]
         )
         mask = np.asarray(config["evaluation_mask"], dtype=bool)
         return float(e2prime(interpolation[mask], predicted[mask], variance[mask]))
 
-    value = score(cole15, cole28, tintori, fit)
+    fit = fit_primary(config["draw"])
+    value = score(arrays, fit)
     deleted: dict[str, float] = {}
-    for index in range(cole15.shape[0]):
-        deleted[f"cole15:{index}"] = score(
-            np.delete(cole15, index, axis=0),
-            cole28,
-            tintori,
-            fit_primary(config["draw"]),
-        )
-    for index in range(cole28.shape[0]):
-        deleted[f"cole28:{index}"] = score(
-            cole15,
-            np.delete(cole28, index, axis=0),
-            tintori,
-            fit_primary(config["draw"]),
-        )
-    for index in range(tintori.shape[0]):
-        deleted[f"tintori:{index}"] = score(
-            cole15,
-            cole28,
-            np.delete(tintori, index, axis=0),
-            fit_primary(config["draw"]),
-        )
-    for side in ("source", "target"):
-        labels = sorted(
-            {str(label) for row in config["design"][f"{side}_replicates"] for label in row}
-        )
-        for label in labels:
+    clusters: dict[str, list[str]] = {"tintori": [], "cole": []}
+    ea_embryos = {
+        "tintori": list(dict.fromkeys(labels["tintori"])),
+        "cole": list(dict.fromkeys(labels["cole15"] + labels["cole28"])),
+    }
+    for dataset, embryos in ea_embryos.items():
+        keys = ("tintori",) if dataset == "tintori" else ("cole15", "cole28")
+        for embryo in embryos:
+            left = dict(arrays)
+            for key in keys:
+                keep = np.asarray([label != embryo for label in labels[key]], dtype=bool)
+                if not keep.any():
+                    raise DataContractError(f"E2-prime deletion of {embryo} empties {key}")
+                left[key] = arrays[key][keep]
+            name = f"ea_{dataset}:{embryo}"
+            deleted[name] = score(left, fit)
+            clusters[dataset].append(name)
+    for side, dataset in (("source", "tintori"), ("target", "cole")):
+        for label in primary[side]:
             deleted_draw = _delete_replicate(config["draw"], config["design"], side, label)
-            deleted[f"primary_{side}:{label}"] = score(
-                cole15,
-                cole28,
-                tintori,
-                fit_primary(deleted_draw),
-            )
-    jk = jackknife(
-        value,
-        deleted,
-        [f"cole15:{index}" for index in range(cole15.shape[0])]
-        + [f"cole28:{index}" for index in range(cole28.shape[0])],
-        [f"tintori:{index}" for index in range(tintori.shape[0])],
-    )
-    r0_rows = r0_table.loc[r0_table["segment"].astype(str).eq("tc")]
-    if "r0" not in r0_rows or r0_rows.empty:
-        raise DataContractError("e2prime_r0.tsv has no tc R0")
-    r0_value = float(r0_rows.iloc[0]["r0"])
-    if not np.isfinite(r0_value) or r0_value <= 0:
-        raise DataContractError("e2prime_r0.tsv has an invalid tc R0")
-    normalized = value / r0_value
+            name = f"primary_{dataset}:{label}"
+            deleted[name] = score(arrays, fit_primary(deleted_draw))
+            clusters[dataset].append(name)
+    jk = jackknife(value, deleted, clusters["tintori"], clusters["cole"])
+    lo, hi = jk.lo / r0_value, jk.hi / r0_value
     return {
         "segment": "tc",
         "r_e2prime": value,
+        "status": "computed",
         "r0": r0_value,
-        "r_tilde": normalized,
+        "r_tilde": value / r0_value,
         "jackknife_se": jk.se / r0_value,
-        "jackknife_lo": jk.lo / r0_value,
-        "jackknife_hi": jk.hi / r0_value,
-        "category": category(jk.lo / r0_value, jk.hi / r0_value, True),
+        "jackknife_lo": lo,
+        "jackknife_hi": hi,
+        "category": e2prime_category(lo, hi),
     }
 
 
@@ -2262,7 +2262,7 @@ def run(data_root: Path) -> Path:
     v6_rows: list[dict[str, object]] = []
     for segment, config in configs.items():
         if segment == "tc":
-            e2_rows.append(_e2prime_phase1(data_root, config, r0))
+            e2_rows.append(_e2prime_phase1(data_root, config, _read(data_root, "e2prime_r0.tsv")))
         else:
             e2_rows.append({"segment": segment, "r_e2prime": np.nan, "status": "not_applicable"})
         if segment == "tc":

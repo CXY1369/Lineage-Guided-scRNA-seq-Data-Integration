@@ -11,6 +11,7 @@ from lgi.paths import DERIVED_DIR
 from scripts.phase1_d7 import (
     _bracket_inputs,
     _bracket_rows,
+    _e2prime_states,
     _lobo_refit_draws,
     _observed_segment,
     _rebuild_lobo_eligibility,
@@ -444,3 +445,30 @@ def test_s7_h5ad_builds_reproduce_the_tc_pseudobulks() -> None:
         assert np.isfinite(values).all()
     # The 6 units share only 6 distinct Tintori embryos (design note §7.1).
     assert len({embryo for ids, _ in tintori_units.values() for embryo in ids}) == 6
+
+    # D12 (FR5-2b): E2-prime's Ea states carry replicates.tsv's U0073 embryo labels
+    # (Figure 1 of the FR5-2b design note), and none is a tc primary replicate.
+    replicates = pd.read_csv(
+        DERIVED_DIR / "expr0c2" / "replicates.tsv",
+        sep="\t",
+        keep_default_na=False,
+        dtype={"replicate": str, "stage_b": str},
+    )
+    tc_rows = replicates.loc[replicates["segment"].eq("tc")]
+    ea_rows = tc_rows.loc[tc_rows["unit_id"].eq("U0073")]
+    ea = _e2prime_states(DERIVED_DIR, genes)
+    expected_ea = {
+        "cole15_labels": ("cole", "15", ["13.2", "14.2", "17.2"]),
+        "cole28_labels": ("cole", "28", ["23", "24.1", "25", "27"]),
+        "tintori_labels": ("tintori", "15", ["T16_r1", "T16_r3", "T16_r7", "T16_r8"]),
+    }
+    for key, (dataset, stage, labels) in expected_ea.items():
+        frozen = ea_rows.loc[ea_rows["dataset"].eq(dataset) & ea_rows["stage_b"].eq(stage)]
+        assert sorted(frozen["replicate"]) == labels
+        assert sorted(ea[key].tolist()) == labels
+        assert ea[key.removesuffix("_labels")].shape == (len(labels), len(genes))
+    primary = set(
+        tc_rows.loc[tc_rows["in_tc_primary"].astype(str).str.lower().eq("true"), "replicate"]
+    )
+    assert len(primary) == 25
+    assert primary.isdisjoint({label for key in expected_ea for label in ea[key]})
