@@ -16,7 +16,7 @@ from scipy.stats import norm
 
 from lgi import anchors as anchor_module
 from lgi import pseudobulk
-from lgi.b1 import SCALE_EPS, fit_b1
+from lgi.b1 import SCALE_EPS, bracket_offset, fit_b1
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
@@ -47,10 +47,12 @@ from scripts.phase1_d7 import (
     _bootstrap_summary,
     _borrowing_check,
     _borrowing_genes,
+    _bracket_rows,
     _decision_availability,
     _e2prime_phase1,
     _e2prime_states,
     _hab_phase1,
+    _late_gene_maps,
     _late_gene_rules,
     _lobo_refit,
     _lobo_refit_draws,
@@ -1002,8 +1004,8 @@ def _cl_hand_config(levels: dict[str, float]) -> dict[str, object]:
     )
 
 
-def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
-    """P21/P25/P36(f): the three strata, with priors from B1_tc and cl Cole levels."""
+def _late_gene_fixture() -> tuple[pd.DataFrame, dict[str, object], dict[str, object]]:
+    """Return the gene groups, cl levels and B1_tc input of the late-gene tests."""
     groups = pd.DataFrame(
         {
             "wbgene": ["late", "borrowed", "outside", "anchored", "tc_only"]
@@ -1020,24 +1022,33 @@ def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
             "c": 3.0,
             "e": 10.0,
             "late": 0.5,
-            "borrowed": 2.0,
+            "borrowed": 9.5,
             "outside": 9.0,
             "anchored": 5.0,
             "s": 2.0,
         }
     )
     # B1_tc on three windows. Tintori x = 0, 1, 2 for every gene.
-    # a: z = x + 1, b: z = x + 2, d: z = x + 100, e: z = x + 50, s: z = x + 20,
-    # so l-hat = 0; c: z = 2x + 3, so gamma-hat = 5 - 1 = 4 and
-    # l-hat = log((2 + eps)/(1 + eps)).
+    # b: z = x + 2, d: z = x + 100, e: z = x + 50, s: z = x + 20, so l-hat = 0;
+    # a: z = 2x + 1 and c: z = 2x + 3, so gamma-hat = 3 - 1 = 2 and 5 - 1 = 4, and
+    # l-hat = log((2 + eps)/(1 + eps)) for both.
     x = [0.0, 1.0, 2.0]
     tc_config = _hand_config(
         ["a", "b", "c", "d", "e", "s"],
         [[value] * 6 for value in x],
-        [[value + 1, value + 2, 2 * value + 3, value + 100, value + 50, value + 20] for value in x],
+        [
+            [2 * value + 1, value + 2, 2 * value + 3, value + 100, value + 50, value + 20]
+            for value in x
+        ],
         estimation=[True, True, True, True, False, True],
         evaluation=[False, False, False, False, True, False],
     )
+    return groups, cl_config, tc_config
+
+
+def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
+    """P21/P25/P36(f): the three strata, with priors from B1_tc and cl Cole levels."""
+    groups, cl_config, tc_config = _late_gene_fixture()
     result = _late_gene_rules(groups, cl_config, tc_config)
     assert result["wbgene"].tolist() == ["borrowed", "late", "outside", "s"]
     assert result["stratum"].tolist() == [
@@ -1053,18 +1064,106 @@ def test_late_gene_rules_use_b1_tc_decile_priors() -> None:
         "bracket_offset",
     ]
     assert result["excluded"].tolist() == [False, False, True, False]
-    assert result["level"].tolist() == [2.0, 0.5, 9.0, 2.0]
+    assert result["level"].tolist() == [9.5, 0.5, 9.0, 2.0]
     # Hand breakpoints: the linear quantiles of {1, 2, 3}, the levels of a, b and c,
     # the tc estimation genes that are cl-expressed and have a tc primary anchor
     # (d is not cl-expressed, e is not an estimation gene, and s is primary-silent,
     # r5.13): b_k = 1 + 0.2 k. So a -> 1, b -> 5 (1.8 < 2 <= 2.0), c -> 10, and the
-    # late genes: borrowed 2.0 -> 5, late 0.5 -> 1, outside 9 -> 10, s 2.0 -> 5.
-    # Had s entered, the breakpoints would be those of {1, 2, 2, 3}, which put
-    # borrowed and s in decile 4 (1.9 < 2 <= 2.0), with b and s averaged there.
-    assert result["decile"].tolist() == [5, 1, 10, 5]
-    assert result["gamma_bar"].tolist() == pytest.approx([2.0, 1.0, 4.0, 2.0])
+    # late genes: borrowed 9.5 -> 10, late 0.5 -> 1, s 2.0 -> 5. Had s entered, the
+    # breakpoints would be those of {1, 2, 2, 3}, which put s in decile 4
+    # (1.9 < 2 <= 2.0), with b and s averaged there.
+    # The outside gene has no Tintori values, so no decile and no prior (D6).
+    assert result["decile"].isna().tolist() == [False, False, True, False]
+    assert result["decile"].dropna().tolist() == [10, 1, 5]
     ell_c = np.log((2.0 + SCALE_EPS) / (1.0 + SCALE_EPS))
-    assert result["ell_bar"].tolist() == pytest.approx([0.0, 0.0, ell_c, 0.0])
+    np.testing.assert_allclose(result["gamma_bar"], [4.0, 2.0, np.nan, 2.0])
+    np.testing.assert_allclose(result["ell_bar"], [ell_c, ell_c, np.nan, 0.0])
+
+
+def test_late_gene_maps_attach_bracket_and_borrowed_parameters() -> None:
+    """P36(f)/D6: the map parameters of each stratum, from the right genes and inputs."""
+    groups, cl_config, tc_config = _late_gene_fixture()
+    rules = _late_gene_rules(groups, cl_config, tc_config)
+    # Bracket arrays over genes in an order unlike tc's; each gene has its own values.
+    bracket_genes = ["late", "s", "a", "b", "c", "borrowed"]
+    step = np.arange(len(bracket_genes), dtype=float)
+    cole_states = {
+        "15:E": (["e1", "e2"], np.vstack([step, step + 2.0])),
+        "28:L": (["l1", "l2"], np.vstack([2.0 * step + 4.0, 2.0 * step + 8.0])),
+    }
+    tintori_units = {"U": (["t1", "t2"], np.vstack([step + 1.0, 3.0 * step + 1.0]))}
+    rows = [("15:E", "28:L", "U")]
+    m_s = {"borrowed": 0.25, "late": 0.75, "s": 1.5}
+    result = _late_gene_maps(
+        rules,
+        groups,
+        cl_config,
+        tc_config,
+        m_s,
+        (rows, cole_states, tintori_units),
+        bracket_genes,
+    )
+    # Hand inputs. The bracket estimation genes are a, b and c (cl-expressed, anchored
+    # estimation genes; s is primary-silent). Their m_S is B1_tc's mean of x = 0, 1, 2.
+    # Deciles: a 1, b 5, c 10, late 1, s 5 (see the test above); gamma_bar and ell_bar
+    # are B1_tc's: decile 1 -> (2, ell_c), decile 5 -> (2, 0), decile 10 -> (4, ell_c).
+    # The late gene's ell_bar is not 0, so its own m_S enters its bracket offset.
+    ell_c = np.log((2.0 + SCALE_EPS) / (1.0 + SCALE_EPS))
+    gamma_bar = np.full(10, np.nan)
+    ell_bar = np.full(10, np.nan)
+    gamma_bar[[0, 4, 9]] = [2.0, 2.0, 4.0]
+    ell_bar[[0, 4, 9]] = [ell_c, 0.0, ell_c]
+    order = [bracket_genes.index(gene) for gene in ["a", "b", "c", "late", "s"]]
+    expected = bracket_offset(
+        rows,
+        {key: (ids, values[:, order]) for key, (ids, values) in cole_states.items()},
+        {key: (ids, values[:, order]) for key, (ids, values) in tintori_units.items()},
+        np.array([1.0, 1.0, 1.0, 0.75, 1.5]),
+        ell_bar,
+        np.array([1, 5, 10, 1, 5]),
+        np.array([True, True, True, False, False]),
+        gamma_bar=gamma_bar,
+        lambda_24=11.0 / 30.0,
+    )
+    # Rows: borrowed, late, outside, s.
+    np.testing.assert_allclose(result["m_s"], [0.25, 0.75, np.nan, 1.5])
+    np.testing.assert_allclose(
+        result["gamma_hat_br"], [np.nan, expected.gamma_hat[3], np.nan, expected.gamma_hat[4]]
+    )
+    np.testing.assert_allclose(
+        result["v_br"], [np.nan, expected.variance[3], np.nan, expected.variance[4]]
+    )
+    np.testing.assert_allclose(
+        result["tau2_br"], [np.nan, expected.tau2_br, np.nan, expected.tau2_br]
+    )
+    late_star = [expected.gamma_star[3], expected.gamma_star[4]]
+    np.testing.assert_allclose(
+        result["gamma_star_br"], [np.nan, late_star[0], np.nan, late_star[1]]
+    )
+    # The borrowed map's offset is gamma_bar of its decile (10); the outside row has none.
+    np.testing.assert_allclose(result["offset"], [4.0, late_star[0], np.nan, late_star[1]])
+
+
+def test_bracket_rows_list_every_row_and_find_each_unit() -> None:
+    """§8.2: every row is listed; only rows with complete Cole embryos on both sides are used."""
+    bracket = pd.DataFrame(
+        {
+            "cell": ["Ea", "Ep", "MSa", "Ca"],
+            "tintori_label": ["Ea", "Ep", "MSx", "Cx"],
+            "earlier": ["Ea", "Ep", "MSa", "Ca"],
+            "later": ["Ea", "Ep", "MSa", "Ca"],
+            "n_complete_cole15": [3, 0, 2, 0],
+            "n_complete_cole28": [4, 2, 0, 0],
+        }
+    )
+    # U1 has two unit-window rows (one per Cole stage), as U0073 has on the real root.
+    unitwin = pd.DataFrame(
+        {"unit_id": ["U1", "U1", "U2", "U3"], "labels_a": ["Ea", "Ea", "Ep", "MSx"]}
+    )
+    listing = _bracket_rows(bracket, unitwin)
+    assert listing["cell"].tolist() == ["Ea", "Ep", "MSa", "Ca"]
+    assert listing["used"].tolist() == [True, False, False, False]
+    assert listing["unit_id"].tolist() == ["U1", "", "", ""]
 
 
 def test_borrowing_check_gene_sets() -> None:
@@ -2737,6 +2836,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "contrasts.tsv",
         "v9.tsv",
         "late_gene_rules.tsv",
+        "bracket_rows.tsv",
         "borrowing_check.tsv",
         "lobo_eligibility.tsv",
         "e2prime.tsv",
@@ -2834,6 +2934,25 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "decile",
                 "gamma_bar",
                 "ell_bar",
+                "m_s",
+                "gamma_hat_br",
+                "v_br",
+                "gamma_star_br",
+                "tau2_br",
+                "offset",
+            ],
+        ),
+        "bracket_rows.tsv": (
+            9,
+            [
+                "cell",
+                "tintori_label",
+                "earlier",
+                "later",
+                "n_complete_cole15",
+                "n_complete_cole28",
+                "used",
+                "unit_id",
             ],
         ),
         "borrowing_check.tsv": (
@@ -2992,6 +3111,58 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     assert late["decile"] == decile
     assert late["gamma_bar"] == pytest.approx(gamma_tc[in_decile].mean())
     assert late["ell_bar"] == pytest.approx(ell_tc[in_decile].mean())
+
+    # The bracket map. Each fixture embryo is one single-cell library, so its value for
+    # a state or unit is that observation's log1p CP10k over the three genes.
+    def per_embryo(dataset: str, obs_ids: list[str]) -> tuple[list[str], np.ndarray]:
+        adata = anndata.read_h5ad(root / "h5ad" / f"{dataset}.h5ad")
+        counts = np.asarray(adata.X, dtype=float)[adata.obs_names.get_indexer(obs_ids)]
+        return obs_ids, np.log1p(1e4 * counts / counts.sum(axis=1, keepdims=True))
+
+    cole_states = {
+        f"{stage}:{cell}": per_embryo("cole", [f"br_{cell}_{stage}_{r}" for r in range(2)])
+        for cell in ("ABal", "ABar")
+        for stage in ("15", "28")
+    }
+    cole_states["15:Ea"] = per_embryo("cole", [f"ea_15_{r}" for r in range(3)])
+    cole_states["28:Ea"] = per_embryo("cole", [f"ea_28_{r}" for r in range(4)])
+    tintori_units = {
+        unit: per_embryo("tintori", [f"br_t_{label}_{r}" for r in range(4)])
+        for unit, label in (("U0008", "ABalx"), ("U0028", "ABarx"), ("U0073", "Ea"))
+    }
+    bracket_rows = (
+        [("15:ABal", "28:ABal", "U0008")] * 4
+        + [("15:ABar", "28:ABar", "U0028")] * 4
+        + [("15:Ea", "28:Ea", "U0073")]
+    )
+    # m_S: B1_tc's own for g1 and g2; for "late", its mean over the tc primary windows.
+    m_late = float(window_means("pseudobulk_tc_tintori.tsv", "tc", ["late"]).mean())
+    estimation_deciles = [1 + sum(level > point for point in breakpoints) for level in levels[:2]]
+    gamma_bar = np.full(10, np.nan)
+    ell_bar = np.full(10, np.nan)
+    for index, gene_decile in enumerate(estimation_deciles):
+        gamma_bar[gene_decile - 1] = gamma_tc[index]
+        ell_bar[gene_decile - 1] = ell_tc[index]
+    expected = bracket_offset(
+        bracket_rows,
+        cole_states,
+        tintori_units,
+        np.array([*x_tc.mean(0), m_late]),
+        ell_bar,
+        np.array([*estimation_deciles, decile]),
+        np.array([True, True, False]),
+        gamma_bar=gamma_bar,
+        lambda_24=11.0 / 30.0,
+    )
+    assert late["m_s"] == pytest.approx(m_late)
+    assert late["gamma_hat_br"] == pytest.approx(expected.gamma_hat[2])
+    assert late["v_br"] == pytest.approx(expected.variance[2])
+    assert late["tau2_br"] == pytest.approx(expected.tau2_br)
+    assert late["gamma_star_br"] == pytest.approx(expected.gamma_star[2])
+    assert late["offset"] == pytest.approx(expected.gamma_star[2])
+    listing = pd.read_csv(phase1 / "bracket_rows.tsv", sep="\t")
+    assert listing["used"].tolist() == [True] * 9
+    assert listing["unit_id"].tolist() == ["U0008"] * 4 + ["U0028"] * 4 + ["U0073"]
     borrowing = pd.read_csv(phase1 / "borrowing_check.tsv", sep="\t").set_index("method")
     assert borrowing["n_genes"].tolist() == [2, 2]
     assert borrowing["n_genes_excluded"].tolist() == [0, 0]

@@ -29,6 +29,7 @@ from lgi.b1 import (
     B1Fit,
     DecilePriors,
     borrowed_map,
+    bracket_offset,
     decile_priors,
     fit_b1,
     fit_b1g,
@@ -38,6 +39,7 @@ from lgi.b1 import (
     predict_b1g,
 )
 from lgi.endpoint import (
+    LAMBDA_24,
     Z_CI,
     BootstrapDiscard,
     _bootstrap_resample_status,
@@ -1697,10 +1699,12 @@ def _late_gene_rules(
         tc_config["estimation_mask"] & _tc_primary_anchored(groups, tc_config),
         result["level"].to_numpy(float),
     )
-    result["decile"] = priors.deciles
-    result["gamma_bar"] = priors.gamma_bar[priors.deciles - 1]
-    result["ell_bar"] = priors.ell_bar[priors.deciles - 1]
-    if not np.isfinite(result[["gamma_bar", "ell_bar"]].to_numpy(float)).all():
+    mapped = ~result["excluded"].to_numpy(bool)
+    result["decile"] = pd.array(np.where(mapped, priors.deciles, 0), dtype="Int64")
+    result.loc[~mapped, "decile"] = pd.NA
+    result["gamma_bar"] = np.where(mapped, priors.gamma_bar[priors.deciles - 1], np.nan)
+    result["ell_bar"] = np.where(mapped, priors.ell_bar[priors.deciles - 1], np.nan)
+    if not np.isfinite(result.loc[mapped, ["gamma_bar", "ell_bar"]].to_numpy(float)).all():
         raise DataContractError("A late gene falls in a decile with no estimation gene")
     return result
 
@@ -1859,6 +1863,91 @@ def _bracket_inputs(
     finally:
         cole_adata.file.close()
         tintori_adata.file.close()
+
+
+def _late_gene_maps(
+    rules: pd.DataFrame,
+    groups: pd.DataFrame,
+    cl_config: dict[str, object],
+    tc_config: dict[str, object],
+    m_s: Mapping[str, float],
+    bracket: tuple[
+        list[tuple[str, str, str]],
+        dict[str, tuple[list[str], np.ndarray]],
+        dict[str, tuple[list[str], np.ndarray]],
+    ],
+    bracket_genes: Sequence[str],
+) -> pd.DataFrame:
+    """Attach §7's bracket and borrowed map parameters to the late-gene rows.
+
+    Every mapped row's map is x -> m_s + offset + exp(ell_bar) (x - m_s).
+    """
+    tc_fit = fit_b1(
+        tc_config["draw"].source_means,
+        tc_config["draw"].target_means,
+        tc_config["estimation_mask"],
+        tc_config["sigma_source"],
+        tc_config["sigma_target"],
+        np.asarray(tc_config["design"]["n_source"]),
+        np.asarray(tc_config["design"]["n_target"]),
+    )
+    tc_levels = _cl_levels(tc_config, cl_config)
+    prior_genes = tc_config["estimation_mask"] & _tc_primary_anchored(groups, tc_config)
+    prior_mask = prior_genes & np.isfinite(tc_levels)
+    late = rules.loc[rules["stratum"].eq("late_tc")]
+    late_genes = late["wbgene"].astype(str).tolist()
+    estimation_genes = np.asarray(tc_config["genes"], dtype=str)[prior_mask].tolist()
+    if set(estimation_genes) & set(late_genes):
+        raise DataContractError("A late gene is among the bracket estimation genes")
+    genes = [*estimation_genes, *late_genes]
+    priors = _tc_decile_priors(
+        tc_fit,
+        tc_levels,
+        prior_genes,
+        np.concatenate([tc_levels[prior_mask], late["level"].to_numpy(float)]),
+    )
+    column = {gene: index for index, gene in enumerate(bracket_genes)}
+    missing = [gene for gene in genes if gene not in column]
+    if missing:
+        raise DataContractError(f"The bracket arrays have no genes {missing[:5]}")
+    selected = np.asarray([column[gene] for gene in genes], dtype=int)
+    rows, cole_states, tintori_units = bracket
+    result = bracket_offset(
+        rows,
+        {key: (ids, values[:, selected]) for key, (ids, values) in cole_states.items()},
+        {key: (ids, values[:, selected]) for key, (ids, values) in tintori_units.items()},
+        np.concatenate(
+            [tc_fit.m_s[prior_mask], np.asarray([m_s[gene] for gene in late_genes], dtype=float)]
+        ),
+        priors.ell_bar,
+        priors.deciles,
+        np.arange(len(genes)) < len(estimation_genes),
+        gamma_bar=priors.gamma_bar,
+        lambda_24=LAMBDA_24,
+    )
+    output = rules.copy()
+    mapped = ~output["excluded"].to_numpy(bool)
+    is_late = output["stratum"].eq("late_tc").to_numpy()
+    output["m_s"] = [
+        float(m_s[gene]) if keep else np.nan
+        for gene, keep in zip(output["wbgene"].astype(str), mapped, strict=True)
+    ]
+    index = {gene: len(estimation_genes) + offset for offset, gene in enumerate(late_genes)}
+    late_index = [index.get(gene, -1) for gene in output["wbgene"].astype(str)]
+    for name, values in (
+        ("gamma_hat_br", result.gamma_hat),
+        ("v_br", result.variance),
+        ("gamma_star_br", result.gamma_star),
+    ):
+        output[name] = [
+            float(values[position]) if flag else np.nan
+            for position, flag in zip(late_index, is_late, strict=True)
+        ]
+    output["tau2_br"] = np.where(is_late, result.tau2_br, np.nan)
+    output["offset"] = np.where(
+        is_late, output["gamma_star_br"], np.where(mapped, output["gamma_bar"], np.nan)
+    )
+    return output
 
 
 def _borrowing_genes(
@@ -2109,7 +2198,37 @@ def run(data_root: Path) -> Path:
     write_tsv(v9_output, output_dir / "v9.tsv")
     groups = _read(data_root, "gene_groups.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
+    mapped_genes = late_output.loc[~late_output["excluded"].astype(bool), "wbgene"].tolist()
+    tintori_primary, _, _, _ = _tc_primary_pseudobulks(data_root, configs["tc"], mapped_genes)
+    m_s = dict(
+        zip(
+            mapped_genes,
+            _tintori_primary_mean(tintori_primary),
+            strict=True,
+        )
+    )
+    bracket_listing = _bracket_rows(
+        _read(data_root, "tintori_bracket.tsv"), _read(data_root, "unitwin_tintori_cole.tsv")
+    )
+    bracket_genes = list(
+        dict.fromkeys(
+            [
+                *configs["tc"]["genes"],
+                *late_output.loc[late_output["stratum"].eq("late_tc"), "wbgene"].astype(str),
+            ]
+        )
+    )
+    late_output = _late_gene_maps(
+        late_output,
+        groups,
+        configs["cl"],
+        configs["tc"],
+        m_s,
+        _bracket_inputs(data_root, bracket_listing, bracket_genes),
+        bracket_genes,
+    )
     write_tsv(late_output, output_dir / "late_gene_rules.tsv")
+    write_tsv(bracket_listing, output_dir / "bracket_rows.tsv")
     write_tsv(
         _borrowing_check(groups, configs["tc"], configs["cl"], r0),
         output_dir / "borrowing_check.tsv",
