@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
+import anndata
 import numpy as np
 import pandas as pd
 import pytest
 
 from lgi.paths import DERIVED_DIR
-from scripts.phase1_d7 import _lobo_refit_draws, _observed_segment, _rebuild_lobo_eligibility
+from scripts.phase1_d7 import (
+    _bracket_inputs,
+    _bracket_rows,
+    _lobo_refit_draws,
+    _observed_segment,
+    _rebuild_lobo_eligibility,
+    _tc_primary_pseudobulks,
+    _tintori_primary_mean,
+)
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
 
@@ -351,3 +360,87 @@ def test_p38_phase1_loader_uses_the_frozen_unit_window_cells() -> None:
             assert design["n_source"][anchors.index.get_loc(unit_id)] == int(source["n"])
             assert design["n_target"][anchors.index.get_loc(unit_id)] == int(target["n"])
         assert anchors.loc["U0037" if segment == "cl" else "U0022", "clade"] == "ABal|ABar"
+
+
+@pytest.mark.data
+def test_s7_h5ad_builds_reproduce_the_tc_pseudobulks() -> None:
+    """§7: the driver's .h5ad builds reproduce 0c2's tc primary pseudobulks.
+
+    The bracket states are built and checked for their embryos and shapes, not their
+    values: 0c2 has no bracket pseudobulks to compare with (author decisions D8, D9).
+    """
+    config = _observed_segment(DERIVED_DIR, "tc")
+    genes = list(config["genes"])
+    tintori, cole, tintori_labels, cole_labels = _tc_primary_pseudobulks(DERIVED_DIR, config, genes)
+    assert len(tintori) == len(cole) == 8
+    assert tintori_labels == config["design"]["source_replicates"]
+    assert cole_labels == config["design"]["target_replicates"]
+    for built, frozen in zip(
+        [*tintori, *cole], [*config["source_arrays"], *config["target_arrays"]], strict=True
+    ):
+        np.testing.assert_allclose(built, frozen, rtol=0, atol=5e-6)
+    # m_S is the mean of the 8 window means, as B1_tc's is, not a mean over replicates.
+    frozen_mean = np.mean([values.mean(axis=0) for values in config["source_arrays"]], axis=0)
+    np.testing.assert_allclose(_tintori_primary_mean(tintori), frozen_mean, rtol=0, atol=5e-6)
+
+    census = DERIVED_DIR / "census0c1"
+    listing = _bracket_rows(
+        pd.read_csv(census / "tintori_bracket.tsv", sep="\t", keep_default_na=False),
+        pd.read_csv(census / "unitwin_tintori_cole.tsv", sep="\t", keep_default_na=False),
+    )
+    assert len(listing) == 24
+    excluded = listing.loc[~listing["used"]]
+    assert sorted(excluded["cell"]) == sorted(
+        ["ABplaa", "ABplap", "ABplpa", "ABplpp", "ABpraa", "ABprap"]
+        + ["ABprpa", "ABprpp", "Ca", "Cp", "MSa", "MSp"]
+    )
+    assert excluded["unit_id"].eq("").all()
+    used = listing.loc[listing["used"]]
+    assert used["cell"].tolist() == [
+        "ABalaa",
+        "ABalap",
+        "ABalpa",
+        "ABalpp",
+        "ABaraa",
+        "ABarap",
+        "ABarpa",
+        "ABarpp",
+        "D",
+        "Ea",
+        "Ep",
+        "P4",
+    ]
+    assert dict(zip(used["tintori_label"], used["unit_id"], strict=True)) == {
+        "ABalx": "U0008",
+        "ABarx": "U0028",
+        "D": "U0068",
+        "Ea": "U0073",
+        "Ep": "U0076",
+        "P4": "U0101",
+    }
+    groups = pd.read_csv(DERIVED_DIR / "expr0c2" / "gene_groups.tsv", sep="\t")
+    flags = groups[["in_tc", "expressed_cl", "no_tc_primary_anchor"]].astype(str).eq("True")
+    mapped = groups.loc[flags.all(axis=1), "wbgene"].astype(str).tolist()
+    assert len(mapped) == 555
+    for name in ("tintori", "cole"):
+        adata = anndata.read_h5ad(DERIVED_DIR / "h5ad" / f"{name}.h5ad", backed="r")
+        try:
+            assert set(mapped) <= set(adata.var_names)
+            assert set(genes) <= set(adata.var_names)
+        finally:
+            adata.file.close()
+
+    rows, cole_states, tintori_units = _bracket_inputs(DERIVED_DIR, listing, mapped)
+    assert [unit for _, _, unit in rows] == used["unit_id"].tolist()
+    assert sorted(tintori_units) == ["U0008", "U0028", "U0068", "U0073", "U0076", "U0101"]
+    expected_states = {f"15:{state}" for state in used["earlier"]}
+    expected_states |= {f"28:{state}" for state in used["later"]}
+    assert set(cole_states) == expected_states
+    for row in used.itertuples(index=False):
+        assert len(cole_states[f"15:{row.earlier}"][0]) == row.n_complete_cole15
+        assert len(cole_states[f"28:{row.later}"][0]) == row.n_complete_cole28
+    for ids, values in [*cole_states.values(), *tintori_units.values()]:
+        assert values.shape == (len(ids), len(mapped))
+        assert np.isfinite(values).all()
+    # The 6 units share only 6 distinct Tintori embryos (design note §7.1).
+    assert len({embryo for ids, _ in tintori_units.values() for embryo in ids}) == 6

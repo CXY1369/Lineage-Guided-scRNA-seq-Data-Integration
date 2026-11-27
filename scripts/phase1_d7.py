@@ -1705,6 +1705,162 @@ def _late_gene_rules(
     return result
 
 
+def _gene_positions(adata: anndata.AnnData, genes: Sequence[str], dataset: str) -> np.ndarray:
+    """Return the column of each requested gene in one AnnData object."""
+    positions = adata.var_names.get_indexer([str(gene) for gene in genes])
+    if (positions < 0).any():
+        missing = [str(gene) for gene, index in zip(genes, positions, strict=True) if index < 0]
+        raise DataContractError(f"{dataset}.h5ad has no genes {missing[:5]}")
+    return positions
+
+
+def _tc_primary_pseudobulks(
+    root: Path, tc_config: dict[str, object], genes: Sequence[str]
+) -> tuple[list[np.ndarray], list[np.ndarray], list[list[str]], list[list[str]]]:
+    """Rebuild the tc primary windows' replicate pseudobulks from the .h5ad files (§7).
+
+    Returns the Tintori (side a) and Cole (side b) replicate arrays over ``genes`` and
+    their replicate labels, in the order of ``tc_config["anchors"]``.
+    """
+    unitwin = _read(root, "unitwin_tintori_cole.tsv")
+    key_columns = ["unit_id", "stage_a", "stage_b"]
+    for column in key_columns:
+        unitwin[column] = unitwin[column].astype(str)
+    tintori_adata = anndata.read_h5ad(_input(root, "h5ad/tintori.h5ad"), backed="r")
+    cole_adata = anndata.read_h5ad(_input(root, "h5ad/cole.h5ad"), backed="r")
+    try:
+        sides = (
+            (
+                "a",
+                anchor_module.observations(tintori_adata.obs.copy()),
+                tintori_adata,
+                _gene_positions(tintori_adata, genes, "tintori"),
+            ),
+            (
+                "b",
+                anchor_module.observations(cole_adata.obs.copy()),
+                cole_adata,
+                _gene_positions(cole_adata, genes, "cole"),
+            ),
+        )
+        arrays: dict[str, list[np.ndarray]] = {"a": [], "b": []}
+        labels: dict[str, list[list[str]]] = {"a": [], "b": []}
+        anchors = tc_config["anchors"][key_columns].astype(str)
+        for anchor in anchors.itertuples(index=False):
+            window = unitwin.loc[
+                unitwin["unit_id"].eq(anchor.unit_id)
+                & unitwin["stage_a"].eq(anchor.stage_a)
+                & unitwin["stage_b"].eq(anchor.stage_b)
+            ]
+            if len(window) != 1:
+                raise DataContractError(f"unitwin_tintori_cole.tsv has no one row for {anchor}")
+            for side, obs, adata, positions in sides:
+                metadata, values = pseudobulk.replicate_pseudobulks(
+                    window.iloc[0].to_dict(), side, obs, adata
+                )
+                if metadata.empty:
+                    raise DataContractError(f"tc primary window {anchor.unit_id} has no replicates")
+                arrays[side].append(values[:, positions])
+                labels[side].append(metadata["replicate"].astype(str).tolist())
+        return arrays["a"], arrays["b"], labels["a"], labels["b"]
+    finally:
+        tintori_adata.file.close()
+        cole_adata.file.close()
+
+
+def _tintori_primary_mean(tintori_primary: Sequence[np.ndarray]) -> np.ndarray:
+    """Return m_S: the mean over the tc primary windows of each window's replicate mean."""
+    return np.mean([values.mean(axis=0) for values in tintori_primary], axis=0)
+
+
+def _bracket_rows(bracket: pd.DataFrame, unitwin: pd.DataFrame) -> pd.DataFrame:
+    """List §8.2's bracket rows, whether each is used, and its Tintori unit."""
+    listing = bracket[["cell", "tintori_label", "earlier", "later"]].astype(str).copy()
+    counts = bracket[["n_complete_cole15", "n_complete_cole28"]].apply(
+        pd.to_numeric, errors="raise"
+    )
+    listing["n_complete_cole15"] = counts["n_complete_cole15"].astype(int).to_numpy()
+    listing["n_complete_cole28"] = counts["n_complete_cole28"].astype(int).to_numpy()
+    listing["used"] = (listing["n_complete_cole15"] > 0) & (listing["n_complete_cole28"] > 0)
+    unit_ids: list[str] = []
+    for row in listing.itertuples(index=False):
+        if not row.used:
+            unit_ids.append("")
+            continue
+        units = unitwin.loc[unitwin["labels_a"].astype(str).eq(row.tintori_label), "unit_id"]
+        found = units.astype(str).unique().tolist()
+        if len(found) != 1:
+            raise DataContractError(f"Bracket label {row.tintori_label!r} has units {found}")
+        unit_ids.append(found[0])
+    listing["unit_id"] = unit_ids
+    if not listing["used"].any():
+        raise DataContractError("tintori_bracket.tsv has no row with complete Cole embryos")
+    return listing
+
+
+def _bracket_inputs(
+    root: Path, listing: pd.DataFrame, genes: Sequence[str]
+) -> tuple[
+    list[tuple[str, str, str]],
+    dict[str, tuple[list[str], np.ndarray]],
+    dict[str, tuple[list[str], np.ndarray]],
+]:
+    """Build the used bracket rows' per-embryo Cole states and Tintori units (§8.2)."""
+    unitwin = _read(root, "unitwin_tintori_cole.tsv")
+    cole_adata = anndata.read_h5ad(_input(root, "h5ad/cole.h5ad"), backed="r")
+    tintori_adata = anndata.read_h5ad(_input(root, "h5ad/tintori.h5ad"), backed="r")
+    try:
+        cole_obs = anchor_module.observations(cole_adata.obs.copy())
+        tintori_obs = anchor_module.observations(tintori_adata.obs.copy())
+        cole_positions = _gene_positions(cole_adata, genes, "cole")
+        tintori_positions = _gene_positions(tintori_adata, genes, "tintori")
+        rows: list[tuple[str, str, str]] = []
+        cole_states: dict[str, tuple[list[str], np.ndarray]] = {}
+        tintori_units: dict[str, tuple[list[str], np.ndarray]] = {}
+        for row in listing.loc[listing["used"].astype(bool)].itertuples(index=False):
+            if row.unit_id not in tintori_units:
+                window = unitwin.loc[unitwin["unit_id"].astype(str).eq(row.unit_id)].iloc[0]
+                metadata, values = pseudobulk.replicate_pseudobulks(
+                    window.to_dict(), "a", tintori_obs, tintori_adata
+                )
+                if metadata.empty:
+                    raise DataContractError(f"Bracket unit {row.unit_id!r} has no Tintori values")
+                tintori_units[row.unit_id] = (
+                    metadata["replicate"].astype(str).tolist(),
+                    values[:, tintori_positions],
+                )
+            keys: list[str] = []
+            for stage, state, expected in (
+                ("15", row.earlier, row.n_complete_cole15),
+                ("28", row.later, row.n_complete_cole28),
+            ):
+                key = f"{stage}:{state}"
+                keys.append(key)
+                embryos = _complete_embryo_ids(cole_obs, stage, state)
+                if len(embryos) != int(expected):
+                    raise DataContractError(f"Bracket count mismatch for {row.cell!r} at {stage}")
+                if key in cole_states:
+                    continue
+                window_row = {
+                    "unit_id": row.cell,
+                    "cells": state,
+                    "stage_b": stage,
+                    "p3_complete_embryos_b": ";".join(embryos),
+                }
+                metadata, values = pseudobulk.replicate_pseudobulks(
+                    window_row, "b", cole_obs, cole_adata
+                )
+                cole_states[key] = (
+                    metadata["replicate"].astype(str).tolist(),
+                    values[:, cole_positions],
+                )
+            rows.append((keys[0], keys[1], row.unit_id))
+        return rows, cole_states, tintori_units
+    finally:
+        cole_adata.file.close()
+        tintori_adata.file.close()
+
+
 def _borrowing_genes(
     tc_config: dict[str, object], cl_config: dict[str, object]
 ) -> tuple[np.ndarray, np.ndarray]:
