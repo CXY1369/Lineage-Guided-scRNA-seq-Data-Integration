@@ -472,3 +472,18 @@ def test_s7_h5ad_builds_reproduce_the_tc_pseudobulks() -> None:
     )
     assert len(primary) == 25
     assert primary.isdisjoint({label for key in expected_ea for label in ea[key]})
+
+    # D12 (FR5-2b): H-AB's two units get Figure 1's embryos: the same 11 Cole embryos over
+    # each unit's states (one embryo is complete for several states) and replicates.tsv's
+    # Tintori embryos, none of them a tc primary replicate.
+    figure1_cole = ["13", "13.2", "14.2", "15", "17.2", "22", "23", "24.1", "24.2", "25", "27"]
+    for unit in ("U0008", "U0028"):
+        pairs = [(earlier, later) for earlier, later, owner in rows if owner == unit]
+        assert len(pairs) == 4
+        cole_embryos = {label for pair in pairs for key in pair for label in cole_states[key][0]}
+        assert sorted(cole_embryos, key=float) == figure1_cole
+        frozen = tc_rows.loc[
+            tc_rows["unit_id"].eq(unit) & tc_rows["dataset"].eq("tintori"), "replicate"
+        ]
+        assert sorted(tintori_units[unit][0]) == sorted(frozen)
+        assert primary.isdisjoint(cole_embryos | set(tintori_units[unit][0]))

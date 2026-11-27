@@ -40,7 +40,6 @@ from lgi.b1 import (
 )
 from lgi.endpoint import (
     LAMBDA_24,
-    Z_CI,
     BootstrapDiscard,
     _bootstrap_resample_status,
     _clade_from_cells,
@@ -1051,133 +1050,168 @@ def _complete_embryo_ids(obs: pd.DataFrame, stage: str, cells: str) -> list[str]
     return result
 
 
-def _bracket_unit_arrays(
-    root: Path, unit_id: str, genes: Sequence[str]
-) -> tuple[np.ndarray, list[np.ndarray], list[np.ndarray]]:
-    """Build one Tintori bracket unit and its four Cole state arrays."""
-    unitwin = _read(root, "unitwin_tintori_cole.tsv")
-    bracket = _read(root, "tintori_bracket.tsv")
-    unit_rows = unitwin.loc[unitwin["unit_id"].astype(str).eq(unit_id)]
-    if unit_rows.empty:
-        raise DataContractError(f"Bracket unit {unit_id!r} is missing")
-    bracket_rows = bracket.loc[
-        bracket["tintori_label"].astype(str).eq(unit_rows.iloc[0]["cells"].split("|")[0])
-    ]
-    if bracket_rows.empty:
-        label = "ABalx" if unit_id == "U0008" else "ABarx"
-        bracket_rows = bracket.loc[bracket["tintori_label"].astype(str).eq(label)]
-    if len(bracket_rows) != 4:
-        raise DataContractError(f"Bracket unit {unit_id!r} needs four rows")
-    cole_adata = anndata.read_h5ad(_input(root, "h5ad/cole.h5ad"), backed="r")
-    tintori_adata = anndata.read_h5ad(_input(root, "h5ad/tintori.h5ad"), backed="r")
-    try:
-        cole_obs = anchor_module.observations(cole_adata.obs.copy())
-        tintori_obs = anchor_module.observations(tintori_adata.obs.copy())
-        cole_positions = cole_adata.var_names.get_indexer([str(gene) for gene in genes])
-        tintori_positions = tintori_adata.var_names.get_indexer([str(gene) for gene in genes])
-        if (cole_positions < 0).any() or (tintori_positions < 0).any():
-            raise DataContractError(f"Bracket unit {unit_id!r} is missing requested genes")
-        unit_row = unit_rows.iloc[0].to_dict()
-        tintori_metadata, tintori_values = pseudobulk.replicate_pseudobulks(
-            unit_row, "a", tintori_obs, tintori_adata
-        )
-        if tintori_metadata.empty:
-            raise DataContractError(f"Bracket unit {unit_id!r} has no Tintori values")
-        cole15: list[np.ndarray] = []
-        cole28: list[np.ndarray] = []
-        for row in bracket_rows.itertuples(index=False):
-            earlier = str(row.earlier)
-            later = str(row.later)
-            earlier_ids = _complete_embryo_ids(cole_obs, "15", earlier)
-            later_ids = _complete_embryo_ids(cole_obs, "28", later)
-            if len(earlier_ids) != int(row.n_complete_cole15) or len(later_ids) != int(
-                row.n_complete_cole28
-            ):
-                raise DataContractError(f"Bracket count mismatch for {row.cell!r}")
-            earlier_row = {
-                "unit_id": row.cell,
-                "cells": earlier,
-                "stage_b": "15",
-                "p3_complete_embryos_b": ";".join(earlier_ids),
-            }
-            later_row = {
-                "unit_id": row.cell,
-                "cells": later,
-                "stage_b": "28",
-                "p3_complete_embryos_b": ";".join(later_ids),
-            }
-            _, earlier_values = pseudobulk.replicate_pseudobulks(
-                earlier_row, "b", cole_obs, cole_adata
-            )
-            _, later_values = pseudobulk.replicate_pseudobulks(later_row, "b", cole_obs, cole_adata)
-            cole15.append(earlier_values[:, cole_positions].mean(axis=0))
-            cole28.append(later_values[:, cole_positions].mean(axis=0))
-        return (
-            tintori_values[:, tintori_positions].mean(axis=0),
-            cole15,
-            cole28,
-        )
-    finally:
-        cole_adata.file.close()
-        tintori_adata.file.close()
+# Spec §10 line 704: Tintori's AB labels were assigned with these genes (0c2 §4.3), so
+# they are dropped from every tc AB computation of §8.
+AB_LABEL_GENES = ("hlh-27", "ref-1", "tbx-38")
+HAB_UNITS = ("U0008", "U0028")
 
 
-def _hab_phase1(root: Path, config: dict[str, object]) -> pd.DataFrame:
-    """Compute H-AB positions for the two complete Cole AB bracket units."""
-    fit = fit_b1(
-        config["draw"].source_means,
-        config["draw"].target_means,
-        config["estimation_mask"],
-        config["sigma_source"],
-        config["sigma_target"],
-        np.asarray(config["design"]["n_source"]),
-        np.asarray(config["design"]["n_target"]),
+def _ab_label_wbgenes(groups: pd.DataFrame) -> set[str]:
+    """Return the WBGene IDs of the three AB-label genes, one per public name."""
+    names = groups["public_name"].astype(str)
+    found: set[str] = set()
+    for name in AB_LABEL_GENES:
+        ids = groups.loc[names.eq(name), "wbgene"].astype(str).unique().tolist()
+        if len(ids) != 1:
+            raise DataContractError(f"AB-label gene {name!r} has WBGene IDs {ids}")
+        found.add(ids[0])
+    return found
+
+
+def _hab_phase1(
+    root: Path,
+    config: dict[str, object],
+    groups: pd.DataFrame,
+    bracket: tuple[
+        list[tuple[str, str, str]],
+        dict[str, tuple[list[str], np.ndarray]],
+        dict[str, tuple[list[str], np.ndarray]],
+    ],
+    bracket_genes: Sequence[str],
+) -> pd.DataFrame:
+    """Compute H-AB's positions and §4.4 jackknife for the two complete AB units (§8.4)."""
+    rows, cole_states, tintori_units = bracket
+    genes = [str(gene) for gene in config["genes"]]
+    positions = pd.Index([str(gene) for gene in bracket_genes]).get_indexer(genes)
+    if (positions < 0).any():
+        raise DataContractError("H-AB bracket inputs are missing tc genes")
+    ab_genes = _ab_label_wbgenes(groups)
+    in_cl = _flag(groups.drop_duplicates("wbgene").set_index("wbgene")["in_cl"].reindex(genes))
+    mask = (
+        np.asarray(config["evaluation_mask"], dtype=bool)
+        & in_cl.to_numpy(dtype=bool)
+        & ~np.isin(genes, sorted(ab_genes))
     )
-    rows: list[dict[str, object]] = []
-    for unit_id in ("U0008", "U0028"):
-        tintori, cole15, cole28 = _bracket_unit_arrays(root, unit_id, config["genes"])
-        prediction = predict_b1(fit, tintori[None, :])[0]
-        earlier = np.asarray(cole15)
-        later = np.asarray(cole28)
-        predictions = np.repeat(prediction[None, :], len(earlier), axis=0)
-        value = hab_position(predictions, earlier, later, evaluation_mask=config["evaluation_mask"])
-        deleted = {
-            str(index): hab_position(
-                np.delete(predictions, index, axis=0),
-                np.delete(earlier, index, axis=0),
-                np.delete(later, index, axis=0),
-                evaluation_mask=config["evaluation_mask"],
+    if not mask.any():
+        raise DataContractError("H-AB has no evaluation gene left")
+    primary = {
+        side: list(
+            dict.fromkeys(
+                str(label) for row in config["design"][f"{side}_replicates"] for label in row
             )
-            for index in range(len(earlier))
+        )
+        for side in ("source", "target")
+    }
+
+    def fit_primary(draw: SimulationResult):
+        """Refit B1_tc on one primary-window deletion state."""
+        return fit_b1(
+            draw.source_means,
+            draw.target_means,
+            config["estimation_mask"],
+            config["sigma_source"],
+            config["sigma_target"],
+            np.asarray([array.shape[0] for array in draw.source_replicates]),
+            np.asarray([array.shape[0] for array in draw.target_replicates]),
+        )
+
+    fit = fit_primary(config["draw"])
+    primary_fits = {
+        f"primary_{dataset}:{label}": fit_primary(
+            _delete_replicate(config["draw"], config["design"], side, label)
+        )
+        for side, dataset in (("source", "tintori"), ("target", "cole"))
+        for label in primary[side]
+    }
+    maternal_genes, zygotic_genes = _hab_gene_lists(root, groups, ab_genes)
+
+    def pooled(
+        pairs: Sequence[tuple[str, str]],
+        left_tintori: np.ndarray,
+        left_states: Mapping[str, np.ndarray],
+        current_fit: object,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return a unit's B1_tc prediction and its rows' state means, row by row."""
+        prediction = predict_b1(current_fit, left_tintori.mean(axis=0, keepdims=True))[0]
+        earlier = np.asarray([left_states[first].mean(axis=0) for first, _ in pairs])
+        later = np.asarray([left_states[second].mean(axis=0) for _, second in pairs])
+        return np.repeat(prediction[None, :], len(pairs), axis=0), earlier, later
+
+    def position(
+        pairs: Sequence[tuple[str, str]],
+        left_tintori: np.ndarray,
+        left_states: Mapping[str, np.ndarray],
+        current_fit: object,
+    ) -> float:
+        """Return lambda-hat, pooling the unit's rows with equal weight."""
+        predictions, earlier, later = pooled(pairs, left_tintori, left_states, current_fit)
+        return hab_position(predictions, earlier, later, evaluation_mask=mask)
+
+    output: list[dict[str, object]] = []
+    for unit_id in HAB_UNITS:
+        pairs = [(earlier, later) for earlier, later, unit in rows if unit == unit_id]
+        if len(pairs) != 4 or unit_id not in tintori_units:
+            raise DataContractError(f"H-AB unit {unit_id!r} needs four rows and its Tintori unit")
+        tintori_labels = [str(label) for label in tintori_units[unit_id][0]]
+        tintori = np.asarray(tintori_units[unit_id][1], dtype=float)[:, positions]
+        keys = list(dict.fromkeys(key for pair in pairs for key in pair))
+        states = {
+            key: (
+                [str(label) for label in cole_states[key][0]],
+                np.asarray(cole_states[key][1], dtype=float)[:, positions],
+            )
+            for key in keys
         }
-        deleted_values = np.asarray(list(deleted.values()), dtype=float)
-        se = float(
-            np.sqrt(
-                (len(deleted_values) - 1)
-                / len(deleted_values)
-                * np.sum((deleted_values - deleted_values.mean()) ** 2)
+        cole_embryos = list(dict.fromkeys(label for key in keys for label in states[key][0]))
+        overlap = sorted(
+            (set(tintori_labels) & set(primary["source"]))
+            | (set(cole_embryos) & set(primary["target"]))
+        )
+        if overlap:
+            raise DataContractError(
+                f"H-AB {unit_id} embryos are also tc primary replicates: {overlap}"
             )
+
+        full_states = {key: values for key, (_, values) in states.items()}
+        value = position(pairs, tintori, full_states, fit)
+        deleted: dict[str, float] = {}
+        clusters: dict[str, list[str]] = {"tintori": [], "cole": []}
+        for embryo in dict.fromkeys(tintori_labels):
+            keep = np.asarray([label != embryo for label in tintori_labels], dtype=bool)
+            if not keep.any():
+                raise DataContractError(f"H-AB deletion of {embryo} empties {unit_id}")
+            deleted[f"tintori:{embryo}"] = position(pairs, tintori[keep], full_states, fit)
+            clusters["tintori"].append(f"tintori:{embryo}")
+        for embryo in cole_embryos:
+            left: dict[str, np.ndarray] = {}
+            for key, (labels, values) in states.items():
+                keep = np.asarray([label != embryo for label in labels], dtype=bool)
+                if not keep.any():
+                    raise DataContractError(f"H-AB deletion of {embryo} empties {key}")
+                left[key] = values[keep]
+            deleted[f"cole:{embryo}"] = position(pairs, tintori, left, fit)
+            clusters["cole"].append(f"cole:{embryo}")
+        for name, primary_fit in primary_fits.items():
+            deleted[name] = position(pairs, tintori, full_states, primary_fit)
+            clusters["tintori" if name.startswith("primary_tintori") else "cole"].append(name)
+        jk = jackknife(value, deleted, clusters["tintori"], clusters["cole"])
+        # G9: rank genes on the pooled residual that lambda-hat minimizes.
+        predictions, earlier, later = pooled(pairs, tintori, full_states, fit)
+        residual = predictions.mean(axis=0) - (
+            (1.0 - value) * earlier.mean(axis=0) + value * later.mean(axis=0)
         )
-        contribution = np.mean(
-            (predictions - (1.0 - value) * earlier - value * later)[
-                :, np.asarray(config["evaluation_mask"], dtype=bool)
-            ]
-            ** 2,
-            axis=0,
-        )
-        evaluation_genes = np.asarray(config["genes"], dtype=str)[
-            np.asarray(config["evaluation_mask"], dtype=bool)
+        contribution = residual[mask] ** 2
+        top_genes = np.asarray(genes, dtype=str)[mask][
+            np.argsort(-contribution, kind="stable")[:20]
         ]
-        top_genes = evaluation_genes[np.argsort(-contribution, kind="stable")[:20]]
-        maternal_genes, zygotic_genes = _hab_gene_lists(root, config["genes"])
-        rows.append(
+        output.append(
             {
                 "segment": "tc",
                 "unit_id": unit_id,
                 "lambda_hat": value,
-                "jackknife_lo": value - Z_CI * se,
-                "jackknife_hi": value + Z_CI * se,
-                "jackknife_se": se,
+                "jackknife_lo": jk.lo,
+                "jackknife_hi": jk.hi,
+                "jackknife_se": jk.se,
                 "nearer": "cole15" if value <= 0.5 else "cole28",
                 "top_contributors": "|".join(str(gene) for gene in top_genes),
                 "maternal_genes": maternal_genes,
@@ -1185,12 +1219,14 @@ def _hab_phase1(root: Path, config: dict[str, object]) -> pd.DataFrame:
                 "status": "computed",
             }
         )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(output)
 
 
-def _hab_gene_lists(root: Path, genes: Sequence[str]) -> tuple[str, str]:
-    """Build H-AB's maternal and zygotic gene lists from the frozen inputs."""
-    groups = _read(root, "gene_groups.tsv")
+def _hab_gene_lists(root: Path, groups: pd.DataFrame, excluded: set[str]) -> tuple[str, str]:
+    """Build H-AB's maternal and zygotic lists over the in_tc genes minus ``excluded``."""
+    universe = groups.loc[_flag(groups["in_tc"]).to_numpy(dtype=bool)]
+    universe = universe.loc[~universe["wbgene"].astype(str).isin(excluded)]
+    genes = universe["wbgene"].astype(str).tolist()
     unitwin = _read(root, "unitwin_tintori_cole.tsv")
     p0_rows = unitwin.loc[
         unitwin["unit_id"].astype(str).eq("U0097") & unitwin["stage_a"].astype(str).eq("1-cell")
@@ -1205,15 +1241,14 @@ def _hab_gene_lists(root: Path, genes: Sequence[str]) -> tuple[str, str]:
         )
         if metadata.empty:
             raise DataContractError("H-AB Tintori P0 has no complete replicates")
-        positions = adata.var_names.get_indexer([str(gene) for gene in genes])
+        positions = adata.var_names.get_indexer(genes)
         if (positions < 0).any():
-            raise DataContractError("H-AB Tintori AnnData is missing requested genes")
+            raise DataContractError("H-AB Tintori AnnData is missing in_tc genes")
         mean_values = values[:, positions].mean(axis=0)
     finally:
         adata.file.close()
     maternal = np.asarray(genes, dtype=str)[mean_values >= genegroups.EXPR_MIN]
-    late = _flag(groups.set_index("wbgene").reindex(genes)["late_tc"])
-    zygotic = np.asarray(genes, dtype=str)[late.to_numpy(dtype=bool)]
+    zygotic = np.asarray(genes, dtype=str)[_flag(universe["late_tc"]).to_numpy(dtype=bool)]
     return "|".join(maternal.tolist()), "|".join(zygotic.tolist())
 
 
@@ -2242,13 +2277,14 @@ def run(data_root: Path) -> Path:
             ]
         )
     )
+    bracket_inputs = _bracket_inputs(data_root, bracket_listing, bracket_genes)
     late_output = _late_gene_maps(
         late_output,
         groups,
         configs["cl"],
         configs["tc"],
         m_s,
-        _bracket_inputs(data_root, bracket_listing, bracket_genes),
+        bracket_inputs,
         bracket_genes,
     )
     write_tsv(late_output, output_dir / "late_gene_rules.tsv")
@@ -2266,7 +2302,11 @@ def run(data_root: Path) -> Path:
         else:
             e2_rows.append({"segment": segment, "r_e2prime": np.nan, "status": "not_applicable"})
         if segment == "tc":
-            hab_rows.extend(_hab_phase1(data_root, config).to_dict("records"))
+            hab_rows.extend(
+                _hab_phase1(data_root, config, groups, bracket_inputs, bracket_genes).to_dict(
+                    "records"
+                )
+            )
         else:
             hab_rows.append({"segment": segment, "lambda_hat": np.nan, "status": "not_applicable"})
         fit = fit_b1(

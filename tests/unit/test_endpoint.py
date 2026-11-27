@@ -44,6 +44,7 @@ from lgi.endpoint import (
 from lgi.errors import DataContractError
 from lgi.powersim import PREREG_SEED, SimulationResult, _score_method_terms
 from scripts.phase1_d7 import (
+    _ab_label_wbgenes,
     _bootstrap_index_table,
     _bootstrap_summary,
     _borrowing_check,
@@ -52,6 +53,7 @@ from scripts.phase1_d7 import (
     _decision_availability,
     _e2prime_phase1,
     _e2prime_states,
+    _hab_gene_lists,
     _hab_phase1,
     _late_gene_maps,
     _late_gene_rules,
@@ -79,10 +81,16 @@ def _phase1_fixture_root(root: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
 
     genes = ["g1", "g2", "late"]
-    # S-V6: two genes with zero counts everywhere, as in the real files. "out" is outside
+    # S-V6: genes with zero counts everywhere, as in the real files. "out" is outside
     # the tc universe and "notcl" outside the cl universe, so gene_groups.tsv carries the
     # real empty cells (late_tc and the max_mean columns) without changing any value.
-    zero_genes = ["out", "notcl"]
+    # The last three are the AB-label genes, which the driver looks up by public name.
+    ab_label_genes = {
+        "WBGene00001966": "hlh-27",
+        "WBGene00004334": "ref-1",
+        "WBGene00006557": "tbx-38",
+    }
+    zero_genes = ["out", "notcl", *ab_label_genes]
     tc_expressed = ["g1", "g2"]
     cl_cells = ["ABal|ABar", "ABala|ABalp|ABara|ABarp", "C", "E", "MS"]
     cl_unit_ids = {
@@ -180,6 +188,28 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "group_cl": "not_in_universe" if in_tc else "not_expressed",
                 "no_tc_primary_anchor": True,
                 "late_tc": "false" if in_tc else "",
+            }
+        )
+    for gene, name in ab_label_genes.items():
+        gene_rows.append(
+            {
+                "wbgene": gene,
+                "public_name": name,
+                "in_tc": True,
+                "in_cl": True,
+                "max_mean_tintori_tc": "0",
+                "max_mean_cole_tc": "0",
+                "max_mean_cole_cl": "0",
+                "max_mean_large_cl": "0",
+                "expressed_tc": False,
+                "expressed_cl": False,
+                "hash_u": 0.5,
+                "evaluation": False,
+                "eval_reason": "",
+                "group_tc": "not_expressed",
+                "group_cl": "not_expressed",
+                "no_tc_primary_anchor": True,
+                "late_tc": "false",
             }
         )
     pd.DataFrame(gene_rows).to_csv(expr / "gene_groups.tsv", sep="\t", index=False)
@@ -517,7 +547,10 @@ def _phase1_fixture_root(root: Path) -> Path:
         if dataset == "tintori":
             var["tintori_length"] = pd.Series([1] * len(all_genes), index=all_genes, dtype="int64")
         X = np.asarray(
-            [[index + 1, index + 2, index + 3, 0, 0] for index in range(len(specs))],
+            [
+                [index + 1, index + 2, index + 3, *[0] * len(zero_genes)]
+                for index in range(len(specs))
+            ],
             dtype=np.int64,
         )
         return anndata.AnnData(X=X, obs=obs, var=var)
@@ -1461,6 +1494,27 @@ def test_bracket_rows_list_every_row_and_find_each_unit() -> None:
     assert listing["unit_id"].tolist() == ["U1", "", "", ""]
 
 
+@pytest.mark.parametrize("arx_units", [[], ["U2", "U3"]])
+def test_bracket_rows_need_one_unit_per_used_label(arx_units: list[str]) -> None:
+    """G11, no fallback: a used row whose label has no unit, or two, raises."""
+    bracket = pd.DataFrame(
+        {
+            "cell": ["ABala", "ABara"],
+            "tintori_label": ["ABalx", "ABarx"],
+            "earlier": ["ABala", "ABara"],
+            "later": ["ABalaa", "ABaraa"],
+            "n_complete_cole15": [3, 3],
+            "n_complete_cole28": [3, 3],
+        }
+    )
+    # ABalx has unit U1; ABarx has none, or two.
+    unitwin = pd.DataFrame(
+        {"unit_id": ["U1", *arx_units], "labels_a": ["ABalx"] + ["ABarx"] * len(arx_units)}
+    )
+    with pytest.raises(DataContractError, match="Bracket label 'ABarx' has units"):
+        _bracket_rows(bracket, unitwin)
+
+
 def test_borrowing_check_gene_sets() -> None:
     """P31/M43: only tc primary genes that are cl-expressed enter; the rest are counted."""
     tc_config = _hand_config(
@@ -1601,44 +1655,186 @@ def test_progress_axes_use_widened_timing_midpoints(tmp_path: Path) -> None:
     assert _progress_axes(tmp_path, config, "cl")["u1"] == pytest.approx([77.5])
 
 
-def test_hab_phase1_reports_both_ab_units_on_evaluation_genes(
+def _hab_hand_inputs() -> tuple[dict[str, object], pd.DataFrame, tuple, list[str]]:
+    """Build H-AB inputs on genes g1, g2, an AB-label gene and an in_cl-false gene.
+
+    Each unit has four rows over two earlier states that share Cole embryo c1, as on
+    the real data. The AB-label gene ("ab") and the in_cl-false gene ("ncl") move from 0
+    to 100 between Cole 15 and Cole 28, so either one in the fit pulls lambda-hat to 0.
+    """
+    genes = ["g1", "g2", "ab", "ncl"]
+
+    def embryo(g1: float, g2: float, extra: float) -> list[float]:
+        return [g1, g2, extra, extra]
+
+    earlier = {
+        "A": (["c1", "c2"], np.array([embryo(-1, 0, 0), embryo(1, 0, 0)])),
+        "B": (["c1", "c3"], np.array([embryo(-1, 0, 0), embryo(1, 0, 0)])),
+    }
+    later = {
+        "Aa": (["d1", "d2"], np.array([embryo(5, 1, 100), embryo(3, 1, 100)])),
+        "Ap": (["d3", "d4"], np.array([embryo(1, 1, 100), embryo(-1, 1, 100)])),
+        "Ba": (["d5", "d6"], np.array([embryo(5, 1, 100), embryo(3, 1, 100)])),
+        "Bp": (["d7", "d8"], np.array([embryo(1, 1, 100), embryo(-1, 1, 100)])),
+    }
+    rows: list[tuple[str, str, str]] = []
+    cole_states: dict[str, tuple[list[str], np.ndarray]] = {}
+    tintori_units: dict[str, tuple[list[str], np.ndarray]] = {}
+    for unit, prefix in (("U0008", "al"), ("U0028", "ar")):
+        for first, second in (("A", "Aa"), ("A", "Ap"), ("B", "Ba"), ("B", "Bp")):
+            rows.append((f"15:{prefix}{first}", f"28:{prefix}{second}", unit))
+            cole_states[f"15:{prefix}{first}"] = earlier[first]
+            cole_states[f"28:{prefix}{second}"] = later[second]
+        tintori_units[unit] = (["u1", "u2"], np.array([embryo(-0.5, 0, 0), embryo(0.5, 0, 0)]))
+    rows.append(("15:Ea", "28:Ea", "U0073"))
+    source = [np.array([[0.0] * 4, [2.0] * 4]), np.array([[4.0] * 4, [6.0] * 4])]
+    target = [np.array([[1.0] * 4, [3.0] * 4]), np.array([[5.0] * 4, [7.0] * 4])]
+    config = {
+        "genes": genes,
+        "draw": SimulationResult(
+            source,
+            target,
+            np.asarray([value.mean(axis=0) for value in source]),
+            np.asarray([value.mean(axis=0) for value in target]),
+            np.asarray([value.mean(axis=0) for value in target]),
+            np.zeros(4),
+            np.ones(4),
+        ),
+        "estimation_mask": np.ones(4, dtype=bool),
+        "evaluation_mask": np.ones(4, dtype=bool),
+        "sigma_source": np.ones(4),
+        "sigma_target": np.ones(4),
+        "design": {
+            "n_source": [2, 2],
+            "n_target": [2, 2],
+            "source_replicates": [["s1", "s2"], ["s1", "s3"]],
+            "target_replicates": [["t1", "t2"], ["t1", "t3"]],
+        },
+    }
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["g1", "g2", "ab", "ncl", "WB2", "WB3"],
+            "public_name": ["", "", "hlh-27", "", "ref-1", "tbx-38"],
+            "in_tc": ["true"] * 6,
+            "in_cl": ["true", "true", "true", "false", "true", "true"],
+            "late_tc": ["false"] * 5 + ["true"],
+        }
+    )
+    # The bracket inputs carry one more gene column than the tc genes, as in run().
+    padded = {
+        key: (labels, np.column_stack([values, np.zeros(len(values))]))
+        for key, (labels, values) in cole_states.items()
+    }
+    padded_units = {
+        key: (labels, np.column_stack([values, np.zeros(len(values))]))
+        for key, (labels, values) in tintori_units.items()
+    }
+    padded["15:Ea"] = padded["28:Ea"] = (["e1"], np.zeros((1, 5)))
+    return config, groups, (rows, padded, padded_units), [*genes, "late"]
+
+
+def test_hab_phase1_hand_values_with_a_shared_cole_embryo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """P36(d): H-AB computes the two complete AB bracket-unit positions."""
-    config = {
-        "genes": ["g1", "g2"],
-        "draw": SimpleNamespace(source_means=np.ones((2, 2)), target_means=np.ones((2, 2))),
-        "estimation_mask": np.array([True, True]),
-        "evaluation_mask": np.array([True, False]),
-        "sigma_source": np.ones(2),
-        "sigma_target": np.ones(2),
-        "design": {"n_source": [2, 2], "n_target": [2, 2]},
-    }
-    monkeypatch.setattr(
-        "scripts.phase1_d7.fit_b1",
-        lambda *args: SimpleNamespace(ell_star=np.zeros(2), gamma_star=np.zeros(2)),
-    )
-    monkeypatch.setattr("scripts.phase1_d7.predict_b1", lambda _fit, values: np.asarray(values))
-    monkeypatch.setattr(
-        "scripts.phase1_d7._bracket_unit_arrays",
-        lambda _root, unit_id, _genes: (
-            np.array([0.5, 100.0]),
-            [np.array([0.0, 0.0])] * 4,
-            [np.array([1.0, 1000.0])] * 4,
-        ),
-    )
-    monkeypatch.setattr(
-        "scripts.phase1_d7._hab_gene_lists",
-        lambda _root, _genes: ("", ""),
-    )
-    result = _hab_phase1(tmp_path, config)
+    """P36(d), P31, D11: lambda-hat, se_J, the ranking and the lists by hand.
+
+    Hand rule (§8.4), over g1 and g2 only: with pooled means b (Cole 15), l (Cole 28)
+    and y (B1_tc of the Tintori mean), lambda-hat = clip(sum d (y - b) / sum d^2), d = l - b.
+    Here g2 has b = 0 and d = 1 in every case, and B1_tc adds the primary offset.
+    """
+    config, groups, bracket, bracket_genes = _hab_hand_inputs()
+    fit_calls: list[float] = []
+    _offset_b1(monkeypatch, fit_calls)
+    excluded: list[set[str]] = []
+
+    def fake_lists(_root, _groups, ab_genes):
+        excluded.append(set(ab_genes))
+        return "m1|m2", "z1"
+
+    monkeypatch.setattr("scripts.phase1_d7._hab_gene_lists", fake_lists)
+    result = _hab_phase1(tmp_path, config, groups, bracket, bracket_genes)
+
+    def lam(b1: float, l1: float, y1: float, y2: float) -> float:
+        d1 = l1 - b1
+        return float(np.clip((d1 * (y1 - b1) + 1.0 * y2) / (d1**2 + 1.0), 0.0, 1.0))
+
+    # Full data: b1 = 0, l1 = (4 + 0 + 4 + 0) / 4 = 2, y = (0 + 1, 0 + 1).
+    value = lam(0, 2, 1, 1)
+    assert value == pytest.approx(0.6)
+    tintori = [
+        lam(0, 2, 1.5, 1),  # u1: Tintori mean g1 = 0.5
+        lam(0, 2, 0.5, 1),  # u2: Tintori mean g1 = -0.5
+        lam(0, 2, 0, 0),  # primary s1: offset 0
+        lam(0, 2, 1.5, 1.5),  # primary s2: offset 1.5
+        lam(0, 2, 1.5, 1.5),  # primary s3: offset 1.5
+    ]
+    cole = [
+        # c1 is in both earlier states: deleting it leaves A = 1 (c2) and B = 1 (c3).
+        lam(1, 2, 1, 1),
+        lam(-0.5, 2, 1, 1),  # c2: A = -1, B = 0
+        lam(-0.5, 2, 1, 1),  # c3: A = 0, B = -1
+        *[lam(0, 2.25, 1, 1), lam(0, 1.75, 1, 1)] * 4,  # d1..d8: one later state moves
+        lam(0, 2, 2, 2),  # primary t1: offset 2, clipped to 1
+        lam(0, 2, 0.5, 0.5),  # primary t2: offset 0.5
+        lam(0, 2, 0.5, 0.5),  # primary t3: offset 0.5
+    ]
+    se2 = 0.0
+    for group in (tintori, cole):
+        n = len(group)
+        se2 += (n - 1) / n * float(np.sum((np.asarray(group) - np.mean(group)) ** 2))
+    se = float(np.sqrt(se2))
     assert result["unit_id"].tolist() == ["U0008", "U0028"]
-    assert result["lambda_hat"].tolist() == pytest.approx([0.5, 0.5])
-    assert result["jackknife_lo"].notna().all()
-    assert result["jackknife_hi"].notna().all()
-    assert result["top_contributors"].str.split("|").map(len).eq(1).all()
-    assert result["maternal_genes"].eq("").all()
-    assert result["zygotic_genes"].eq("").all()
+    for _, row in result.iterrows():
+        assert row["lambda_hat"] == pytest.approx(value)
+        assert row["jackknife_se"] == pytest.approx(se)
+        assert row["jackknife_lo"] == pytest.approx(value - 1.6448536 * se)
+        assert row["jackknife_hi"] == pytest.approx(value + 1.6448536 * se)
+        assert row["nearer"] == "cole28"
+        # Pooled residuals: g1 = 1 - 0.6 * 2 = -0.2, g2 = 1 - 0.6 = 0.4, so g2 ranks first.
+        # The mean of per-row squares would rank g1 first (1.48 against 0.16).
+        assert row["top_contributors"] == "g2|g1"
+        assert (row["maternal_genes"], row["zygotic_genes"]) == ("m1|m2", "z1")
+        assert row["status"] == "computed"
+    # One list call, without the three AB-label genes; one full fit and 6 primary refits.
+    assert excluded == [{"ab", "WB2", "WB3"}]
+    assert fit_calls == pytest.approx([1.0, 0.0, 1.5, 1.5, 2.0, 0.5, 0.5])
+
+
+@pytest.mark.parametrize("side", ["tintori", "cole"])
+def test_hab_phase1_rejects_a_bracket_embryo_that_is_a_primary_replicate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, side: str
+) -> None:
+    """D11: separate bracket and primary deletions are valid only for disjoint embryos."""
+    config, groups, (rows, states, units), bracket_genes = _hab_hand_inputs()
+    if side == "tintori":
+        units["U0028"] = (["u1", "s2"], units["U0028"][1])
+    else:
+        states["15:arA"] = (["c1", "t2"], states["15:arA"][1])
+    _offset_b1(monkeypatch, [])
+    monkeypatch.setattr("scripts.phase1_d7._hab_gene_lists", lambda *_args: ("", ""))
+    with pytest.raises(DataContractError, match="U0028 embryos are also tc primary"):
+        _hab_phase1(tmp_path, config, groups, (rows, states, units), bracket_genes)
+
+
+@pytest.mark.parametrize("names", [["hlh-27", "ref-1"], ["hlh-27", "ref-1", "tbx-38", "tbx-38"]])
+def test_ab_label_genes_need_one_wbgene_per_name(names: list[str]) -> None:
+    """§10, no fallback: each AB-label gene must resolve to exactly one WBGene ID."""
+    groups = pd.DataFrame({"wbgene": [f"WB{i}" for i in range(len(names))], "public_name": names})
+    with pytest.raises(DataContractError, match="AB-label gene"):
+        _ab_label_wbgenes(groups)
+
+
+def test_hab_gene_lists_span_in_tc_genes_minus_the_excluded_ones(tmp_path: Path) -> None:
+    """R-1: the lists are built over in_tc genes, not over the tc-expressed table genes."""
+    root = _phase1_fixture_root(tmp_path)
+    groups = pd.read_csv(root / "expr0c2/gene_groups.tsv", sep="\t", keep_default_na=False)
+    maternal, zygotic = _hab_gene_lists(root, groups, set())
+    # "late" is late_tc but not tc-expressed, so the pseudobulk tables do not carry it.
+    assert zygotic.split("|") == ["late"]
+    # Every fixture P0 library has counts on g1, g2 and "late" only; "out" is not in_tc.
+    assert maternal.split("|") == ["g1", "g2", "late"]
+    maternal, zygotic = _hab_gene_lists(root, groups, {"g1", "late"})
+    assert (maternal, zygotic) == ("g2", "")
 
 
 def test_v9_phase1_refits_each_cole_embryo_in_the_chain() -> None:
