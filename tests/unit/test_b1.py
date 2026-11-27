@@ -291,39 +291,88 @@ def test_decile_priors_average_the_estimation_genes_of_each_decile() -> None:
     assert priors.ell_bar[0] == pytest.approx(1.0)
 
 
-def test_bracket_offset_uses_cluster_jackknife_variance() -> None:
-    """Check P20/P24's centered bracket offset and shared-cluster deletion variance."""
-    interpolated = np.array([[2.0, 4.0], [4.0, 6.0], [6.0, 8.0]])
-    tintori = np.array([[1.0, 2.0], [1.0, 2.0], [1.0, 2.0]])
+def _bracket_fixture() -> tuple[
+    list[tuple[str, str, str]],
+    dict[str, tuple[list[str], np.ndarray]],
+    dict[str, tuple[list[str], np.ndarray]],
+]:
+    """Two bracket rows that share the Cole 15 state E.
+
+    Cole embryo c4 is complete for both Cole 28 states; Tintori units share embryo t2.
+
+    Gene 1 holds the values below; gene 2 holds the same values.
+    """
+    rows = [("E", "L1", "U1"), ("E", "L2", "U2")]
+    cole = {
+        "E": (["c1", "c2"], np.array([[0.0, 0.0], [4.0, 4.0]])),
+        "L1": (["c3", "c4"], np.array([[8.0, 8.0], [12.0, 12.0]])),
+        "L2": (["c4", "c5"], np.array([[6.0, 6.0], [10.0, 10.0]])),
+    }
+    tintori = {
+        "U1": (["t1", "t2"], np.array([[1.0, 1.0], [3.0, 3.0]])),
+        "U2": (["t2", "t3"], np.array([[3.0, 3.0], [5.0, 5.0]])),
+    }
+    return rows, cole, tintori
+
+
+def test_bracket_offset_deletes_embryos_with_the_two_dataset_jackknife() -> None:
+    """P24/M29: gamma_hat_br, and its embryo jackknife summed over the two datasets."""
+    rows, cole, tintori = _bracket_fixture()
     result = bracket_offset(
-        interpolated,
+        rows,
+        cole,
         tintori,
-        np.array([1.0, 2.0]),
+        np.array([5.0, 5.0]),
         np.zeros(10),
         np.array([1, 1]),
         np.array([True, True]),
-        gamma_bar=np.zeros(2),
-        cluster_ids=np.array(["shared", "shared", "other"]),
+        gamma_bar=np.zeros(10),
+        lambda_24=0.25,
     )
-    np.testing.assert_allclose(result.gamma_hat, np.array([3.0, 4.0]))
-    np.testing.assert_allclose(result.variance, np.array([2.25, 2.25]))
-    independent_row_variance = np.array([4.0 / 3.0, 4.0 / 3.0])
+    # ell_bar = 0, so the centered Tintori value is y_T24 itself, whatever m_S is.
+    # Row 1: 0.75 * 2 + 0.25 * 10 - 2 = 2.0; row 2: 0.75 * 2 + 0.25 * 8 - 4 = -0.5.
+    np.testing.assert_allclose(result.gamma_hat, [0.75, 0.75])
+    # Cole deletions c1..c5 give 2.25, -0.75, 1.0, 0.75, 0.5 (mean 0.75; deleting c4
+    # moves both L1 and L2): 4/5 * 4.625 = 111/30. Tintori deletions t1..t3 give
+    # 0.25, 0.75, 1.25: 2/3 * 0.5 = 10/30.
+    np.testing.assert_allclose(result.variance, [121.0 / 30.0, 121.0 / 30.0])
+    # Deleting bracket rows instead would give the other row's offset: -0.5 and 2.0.
+    independent_row_variance = 0.5 * ((-0.5 - 0.75) ** 2 + (2.0 - 0.75) ** 2)
     assert np.all(result.variance > independent_row_variance)
-    assert result.tau2_br == pytest.approx(10.25)
+    # (0.75 - 0)^2 < 121/30, so tau2_br is floored at 0 and gamma-star is the prior, 0.
+    assert result.tau2_br == 0.0
+    np.testing.assert_allclose(result.gamma_star, [0.0, 0.0])
 
 
 def test_bracket_offset_prior_is_b1_tc_gamma_bar() -> None:
-    """P24/M75: the bracket prior is the B1_tc decile prior, not raw bracket means."""
+    """P24/M75: the centered offset, tau2_br against B1_tc's gamma_bar, and the shrinkage."""
+    rows, cole, tintori = _bracket_fixture()
+    gamma_bar = np.zeros(10)
+    gamma_bar[0], gamma_bar[1] = -2.0, 1.0
+    ell_bar = np.zeros(10)
+    ell_bar[1] = np.log(2.0)
     result = bracket_offset(
-        np.array([[2.0], [4.0]]),
-        np.array([[1.0], [1.0]]),
-        np.array([1.0]),
-        np.zeros(10),
-        np.array([1]),
-        np.array([True]),
-        gamma_bar=np.zeros(10),
+        rows,
+        cole,
+        tintori,
+        np.array([5.0, 1.0]),
+        ell_bar,
+        np.array([1, 2]),
+        np.array([True, False]),
+        gamma_bar=gamma_bar,
+        lambda_24=0.25,
     )
-    assert result.tau2_br == pytest.approx(3.0)
+    # Gene 2 is centered with exp(ell_bar) = 2 and m_S = 1: the Tintori term is 2 y - 1.
+    # Row 1: 4.0 - 3.0 = 1.0; row 2: 3.5 - 7.0 = -3.5.
+    np.testing.assert_allclose(result.gamma_hat, [0.75, -1.25])
+    # Gene 2's Tintori deviations double: 111/30 + 4 * 10/30 = 151/30.
+    np.testing.assert_allclose(result.variance, [121.0 / 30.0, 151.0 / 30.0])
+    # tau2_br uses gene 1 only, against gamma_bar_1 = -2: (0.75 + 2)^2 - 121/30.
+    tau2 = 2.75**2 - 121.0 / 30.0
+    assert result.tau2_br == pytest.approx(tau2)
+    v = np.array([121.0 / 30.0, 151.0 / 30.0])
+    expected = (tau2 * np.array([0.75, -1.25]) + v * np.array([-2.0, 1.0])) / (tau2 + v)
+    np.testing.assert_allclose(result.gamma_star, expected)
 
 
 def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:

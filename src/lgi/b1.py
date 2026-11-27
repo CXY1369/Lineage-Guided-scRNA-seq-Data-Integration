@@ -16,6 +16,7 @@ O1b amendment §§2.5–2.9, design v0.5 §3B, and phase 0d1 task spec §§3 and
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -84,7 +85,7 @@ class DecilePriors:
 
 @dataclass(frozen=True)
 class BracketOffset:
-    """Store bracket offsets, delete-one cluster variances, and shrunk offsets."""
+    """Store bracket offsets, embryo-jackknife variances, and shrunk offsets."""
 
     gamma_hat: np.ndarray
     variance: np.ndarray
@@ -128,7 +129,10 @@ def _log_ratio(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
 
 
 def _shrink(
-    estimate: np.ndarray, sampling_variance: np.ndarray, prior: float, prior_variance: float
+    estimate: np.ndarray,
+    sampling_variance: np.ndarray,
+    prior: float | np.ndarray,
+    prior_variance: float,
 ) -> np.ndarray:
     """Apply the masked empirical-Bayes shrinkage formula."""
     result = np.asarray(estimate, dtype=float).copy()
@@ -590,57 +594,62 @@ def decile_priors(
 
 
 def bracket_offset(
-    interpolated: np.ndarray,
-    tintori_24: np.ndarray,
+    rows: Sequence[tuple[str, str, str]],
+    cole_states: Mapping[str, tuple[Sequence[str], np.ndarray]],
+    tintori_units: Mapping[str, tuple[Sequence[str], np.ndarray]],
     m_s: np.ndarray,
     ell_bar: np.ndarray,
     deciles: np.ndarray,
     estimation_mask: np.ndarray,
     *,
     gamma_bar: np.ndarray,
-    cluster_ids: np.ndarray | None = None,
+    lambda_24: float,
 ) -> BracketOffset:
-    """Estimate centered bracket offsets and their cluster-jackknife variances.
+    """Estimate centered bracket offsets and their embryo-jackknife variances.
 
     Parameters
     ----------
-    interpolated, tintori_24 : numpy.ndarray
-        Bracket-row Cole-interpolated and Tintori 24-cell means, shape ``(B, G)``.
+    rows : sequence of tuple of str
+        One ``(earlier state, later state, Tintori unit)`` key triple per bracket row.
+    cole_states, tintori_units : mapping
+        Per key, the complete embryos and their ``(n_embryos, G)`` pseudobulk values.
     m_s, ell_bar, gamma_bar : numpy.ndarray
-        Full primary-window Tintori mean and decile log-scale prior per gene.
-        ``gamma_bar`` is B1_tc's decile prior, with ten entries or one entry per gene.
+        Full primary-window Tintori mean, and B1_tc's decile priors, per gene or per
+        decile (ten entries).
     deciles : numpy.ndarray
         One-based expression-decile assignment per gene.
     estimation_mask : numpy.ndarray
         Genes used to estimate the pooled bracket prior variance.
-    cluster_ids : numpy.ndarray, optional
-        Cluster label per bracket row. Distinct labels are deleted one at a time.
+    lambda_24 : float
+        The interpolation weight of the Cole 28 state.
 
     Returns
     -------
     BracketOffset
-        Raw offsets, delete-one cluster variances, shrunk offsets, and ``tau2_br``.
+        Raw offsets, embryo-jackknife variances, shrunk offsets, and ``tau2_br``.
 
     Raises
     ------
     DataContractError
-        If the arrays are incompatible or fewer than two bracket rows are supplied.
+        If the inputs are incompatible, or a deletion would empty a state or unit.
 
     Notes
     -----
-    Design ref: phase 0d1 §7. The centered formula uses the decile log-scale prior and
-    the cluster jackknife rather than an independent-row variance.
+    Design ref: phase 0d1 §7 and §4.4. Each deletion removes one Cole or one Tintori
+    embryo from every state or unit it is in and recomputes their means, with m_S and
+    ell_bar held fixed. The variance sums §4.4's formula over the two datasets.
     """
-    values = np.asarray(interpolated, dtype=float)
-    tintori = np.asarray(tintori_24, dtype=float)
-    if values.ndim != 2 or tintori.shape != values.shape or values.shape[0] < 2:
-        raise DataContractError("bracket arrays must have matching shape (B, G), B >= 2")
+    if not rows:
+        raise DataContractError("bracket_offset needs at least one bracket row")
     source_mean = np.asarray(m_s, dtype=float)
-    scales = np.asarray(ell_bar, dtype=float)
+    n_genes = source_mean.shape[0]
     decile_values = np.asarray(deciles, dtype=int)
     mask = np.asarray(estimation_mask, dtype=bool)
-    if source_mean.shape != (values.shape[1],) or decile_values.shape != source_mean.shape:
+    if source_mean.ndim != 1 or decile_values.shape != source_mean.shape:
         raise DataContractError("bracket gene vectors are not aligned")
+    if mask.shape != source_mean.shape:
+        raise DataContractError("bracket estimation mask is not aligned")
+    scales = np.asarray(ell_bar, dtype=float)
     if scales.shape == (10,):
         gene_scale = scales[decile_values - 1]
     elif scales.shape == source_mean.shape:
@@ -654,33 +663,61 @@ def bracket_offset(
         gene_prior = priors
     else:
         raise DataContractError("gamma_bar must have ten decile values or one value per gene")
-    centered = source_mean + np.exp(gene_scale) * (tintori - source_mean)
-    raw = (values - centered).mean(axis=0)
-    if cluster_ids is None:
-        clusters = np.arange(values.shape[0], dtype=int)
-    else:
-        clusters = np.asarray(cluster_ids, dtype=str)
-        if clusters.shape != (values.shape[0],):
-            raise DataContractError("cluster_ids must have one value per bracket row")
-    deleted: list[np.ndarray] = []
-    for cluster in dict.fromkeys(clusters.tolist()):
-        keep = clusters != cluster
-        deleted.append((values[keep] - centered[keep]).mean(axis=0))
-    deleted_values = np.asarray(deleted)
-    variance = (
-        (len(deleted_values) - 1)
-        / len(deleted_values)
-        * np.sum((deleted_values - deleted_values.mean(axis=0)) ** 2, axis=0)
-    )
+    arrays: dict[str, dict[str, tuple[np.ndarray, np.ndarray]]] = {}
+    for dataset, states in (("cole", cole_states), ("tintori", tintori_units)):
+        arrays[dataset] = {}
+        for key, (embryos, values) in states.items():
+            ids = np.asarray([str(embryo) for embryo in embryos], dtype=str)
+            matrix = np.asarray(values, dtype=float)
+            if matrix.ndim != 2 or matrix.shape != (len(ids), n_genes) or len(ids) == 0:
+                raise DataContractError(f"bracket {dataset} state {key!r} has the wrong shape")
+            arrays[dataset][str(key)] = (ids, matrix)
+    for earlier, later, unit in rows:
+        if earlier not in arrays["cole"] or later not in arrays["cole"]:
+            raise DataContractError(f"bracket row ({earlier!r}, {later!r}) has no Cole state")
+        if unit not in arrays["tintori"]:
+            raise DataContractError(f"bracket row unit {unit!r} has no Tintori values")
+
+    def state_means(dataset: str, dropped: str | None) -> dict[str, np.ndarray]:
+        means: dict[str, np.ndarray] = {}
+        for key, (ids, matrix) in arrays[dataset].items():
+            keep = ids != dropped
+            if not keep.any():
+                raise DataContractError(f"deleting embryo {dropped!r} empties {key!r}")
+            means[key] = matrix[keep].mean(axis=0)
+        return means
+
+    def offset(cole: dict[str, np.ndarray], tintori: dict[str, np.ndarray]) -> np.ndarray:
+        interpolated = np.asarray(
+            [
+                (1.0 - lambda_24) * cole[earlier] + lambda_24 * cole[later]
+                for earlier, later, _ in rows
+            ]
+        )
+        tintori_24 = np.asarray([tintori[unit] for _, _, unit in rows])
+        centered = source_mean + np.exp(gene_scale) * (tintori_24 - source_mean)
+        return (interpolated - centered).mean(axis=0)
+
+    full = {dataset: state_means(dataset, None) for dataset in arrays}
+    raw = offset(full["cole"], full["tintori"])
+    variance = np.zeros(n_genes, dtype=float)
+    for dataset in ("cole", "tintori"):
+        embryos = sorted({str(embryo) for ids, _ in arrays[dataset].values() for embryo in ids})
+        deleted_values = []
+        for embryo in embryos:
+            means = dict(full)
+            means[dataset] = state_means(dataset, embryo)
+            deleted_values.append(offset(means["cole"], means["tintori"]))
+        deleted = np.asarray(deleted_values)
+        variance += (
+            (len(deleted) - 1)
+            / len(deleted)
+            * np.sum((deleted - deleted.mean(axis=0)) ** 2, axis=0)
+        )
     tau2_br = float(
         max(0.0, np.mean((raw[mask] - gene_prior[mask]) ** 2) - np.mean(variance[mask]))
     )
-    gamma_star = _shrink(raw, variance, 0.0, tau2_br)
-    for decile in range(1, 11):
-        selected = decile_values == decile
-        if selected.any() and np.any(mask & (decile_values == decile)):
-            prior = float(np.mean(gene_prior[mask & (decile_values == decile)]))
-            gamma_star[selected] = _shrink(raw[selected], variance[selected], prior, tau2_br)
+    gamma_star = _shrink(raw, variance, gene_prior, tau2_br)
     return BracketOffset(raw, variance, gamma_star, tau2_br)
 
 
