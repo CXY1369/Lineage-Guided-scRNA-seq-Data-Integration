@@ -78,6 +78,11 @@ def _phase1_fixture_root(root: Path) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
 
     genes = ["g1", "g2", "late"]
+    # S-V6: two genes with zero counts everywhere, as in the real files. "out" is outside
+    # the tc universe and "notcl" outside the cl universe, so gene_groups.tsv carries the
+    # real empty cells (late_tc and the max_mean columns) without changing any value.
+    zero_genes = ["out", "notcl"]
+    tc_expressed = ["g1", "g2"]
     cl_cells = ["ABal|ABar", "ABala|ABalp|ABara|ABarp", "C", "E", "MS"]
     cl_unit_ids = {
         "ABal|ABar": "U0002",
@@ -124,7 +129,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "in_tc_primary": True,
                 "in_cl_candidate": False,
                 "in_cl_with_sensitivity": False,
-                "same_partition": "false",
+                "same_partition": "",
             }
         )
     pd.DataFrame(anchor_rows).to_csv(expr / "anchor_sets.tsv", sep="\t", index=False)
@@ -136,10 +141,11 @@ def _phase1_fixture_root(root: Path) -> Path:
             {
                 "wbgene": gene,
                 "public_name": gene,
-                "in_tc": not late,
+                # A real late_tc gene is in the tc universe but not tc-expressed.
+                "in_tc": True,
                 "in_cl": True,
-                "max_mean_tintori_tc": "1",
-                "max_mean_cole_tc": "1",
+                "max_mean_tintori_tc": "0.1" if late else "1",
+                "max_mean_cole_tc": "0.1" if late else "1",
                 "max_mean_cole_cl": "1",
                 "max_mean_large_cl": "1",
                 "expressed_tc": not late,
@@ -147,10 +153,32 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "hash_u": 0.0,
                 "evaluation": True,
                 "eval_reason": "held_out",
-                "group_tc": "estimation" if not late else "",
+                "group_tc": "estimation" if not late else "not_expressed",
                 "group_cl": "estimation",
                 "no_tc_primary_anchor": late,
-                "late_tc": late,
+                "late_tc": "true" if late else "false",
+            }
+        )
+    for gene, in_tc in (("out", False), ("notcl", True)):
+        gene_rows.append(
+            {
+                "wbgene": gene,
+                "public_name": "",
+                "in_tc": in_tc,
+                "in_cl": not in_tc,
+                "max_mean_tintori_tc": "0" if in_tc else "",
+                "max_mean_cole_tc": "0" if in_tc else "",
+                "max_mean_cole_cl": "" if in_tc else "0",
+                "max_mean_large_cl": "" if in_tc else "0",
+                "expressed_tc": False,
+                "expressed_cl": False,
+                "hash_u": 0.5,
+                "evaluation": False,
+                "eval_reason": "",
+                "group_tc": "not_expressed" if in_tc else "not_in_universe",
+                "group_cl": "not_in_universe" if in_tc else "not_expressed",
+                "no_tc_primary_anchor": True,
+                "late_tc": "false" if in_tc else "",
             }
         )
     pd.DataFrame(gene_rows).to_csv(expr / "gene_groups.tsv", sep="\t", index=False)
@@ -240,27 +268,50 @@ def _phase1_fixture_root(root: Path) -> Path:
             "n_atomic_b": 1,
         }
 
+    # S-V6: Cole embryo labels are numeric strings, as in the real files, where pandas
+    # reads them as floats. Both the decimal ("13.2") and the integer-like ("23") form occur.
+    cole_label = {
+        **{
+            f"cl_{cell}_{r}": f"{31 + i}.{r + 1}"
+            for i, cell in enumerate(cl_cells)
+            for r in range(2)
+        },
+        **{f"br_ABal_15_{r}": f"11.{r + 1}" for r in range(2)},
+        **{f"br_ABar_15_{r}": f"12.{r + 1}" for r in range(2)},
+        **{f"br_ABal_28_{r}": label for r, label in enumerate(("21", "22"))},
+        **{f"br_ABar_28_{r}": label for r, label in enumerate(("26", "29"))},
+        **{
+            f"tc_{cell}_{r}": label
+            for cell, labels in (
+                ("P0", ("1.1", "1.2")),
+                ("ABal|ABar", ("2.1", "2.3")),
+                ("C", ("4.1", "4.2")),
+                ("E", ("8.3", "8.4")),
+                ("MS", ("10.1", "10")),
+            )
+            for r, label in enumerate(labels)
+        },
+        **{f"ea_15_{r}": label for r, label in enumerate(("13.2", "14.2", "17.2"))},
+        **{f"ea_28_{r}": label for r, label in enumerate(("23", "24.1", "25", "27"))},
+    }
     cole_specs: list[tuple[str, str, str, str]] = []
     for cell in cl_cells:
         for replicate in range(2):
-            cole_specs.append((f"cl_{cell}_{replicate}", cell, "15", f"cl_{cell}_{replicate}"))
+            name = f"cl_{cell}_{replicate}"
+            cole_specs.append((name, cell, "15", cole_label[name]))
     for cell in ("ABal", "ABar"):
         for stage in ("15", "28"):
             for replicate in range(2):
-                cole_specs.append(
-                    (
-                        f"br_{cell}_{stage}_{replicate}",
-                        cell,
-                        stage,
-                        f"br_{cell}_{stage}_{replicate}",
-                    )
-                )
+                name = f"br_{cell}_{stage}_{replicate}"
+                cole_specs.append((name, cell, stage, cole_label[name]))
     for _unit_id, cell, _stage_a, stage_b in tc_units:
         for replicate in range(2):
-            cole_specs.append((f"tc_{cell}_{replicate}", cell, stage_b, f"tc_{cell}_{replicate}"))
+            name = f"tc_{cell}_{replicate}"
+            cole_specs.append((name, cell, stage_b, cole_label[name]))
     for stage, count in (("15", 3), ("28", 4)):
         for replicate in range(count):
-            cole_specs.append((f"ea_{stage}_{replicate}", "Ea", stage, f"ea_{stage}_{replicate}"))
+            name = f"ea_{stage}_{replicate}"
+            cole_specs.append((name, "Ea", stage, cole_label[name]))
 
     tintori_specs: list[tuple[str, str, str, str]] = []
     for _unit_id, cell, stage_a, _stage_b in tc_units:
@@ -278,10 +329,11 @@ def _phase1_fixture_root(root: Path) -> Path:
     large_specs: list[tuple[str, str, str, str]] = []
     for cell in cl_cells:
         for replicate in sorted(range(30), key=str):
-            large_specs.append((f"large_{cell}_{replicate}", cell, "15", f"b{replicate % 2 + 1}"))
+            large_specs.append((f"large_{cell}_{replicate}", cell, "", f"b{replicate % 2 + 1}"))
 
-    def categorical(values: list[object]) -> pd.Series:
-        return pd.Series(pd.Categorical(values))
+    def categorical(values: list[object]) -> pd.Categorical:
+        # An array, not a Series: a Series would align on its RangeIndex and give NaN.
+        return pd.Categorical(values)
 
     def build_adata(dataset: str, specs: list[tuple[str, str, str, str]]) -> anndata.AnnData:
         rows: dict[str, list[object]] = {
@@ -409,7 +461,9 @@ def _phase1_fixture_root(root: Path) -> Path:
                 rows["large_time_valid"].append(True)
         obs = pd.DataFrame(rows, index=[spec[0] for spec in specs])
         for column in obs.columns:
-            if obs[column].dtype == object:
+            if pd.api.types.is_object_dtype(obs[column]) or pd.api.types.is_string_dtype(
+                obs[column]
+            ):
                 obs[column] = categorical(obs[column].tolist())
         if dataset == "large":
             for column in ("cells_per_library", "n_counts", "n_genes_detected", "large_n_umi"):
@@ -455,11 +509,15 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "large_elegans_gene_short_name",
             ],
         }[dataset]
-        var = pd.DataFrame({column: categorical(genes) for column in var_columns}, index=genes)
+        all_genes = [*genes, *zero_genes]
+        var = pd.DataFrame(
+            {column: categorical(all_genes) for column in var_columns}, index=all_genes
+        )
         if dataset == "tintori":
-            var["tintori_length"] = pd.Series([1, 1, 1], index=genes, dtype="int64")
+            var["tintori_length"] = pd.Series([1] * len(all_genes), index=all_genes, dtype="int64")
         X = np.asarray(
-            [[index + 1, index + 2, index + 3] for index in range(len(specs))], dtype=np.int64
+            [[index + 1, index + 2, index + 3, 0, 0] for index in range(len(specs))],
+            dtype=np.int64,
         )
         return anndata.AnnData(X=X, obs=obs, var=var)
 
@@ -488,17 +546,21 @@ def _phase1_fixture_root(root: Path) -> Path:
             for cell in str(value).split("|")
         }
     )
+    # S-V6: as in the real file, P0 has no birth time and no clade generation, and a
+    # terminal cell (here one no observation uses) has no division time.
+    terminal = "ABalaaaalal"
+    sulston_names = [*lineage_cells, terminal]
     pd.DataFrame(
         {
-            "name": lineage_cells,
-            "parent": [""] * len(lineage_cells),
-            "birth_time": [0.0] * len(lineage_cells),
-            "division_time": [100.0] * len(lineage_cells),
-            "clade": lineage_cells,
-            "generation_within_clade": ["0"] * len(lineage_cells),
-            "annotation_name": lineage_cells,
-            "dies": [False] * len(lineage_cells),
-            "n_children": [0] * len(lineage_cells),
+            "name": sulston_names,
+            "parent": [""] * len(sulston_names),
+            "birth_time": ["" if name == "P0" else "0" for name in sulston_names],
+            "division_time": ["" if name == terminal else "100" for name in sulston_names],
+            "clade": sulston_names,
+            "generation_within_clade": ["" if name == "P0" else "0" for name in sulston_names],
+            "annotation_name": sulston_names,
+            "dies": [False] * len(sulston_names),
+            "n_children": [0] * len(sulston_names),
         }
     ).to_csv(ontology_dir / "sulston_cells.tsv", sep="\t", index=False)
     spread_rows = [
@@ -515,7 +577,24 @@ def _phase1_fixture_root(root: Path) -> Path:
         for cell in lineage_cells
         for event in ("birth", "division")
     ]
+    # The terminal cell's rows come from the global fallback, with no residuals (real file).
+    spread_rows.extend(
+        {
+            "cell": terminal,
+            "event": event,
+            "s6_time": 0,
+            "n_embryos": 0,
+            "median_residual": "",
+            "max_abs_dev": "",
+            "spread": 1.0,
+            "source": "global",
+        }
+        for event in ("birth", "division")
+    )
     pd.DataFrame(spread_rows).to_csv(timing_dir / "cshaper_spread.tsv", sep="\t", index=False)
+
+    def open_phase(row: object, rule: str) -> bool:
+        return row.label_set == "P0" or rule == "large_lifespan"
 
     def interval_rows(obs: pd.DataFrame, rule: str) -> pd.DataFrame:
         rows = []
@@ -534,8 +613,9 @@ def _phase1_fixture_root(root: Path) -> Path:
                     "time_lo": 0.0,
                     "time_hi": 100.0,
                     "empty": False,
-                    "phase_lo": 0.0,
-                    "phase_hi": 1.0,
+                    # Empty where the life interval is open, as in the real files.
+                    "phase_lo": "" if open_phase(row, rule) else 0.0,
+                    "phase_hi": "" if open_phase(row, rule) else 1.0,
                     "rule": rule,
                     "reason": "",
                 }
@@ -555,7 +635,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     cl_unitwin = []
     for cell in cl_cells:
         unit_id = cl_unit_ids[cell]
-        complete = ";".join(f"cl_{cell}_{index}" for index in range(2))
+        complete = ";".join(cole_label[f"cl_{cell}_{index}"] for index in range(2))
         cl_unitwin.append(unitwin_row(unit_id, cell, "15", "", complete_a=complete))
     cl_unitwin.append(
         unitwin_row(
@@ -563,15 +643,58 @@ def _phase1_fixture_root(root: Path) -> Path:
             "ABal|ABar",
             "28",
             "",
-            complete_a="br_ABal_0;br_ABar_0",
+            complete_a=f"{cole_label['br_ABal_28_0']};{cole_label['br_ABar_28_0']}",
         )
     )
     pd.DataFrame(cl_unitwin).to_csv(census / "unitwin_cole_large.tsv", sep="\t", index=False)
 
+    tc_unitwin_columns = [
+        "unit_id",
+        "cells",
+        "n_cells",
+        "labels_a",
+        "labels_b",
+        "n_obs_a",
+        "n_obs_b",
+        "p1_union_equal",
+        "p1_reason",
+        "p2_disjoint_a",
+        "p2_disjoint_b",
+        "p3_complete_embryos_a",
+        "p3_complete_embryos_b",
+        "p3_n_complete_a",
+        "p3_n_complete_b",
+        "has_cross_lineage",
+        "n_batches_large",
+        "large_time_min",
+        "large_time_max",
+        "stages_a",
+        "stages_b",
+        "c4_pass",
+        "c4_reason",
+        "member_weights_a",
+        "member_weights_b",
+        "status",
+        "stage_a",
+        "stage_b",
+        "layer",
+        "n_atomic_a",
+        "n_atomic_b",
+    ]
+
+    def tc_unitwin_frame(rows: list[dict[str, object]]) -> pd.DataFrame:
+        frame = pd.DataFrame(rows)
+        frame["n_batches_large"] = -1
+        frame["large_time_min"] = ""
+        frame["large_time_max"] = ""
+        frame["member_weights_a"] = "equal"
+        frame["member_weights_b"] = "equal"
+        return frame[tc_unitwin_columns]
+
     tc_unitwin = []
     for unit_id, cell, stage_a, stage_b in tc_units:
         complete_a = ";".join(f"tc_t_{cell}_{index}" for index in range(2))
-        complete_b = ";".join(f"tc_{cell}_{index}" for index in range(2))
+        complete_b = ";".join(cole_label[f"tc_{cell}_{index}"] for index in range(2))
         tc_unitwin.append(
             unitwin_row(unit_id, cell, stage_a, stage_b, "primary", complete_a, complete_b)
         )
@@ -584,7 +707,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "15",
                 "bracket",
                 ";".join(f"br_t_Ea_{i}" for i in range(4)),
-                ";".join(f"ea_15_{i}" for i in range(3)),
+                ";".join(cole_label[f"ea_15_{i}"] for i in range(3)),
             ),
             unitwin_row(
                 "U0073",
@@ -593,7 +716,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "28",
                 "bracket",
                 ";".join(f"br_t_Ea_{i}" for i in range(4)),
-                ";".join(f"ea_28_{i}" for i in range(4)),
+                ";".join(cole_label[f"ea_28_{i}"] for i in range(4)),
             ),
             unitwin_row(
                 "U0008",
@@ -615,7 +738,7 @@ def _phase1_fixture_root(root: Path) -> Path:
             ),
         ]
     )
-    pd.DataFrame(tc_unitwin).to_csv(census / "unitwin_tintori_cole.tsv", sep="\t", index=False)
+    tc_unitwin_frame(tc_unitwin).to_csv(census / "unitwin_tintori_cole.tsv", sep="\t", index=False)
 
     bracket_rows = []
     for label, cell in (("ABalx", "ABal"), ("ABarx", "ABar")):
@@ -656,7 +779,9 @@ def _phase1_fixture_root(root: Path) -> Path:
         rows: list[dict[str, object]],
         side: str,
         eligibility: pd.DataFrame | None = None,
+        table_genes: list[str] = genes,
     ) -> pd.DataFrame:
+        positions = adata.var_names.get_indexer(table_genes)
         records = []
         for row in rows:
             metadata, values = pseudobulk.replicate_pseudobulks(
@@ -665,11 +790,15 @@ def _phase1_fixture_root(root: Path) -> Path:
             for index, meta in metadata.iterrows():
                 record = {
                     "unit_id": row["unit_id"],
+                    "stage_a": row["stage_a"],
+                    "stage_b": row["stage_b"],
                     "replicate": str(meta["replicate"]).replace("|", "_"),
                 }
-                record.update(dict(zip(genes, values[index], strict=True)))
+                record.update(dict(zip(table_genes, values[index, positions], strict=True)))
                 records.append(record)
-        return pd.DataFrame(records, columns=["unit_id", "replicate", *genes])
+        return pd.DataFrame(
+            records, columns=["unit_id", "stage_a", "stage_b", "replicate", *table_genes]
+        )
 
     cl_rows_for_pseudobulk = [row for row in cl_unitwin if str(row["stage_a"]) == "15"]
     cl_eligibility = pd.DataFrame(
@@ -689,20 +818,25 @@ def _phase1_fixture_root(root: Path) -> Path:
     # For the P36 hand calculation, make the cl source and target expression values
     # identical while retaining the target's b1/b2 replicate labels and all frozen
     # layout columns.  The LOBO refits still use the Large AnnData path above.
-    cl_source = pd.read_csv(expr / "pseudobulk_cl_cole.tsv", sep="\t")
-    cl_target = pd.read_csv(expr / "pseudobulk_cl_large.tsv", sep="\t")
+    key_types = {"replicate": str, "stage_a": str, "stage_b": str}
+    cl_source = pd.read_csv(
+        expr / "pseudobulk_cl_cole.tsv", sep="\t", keep_default_na=False, dtype=key_types
+    )
+    cl_target = pd.read_csv(
+        expr / "pseudobulk_cl_large.tsv", sep="\t", keep_default_na=False, dtype=key_types
+    )
     for unit_id in cl_source["unit_id"].astype(str).unique():
         source_rows = cl_source.loc[cl_source["unit_id"].astype(str).eq(unit_id), genes]
         target_mask = cl_target["unit_id"].astype(str).eq(unit_id)
         cl_target.loc[target_mask, genes] = source_rows.to_numpy()
     cl_target.to_csv(expr / "pseudobulk_cl_large.tsv", sep="\t", index=False)
     tc_rows_for_pseudobulk = [row for row in tc_unitwin if row["layer"] == "primary"]
-    pseudobulk_table(tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a").to_csv(
-        expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False
-    )
-    pseudobulk_table(cole_adata, cole_obs, tc_rows_for_pseudobulk, "b").to_csv(
-        expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False
-    )
+    pseudobulk_table(
+        tintori_adata, tintori_obs, tc_rows_for_pseudobulk, "a", table_genes=tc_expressed
+    ).to_csv(expr / "pseudobulk_tc_tintori.tsv", sep="\t", index=False)
+    pseudobulk_table(
+        cole_adata, cole_obs, tc_rows_for_pseudobulk, "b", table_genes=tc_expressed
+    ).to_csv(expr / "pseudobulk_tc_cole.tsv", sep="\t", index=False)
 
     r0_rows = []
     for method in ("B0", "B1", "B1g"):
@@ -723,6 +857,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                             "ell0": ell0,
                             # cl/LOBO uses R0 = 2 so that R̃ = R_raw / R0 is visible.
                             "r0": 2.0 if (segment, scheme) == ("cl", "LOBO") else 1.0,
+                            "r0_se": 0.0,
                             "tau_hat_mean": 0.0,
                             "tau_hat_sd": 1.0,
                             "kappa_hat_mean": 0.0,
@@ -734,7 +869,7 @@ def _phase1_fixture_root(root: Path) -> Path:
     pd.DataFrame(r0_rows).to_csv(prereg / "r0.tsv", sep="\t", index=False)
     availability_rows = []
     for segment in ("cl", "tc"):
-        for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
+        for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1, 1)):
             availability_rows.append(
                 {
                     "segment": segment,
@@ -743,11 +878,11 @@ def _phase1_fixture_root(root: Path) -> Path:
                     "ell0": ell0,
                     "sufficient": segment == "cl",
                     "adverse_valid": True,
-                    "validity_upper": 0.0 if segment == "cl" else 0.06,
                     "power_lower": 1.0,
+                    "validity_upper": 0.0 if segment == "cl" else 0.06,
+                    "adverse_upper": 0.0,
                     "power_min": 0.8,
                     "validity_max": 0.05,
-                    "adverse_upper": 0.0,
                     "d2_q99": 1.0,
                 }
             )
@@ -773,6 +908,31 @@ def test_observed_segment_loads_cells_and_resolves_repeated_unit_ids_by_stage(
     tc = _observed_segment(root, "tc")["design"]["anchors"].set_index("unit_id")
     assert tc.loc["U0022", "cells"] == "ABal|ABar"
     assert tc.loc["U0022", "clade"] == "ABal|ABar"
+
+
+def test_observed_segment_keys_pseudobulk_rows_on_the_full_window(tmp_path: Path) -> None:
+    """S-V6: a primary unit repeated at a non-anchor stage contributes only its anchor rows.
+
+    In the real tc tables U0073 and U0076 repeat across stage_b; neither is a primary
+    anchor. Here primary unit U0071 (E, 8-cell/8) gets extra rows at 16-cell/15 with
+    values of 100, and the loader must ignore them.
+    """
+    root = _phase1_fixture_root(tmp_path)
+    before = _observed_segment(root, "tc")
+    for name in ("pseudobulk_tc_tintori.tsv", "pseudobulk_tc_cole.tsv"):
+        path = root / "expr0c2" / name
+        table = pd.read_csv(path, sep="\t", keep_default_na=False, dtype=str)
+        extra = table.loc[table["unit_id"].eq("U0071")].copy()
+        extra["stage_a"] = "16-cell"
+        extra["stage_b"] = "15"
+        extra["replicate"] = extra["replicate"] + "_other"
+        extra[["g1", "g2"]] = "100"
+        pd.concat([table, extra], ignore_index=True).to_csv(path, sep="\t", index=False)
+    after = _observed_segment(root, "tc")
+    np.testing.assert_array_equal(after["draw"].source_means, before["draw"].source_means)
+    np.testing.assert_array_equal(after["draw"].target_means, before["draw"].target_means)
+    assert after["design"]["source_replicates"] == before["design"]["source_replicates"]
+    assert after["design"]["target_replicates"] == before["design"]["target_replicates"]
 
 
 def test_observed_segment_rejects_a_missing_unit_window_cells_row(tmp_path: Path) -> None:
@@ -3113,11 +3273,12 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     assert late["ell_bar"] == pytest.approx(ell_tc[in_decile].mean())
 
     # The bracket map. Each fixture embryo is one single-cell library, so its value for
-    # a state or unit is that observation's log1p CP10k over the three genes.
+    # a state or unit is that observation's log1p CP10k. The library also holds the two
+    # zero-count genes, which change no value; the map uses the first three genes.
     def per_embryo(dataset: str, obs_ids: list[str]) -> tuple[list[str], np.ndarray]:
         adata = anndata.read_h5ad(root / "h5ad" / f"{dataset}.h5ad")
         counts = np.asarray(adata.X, dtype=float)[adata.obs_names.get_indexer(obs_ids)]
-        return obs_ids, np.log1p(1e4 * counts / counts.sum(axis=1, keepdims=True))
+        return obs_ids, np.log1p(1e4 * counts / counts.sum(axis=1, keepdims=True))[:, :3]
 
     cole_states = {
         f"{stage}:{cell}": per_embryo("cole", [f"br_{cell}_{stage}_{r}" for r in range(2)])
@@ -3135,8 +3296,18 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         + [("15:ABar", "28:ABar", "U0028")] * 4
         + [("15:Ea", "28:Ea", "U0073")]
     )
-    # m_S: B1_tc's own for g1 and g2; for "late", its mean over the tc primary windows.
-    m_late = float(window_means("pseudobulk_tc_tintori.tsv", "tc", ["late"]).mean())
+    # m_S: B1_tc's own for g1 and g2; for "late", the mean over the tc primary windows of
+    # each window's replicate mean. "late" is not tc-expressed, so, as in the real files,
+    # the tc pseudobulk tables do not carry it, and its values come from the h5ad file.
+    tc_cells = ["P0", "ABal|ABar", "C", "E", "MS"]
+    m_late = float(
+        np.mean(
+            [
+                per_embryo("tintori", [f"tc_t_{cell}_{r}" for r in range(2)])[1][:, 2].mean()
+                for cell in tc_cells
+            ]
+        )
+    )
     estimation_deciles = [1 + sum(level > point for point in breakpoints) for level in levels[:2]]
     gamma_bar = np.full(10, np.nan)
     ell_bar = np.full(10, np.nan)

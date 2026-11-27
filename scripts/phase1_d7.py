@@ -89,7 +89,11 @@ def _input(root: Path, name: str) -> Path:
 
 def _read(root: Path, name: str) -> pd.DataFrame:
     """Read one required TSV with literal empty strings."""
-    dtype = {"replicate": str} if name.startswith("pseudobulk_") else None
+    dtype = (
+        {"replicate": str, "stage_a": str, "stage_b": str}
+        if name.startswith("pseudobulk_")
+        else None
+    )
     return pd.read_csv(_input(root, name), sep="\t", keep_default_na=False, dtype=dtype)
 
 
@@ -512,6 +516,18 @@ def _rebuild_lobo_eligibility(derived_dir: Path) -> pd.DataFrame:
     )
 
 
+def _window_rows(frame: pd.DataFrame, unit: str, stage_a: str, stage_b: str) -> pd.DataFrame:
+    """Select one window's pseudobulk rows by its full key (unit_id, stage_a, stage_b)."""
+    missing = {"unit_id", "stage_a", "stage_b"} - set(frame.columns)
+    if missing:
+        raise DataContractError(f"Pseudobulk table is missing key columns {sorted(missing)}")
+    return frame.loc[
+        frame["unit_id"].astype(str).eq(unit)
+        & frame["stage_a"].astype(str).eq(stage_a)
+        & frame["stage_b"].astype(str).eq(stage_b)
+    ]
+
+
 def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     """Load one synthetic or frozen segment into the common D7 runner design."""
     anchors = _read(root, "anchor_sets.tsv")
@@ -544,13 +560,21 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     if not genes:
         raise DataContractError(f"No common {segment} genes")
     units = anchor_rows["unit_id"].astype(str).tolist()
+    windows = list(
+        zip(
+            units,
+            anchor_rows["stage_a"].astype(str),
+            anchor_rows["stage_b"].astype(str),
+            strict=True,
+        )
+    )
     source_arrays: list[np.ndarray] = []
     target_arrays: list[np.ndarray] = []
     source_labels: list[list[str]] = []
     target_labels: list[list[str]] = []
-    for unit in units:
-        source_rows = source.loc[source["unit_id"].astype(str).eq(unit)]
-        target_rows = target.loc[target["unit_id"].astype(str).eq(unit)]
+    for unit, stage_a, stage_b in windows:
+        source_rows = _window_rows(source, unit, stage_a, stage_b)
+        target_rows = _window_rows(target, unit, stage_a, stage_b)
         if source_rows.empty or target_rows.empty:
             raise DataContractError(f"Missing pseudobulk rows for {segment}/{unit}")
         source_arrays.append(source_rows[genes].to_numpy(float))
