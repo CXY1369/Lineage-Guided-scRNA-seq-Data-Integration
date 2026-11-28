@@ -76,6 +76,7 @@ from scripts.phase1_d7 import (
     _rebuild_lobo_eligibility,
     _score_segment,
     _sensitivity_tier_rows,
+    _silent_share_rows,
     _strata_rows,
     _terms_r_tilde,
     _v6_rows,
@@ -3715,6 +3716,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "phase1_summary.tsv",
         "strata.tsv",
         "sensitivity_tier.tsv",
+        "silent_share.tsv",
     }
     assert expected == {path.name for path in phase1.glob("*.tsv")}
     schemas = {
@@ -3744,6 +3746,8 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "fold",
                 "n_batches_not_computed",
                 "d2_q99",
+                "gene_count",
+                "genes_excluded",
             ],
         ),
         "d7_summary.tsv": (
@@ -3796,6 +3800,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "bootstrap_n",
                 "bootstrap_computed",
                 "gene_count",
+                "genes_excluded",
             ],
         ),
         "strata.tsv": (
@@ -3814,6 +3819,20 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "jackknife_se",
                 "status",
                 "label",
+            ],
+        ),
+        "silent_share.tsv": (
+            # cl: 5 LOAO, 4 LOCO and 2 LOBO folds; tc: 5 LOAO, 4 LOCO and 4 stage folds.
+            24,
+            [
+                "segment",
+                "scheme",
+                "fold",
+                "n_windows",
+                "n_pairs",
+                "n_silent",
+                "silent_share",
+                "gene_count",
             ],
         ),
         "sensitivity_tier.tsv": (
@@ -3978,6 +3997,8 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "fold",
                 "n_batches_not_computed",
                 "d2_q99",
+                "gene_count",
+                "genes_excluded",
             ],
         ),
         "lobo_eligibility.tsv": (
@@ -4065,6 +4086,21 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     assert late_rows.loc[("cl", "B1"), "gene_count"] == 1
     assert late_rows.loc[("tc", "B1"), "gene_count"] == 0
     assert strata.loc[strata["stratum"].eq("negative_control"), "status"].eq("empty").all()
+    # Gene counts (C17, R5.17-1): D7's pool is the held-out genes. On this root cl
+    # enters all 3; tc enters 2 and excludes "late", which is not tc-expressed.
+    counts = d7.groupby("segment")[["gene_count", "genes_excluded"]].agg(set)
+    assert counts.loc["cl"].tolist() == [{3}, {0}] and counts.loc["tc"].tolist() == [{2}, {1}]
+    assert contrasts.groupby("segment")["genes_excluded"].agg(set).to_dict() == {
+        "cl": {0},
+        "tc": {1},
+    }
+    # §4.1's silent share (C19): one row per scored fold; the pairs are (held-out window,
+    # primary gene). Every cl window here is at stage 15, so cl's stage scheme scores no
+    # fold, as in D7.
+    silent = pd.read_csv(phase1 / "silent_share.tsv", sep="\t", keep_default_na=False)
+    assert set(silent.loc[silent["segment"].eq("cl"), "scheme"]) == {"LOAO", "LOCO", "LOBO"}
+    assert set(silent.loc[silent["segment"].eq("tc"), "scheme"]) == {"LOAO", "LOCO", "stage"}
+    assert (silent["n_pairs"] == silent["n_windows"] * silent["gene_count"]).all()
     # §4.6 tier (C15): cl's with_sensitivity tier, scored with its own R0 (4.0).
     tier = pd.read_csv(phase1 / "sensitivity_tier.tsv", sep="\t", keep_default_na=False)
     assert tier.iloc[0]["status"] == "computed"
@@ -5256,3 +5292,68 @@ def test_sensitivity_tier_flags_out_of_range_and_skips_no_lattice_point(
     assert np.isnan(missing["r_tilde"])
     with pytest.raises(DataContractError, match="with_sensitivity"):
         _sensitivity_tier_rows(_observed_segment(root, "cl"), r0, groups)
+
+
+def test_silent_share_counts_primary_pairs_per_fold_and_reads_the_lobo_refit() -> None:
+    """C19, R-5: the silent share by hand, LOBO from the refit (R5.8-1, R5.17-1).
+
+    Primary genes g2 and g3. The frozen target means put u2's g2 (0.35) and u4's g3
+    (0.4) below EXPR_MIN = 0.5; g4 is below it everywhere but is not primary. The LOBO
+    refit holds out batch b1, whose only target row is u1's; it is silent in g2 there,
+    and not in the frozen draw.
+    """
+    config, _ = _descriptive_config()
+    target = [values.copy() for values in config["target_arrays"]]
+    target[1][:, 1] = [0.3, 0.4]
+    target[3][:, 2] = [0.2, 0.6]
+    means = np.asarray([values.mean(axis=0) for values in target])
+    draw = config["draw"]
+    config["draw"] = SimulationResult(
+        draw.source_replicates, target, draw.source_means, means, means, draw.offsets, draw.scales
+    )
+    refit_target = [values.copy() for values in target]
+    refit_target[0][0, 1] = 0.2
+    refit_means = np.asarray([values.mean(axis=0) for values in refit_target])
+    refit_draw = SimulationResult(
+        draw.source_replicates,
+        refit_target,
+        draw.source_means,
+        refit_means,
+        refit_means,
+        draw.offsets,
+        draw.scales,
+    )
+    refit_design = dict(config["design"])
+    refit_design["anchors"] = config["design"]["anchors"].assign(
+        batch=["b1|b2", "b2|b3", "b2|b3", "b2|b3"]
+    )
+    refit_design["target_replicates"] = [["b1", "b2"]] + [["b2", "b3"]] * 3
+    rows = _silent_share_rows(config, "cl", {"b1": (refit_design, refit_draw)})
+    loao = rows.loc[rows["scheme"].eq("LOAO")].set_index("fold")
+    assert loao["n_pairs"].tolist() == [2, 2, 2, 2]
+    assert loao["n_silent"].tolist() == [0, 1, 0, 1]
+    assert loao["silent_share"].tolist() == [0.0, 0.5, 0.0, 0.5]
+    lobo = rows.loc[rows["scheme"].eq("LOBO")]
+    assert lobo[["fold", "n_windows", "n_pairs", "n_silent"]].values.tolist() == [["b1", 1, 2, 1]]
+    assert (rows["n_pairs"] == 2 * rows["n_windows"]).all()
+    assert set(rows["gene_count"]) == {2}
+
+
+def test_phase1_bootstrap_draw_count_reads_n_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """C21: the stream-101 index matrix and the B1 bootstrap use endpoint's N_BOOT."""
+    monkeypatch.setattr("scripts.phase1_d7.N_BOOT", 7)
+    config, _ = _descriptive_config()
+    table = _bootstrap_index_table(config, "cl")
+    assert len(table) == 7
+    # The B1 bootstrap builds its own 7-draw table and runs 7 draws.
+    root = _phase1_fixture_root(tmp_path)
+    monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
+    result = _bootstrap_summary(
+        _observed_segment(root, "cl"),
+        pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"),
+        "cl",
+    ).iloc[0]
+    assert int(result["n_boot"]) == 7

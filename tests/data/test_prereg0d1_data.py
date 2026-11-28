@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import anndata
 import numpy as np
 import pandas as pd
@@ -11,10 +13,12 @@ from lgi.paths import DERIVED_DIR
 from scripts.phase1_d7 import (
     _bracket_inputs,
     _bracket_rows,
+    _d7_gene_counts,
     _e2prime_states,
     _lobo_refit_draws,
     _observed_segment,
     _rebuild_lobo_eligibility,
+    _rtilde_strata,
     _tc_primary_pseudobulks,
     _tintori_primary_mean,
     _v6_genes,
@@ -189,6 +193,67 @@ def test_fr5_2c_v9_and_v6_gene_sets_from_metadata() -> None:
 
 
 @pytest.mark.data
+def test_fr5_2c2_gene_counts_strata_and_tier_from_metadata() -> None:
+    """§4.6 and R5.17-1 on the frozen inputs: the driver's pools, strata and tier design.
+
+    Metadata only: gene_groups.tsv, anchor_sets.tsv, the pseudobulk headers (nrows=0)
+    and their key and replicate columns. The decile sizes need expression levels and
+    are not checked here; the source levels are set to zero.
+    """
+    expr = DERIVED_DIR / "expr0c2"
+    groups = pd.read_csv(expr / "gene_groups.tsv", sep="\t", dtype=str, keep_default_na=False)
+    assert {segment: _d7_gene_counts(groups, segment) for segment in ("cl", "tc")} == {
+        "cl": (819, 3214),
+        "tc": (966, 3067),
+    }
+    held_out = groups["eval_reason"].str.contains("held_out")
+    for segment, outside in (("cl", 141), ("tc", 4)):
+        assert int((held_out & ~_bool(groups[f"in_{segment}"])).sum()) == outside
+    expected = {
+        "cl": {"negative_control": (5, 8), "late_tc": (50, 1), "borrowed": (48, 1)},
+        "tc": {"negative_control": (9, 4), "late_tc": (49, 0), "borrowed": (0, 0)},
+    }
+    for segment, (source, target) in (("cl", ("cole", "large")), ("tc", ("tintori", "cole"))):
+        header = [
+            set(pd.read_csv(expr / f"pseudobulk_{segment}_{name}.tsv", sep="\t", nrows=0).columns)
+            for name in (source, target)
+        ]
+        genes = [
+            gene
+            for gene in groups.loc[_bool(groups[f"in_{segment}"]), "wbgene"]
+            if gene in header[0] and gene in header[1]
+        ]
+        table = groups.set_index("wbgene").reindex(genes)
+        config = {
+            "genes": genes,
+            "evaluation_mask": (
+                table["eval_reason"].str.contains("held_out") & _bool(table[f"expressed_{segment}"])
+            ).to_numpy(bool),
+            "draw": SimpleNamespace(source_means=np.zeros((1, len(genes)))),
+        }
+        strata = _rtilde_strata(config, groups, segment)
+        assert {
+            name: (int(strata[name][0].sum()), strata[name][1]) for name in expected[segment]
+        } == expected[segment]
+    # The tier: 28 cl windows; their Cole embryos and Large batches are the deletions.
+    anchors = pd.read_csv(expr / "anchor_sets.tsv", sep="\t", dtype=str, keep_default_na=False)
+    tier = anchors.loc[anchors["segment"].eq("cl") & _bool(anchors["in_cl_with_sensitivity"])]
+    assert len(tier) == 28
+    labels = {}
+    for name in ("cole", "large"):
+        rows = pd.read_csv(
+            expr / f"pseudobulk_cl_{name}.tsv",
+            sep="\t",
+            usecols=["unit_id", "stage_a", "stage_b", "replicate"],
+            dtype=str,
+            keep_default_na=False,
+        )
+        keys = rows.merge(tier[["unit_id", "stage_a", "stage_b"]], how="inner")
+        labels[name] = keys["replicate"].nunique()
+    assert labels == {"cole": 21, "large": 6}
+
+
+@pytest.mark.data
 def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
     """Check P18/P23 output contracts, or skip because the timing gate stopped the run."""
     output = DERIVED_DIR / "prereg0d1"
@@ -290,12 +355,8 @@ def test_p18_and_p23_validate_outputs_when_the_full_run_exists() -> None:
                         all(bool(lookup.loc[v, "adverse_valid"]) for v in vertices)
                     )
         summary_row = summary.loc[summary["segment"] == segment].iloc[0]
-        assert int(summary_row["n_sufficient_points"]) == int(
-            _bool(cells["sufficient"]).sum()
-        )
-        assert int(summary_row["n_adverse_points"]) == int(
-            _bool(cells["adverse_valid"]).sum()
-        )
+        assert int(summary_row["n_sufficient_points"]) == int(_bool(cells["sufficient"]).sum())
+        assert int(summary_row["n_adverse_points"]) == int(_bool(cells["adverse_valid"]).sum())
         assert int(summary_row["n_sufficient_cells"]) == sufficient_cells
         assert int(summary_row["n_adverse_valid_cells"]) == adverse_cells
 
@@ -349,9 +410,7 @@ def test_p13b_lobo_step6_without_batch_exclusion_reproduces_large_pseudobulks() 
                     **dict(zip(genes, value, strict=True)),
                 }
             )
-    observed = pd.DataFrame(observed_rows).set_index(
-        ["unit_id", "stage_a", "replicate"]
-    )
+    observed = pd.DataFrame(observed_rows).set_index(["unit_id", "stage_a", "replicate"])
     pd.testing.assert_index_equal(observed.index, expected.loc[observed.index].index)
     np.testing.assert_allclose(
         observed[genes].to_numpy(), expected.loc[observed.index].to_numpy(), rtol=0, atol=5e-6

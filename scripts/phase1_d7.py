@@ -41,6 +41,7 @@ from lgi.b1 import (
 )
 from lgi.endpoint import (
     LAMBDA_24,
+    N_BOOT,
     V9_MAX,
     BootstrapDiscard,
     _bootstrap_resample_status,
@@ -755,7 +756,7 @@ def _bootstrap_index_table(config: dict[str, object], segment: str) -> pd.DataFr
         for side in ("source", "target")
     }
     rows: list[dict[str, object]] = []
-    for draw in range(2000):
+    for draw in range(N_BOOT):
         source_indices = rng.integers(0, len(labels["source"]), size=len(labels["source"]))
         target_indices = rng.integers(0, len(labels["target"]), size=len(labels["target"]))
         rows.append(
@@ -866,7 +867,7 @@ def _bootstrap_summary(
         target,
         statistic,
         rng=np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED]),
-        n_boot=2000,
+        n_boot=N_BOOT,
         index_matrix=matrix,
         min_train_windows=4,
     )
@@ -1492,12 +1493,18 @@ def _score_segment(
     r0: pd.DataFrame,
     availability: pd.DataFrame,
     segment: str,
+    *,
+    lobo_refits: Mapping[str, tuple[dict[str, object], SimulationResult]] | None = None,
 ) -> list[dict[str, object]]:
-    """Score one segment, refitting Large pseudobulks for every LOBO batch."""
+    """Score one segment, refitting Large pseudobulks for every LOBO batch.
+
+    ``lobo_refits`` passes refits already built by ``_lobo_refit_draws``.
+    """
     if "segment" in availability.columns:
         availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
-    lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
+    if lobo_refits is None:
+        lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
     if not lobo_refits:
         if segment == "cl":
             raise DataContractError("LOBO refit produced no folds")
@@ -2823,6 +2830,47 @@ def _sensitivity_tier_rows(
     return pd.DataFrame([row])
 
 
+def _silent_share_rows(
+    config: dict[str, object],
+    segment: str,
+    lobo_refits: Mapping[str, tuple[dict[str, object], SimulationResult]],
+) -> pd.DataFrame:
+    """Report §4.1's silent share per fold, for every scheme the segment scores (C19).
+
+    The denominator is the fold's (held-out window, primary gene) pairs; a pair is
+    silent when its z is below ``EXPR_MIN``. z is the value D7 scores, so a LOBO fold
+    reads its own refit (R5.8-1; R5.17-1).
+    """
+    mask = np.asarray(config["evaluation_mask"], dtype=bool)
+    args = (config["sigma_source"], config["sigma_target"], config["estimation_mask"], mask)
+    jobs: list[tuple[str, object, Mapping[str, object], str | None]] = [
+        (scheme, config["draw"], config["design"], None) for scheme in ("LOAO", "LOCO", "stage")
+    ]
+    if segment == "cl":
+        for batch, (design, draw) in lobo_refits.items():
+            anchors = design.get("anchors")
+            if isinstance(anchors, pd.DataFrame) and anchors.empty:
+                continue
+            jobs.append(("LOBO", draw, design, batch))
+    rows: list[dict[str, object]] = []
+    for scheme, draw, design, batch in jobs:
+        for term in _fold_terms(draw, design, segment, scheme, "B0", *args, fold_label=batch):
+            silent = int((term.z < genegroups.EXPR_MIN).sum())
+            rows.append(
+                {
+                    "segment": segment,
+                    "scheme": scheme,
+                    "fold": term.label,
+                    "n_windows": len(term.test_units),
+                    "n_pairs": int(term.z.size),
+                    "n_silent": silent,
+                    "silent_share": silent / term.z.size if term.z.size else np.nan,
+                    "gene_count": int(mask.sum()),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
@@ -2832,12 +2880,21 @@ def run(data_root: Path) -> Path:
         segment: _decision_availability(availability, segment) for segment in ("cl", "tc")
     }
     configs: dict[str, dict[str, object]] = {}
+    lobo_refits: dict[str, Mapping[str, tuple[dict[str, object], SimulationResult]]] = {}
     records: list[dict[str, object]] = []
     for segment in ("cl", "tc"):
         config = _observed_segment(data_root, segment)
         configs[segment] = config
+        lobo_refits[segment] = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
         records.extend(
-            _score_segment(data_root, config, r0, decision_availability[segment], segment)
+            _score_segment(
+                data_root,
+                config,
+                r0,
+                decision_availability[segment],
+                segment,
+                lobo_refits=lobo_refits[segment],
+            )
         )
     if not records:
         raise DataContractError("Phase 1 found no segment data")
@@ -2846,6 +2903,12 @@ def run(data_root: Path) -> Path:
     d7_results = pd.DataFrame(records)
     d2_references = {segment: _availability_d2_q99(availability, segment) for segment in configs}
     d7_results["d2_q99"] = d7_results["segment"].map(d2_references)
+    d7_counts = {segment: _d7_gene_counts(groups, segment) for segment in configs}
+    for segment, config in configs.items():
+        if d7_counts[segment][0] != int(np.asarray(config["evaluation_mask"], dtype=bool).sum()):
+            raise DataContractError(f"{segment} primary genes disagree with gene_groups.tsv")
+    d7_results["gene_count"] = d7_results["segment"].map(lambda key: d7_counts[key][0])
+    d7_results["genes_excluded"] = d7_results["segment"].map(lambda key: d7_counts[key][1])
     write_tsv(d7_results, output_dir / "d7_results.tsv")
     if "cl" in configs:
         lobo = _rebuild_lobo_eligibility(data_root)
@@ -2925,7 +2988,18 @@ def run(data_root: Path) -> Path:
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
+    contrasts["genes_excluded"] = contrasts["segment"].map(lambda key: d7_counts[key][1])
     write_tsv(contrasts, output_dir / "contrasts.tsv")
+    write_tsv(
+        pd.concat(
+            [
+                _silent_share_rows(config, segment, lobo_refits[segment])
+                for segment, config in configs.items()
+            ],
+            ignore_index=True,
+        ),
+        output_dir / "silent_share.tsv",
+    )
     write_tsv(_v9_phase1(configs, groups), output_dir / "v9.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     mapped_genes = late_output.loc[~late_output["excluded"].astype(bool), "wbgene"].tolist()
