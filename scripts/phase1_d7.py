@@ -40,6 +40,7 @@ from lgi.b1 import (
 )
 from lgi.endpoint import (
     LAMBDA_24,
+    V9_MAX,
     BootstrapDiscard,
     _bootstrap_resample_status,
     _clade_from_cells,
@@ -1252,25 +1253,22 @@ def _hab_gene_lists(root: Path, groups: pd.DataFrame, excluded: set[str]) -> tup
     return "|".join(maternal.tolist()), "|".join(zygotic.tolist())
 
 
-def _fit_without_replicate(
-    config: dict[str, object], side: str, label: str, positions: Sequence[int] | None = None
-) -> object:
-    """Refit B1 after deleting one labelled replicate from every window."""
+def _fit_without_replicate(config: dict[str, object], side: str, label: str) -> object:
+    """Refit the segment's B1, on all its genes, after deleting one labelled replicate."""
     arrays = config[f"{side}_arrays"]
     labels = config["design"][f"{side}_replicates"]
-    selected = np.arange(len(config["genes"])) if positions is None else np.asarray(positions)
     kept_arrays: list[np.ndarray] = []
     counts: list[int] = []
     for values, row_labels in zip(arrays, labels, strict=True):
         keep = np.asarray([str(value) != str(label) for value in row_labels], dtype=bool)
         if not keep.any():
             raise DataContractError(f"V9 deletion empties {side} window for {label!r}")
-        kept_arrays.append(np.asarray(values)[keep][:, selected])
+        kept_arrays.append(np.asarray(values)[keep])
         counts.append(int(keep.sum()))
     means = np.asarray([values.mean(axis=0) for values in kept_arrays])
     other = "target" if side == "source" else "source"
     other_means = np.asarray(
-        [values[:, selected].mean(axis=0) for values in config[f"{other}_arrays"]]
+        [np.asarray(values).mean(axis=0) for values in config[f"{other}_arrays"]]
     )
     source_means = means if side == "source" else other_means
     target_means = means if side == "target" else other_means
@@ -1279,84 +1277,115 @@ def _fit_without_replicate(
     return fit_b1(
         source_means,
         target_means,
-        config["estimation_mask"][selected],
-        config["sigma_source"][selected],
-        config["sigma_target"][selected],
+        config["estimation_mask"],
+        config["sigma_source"],
+        config["sigma_target"],
         np.asarray(n_source),
         np.asarray(n_target),
     )
 
 
-def _v9_phase1(configs: Mapping[str, dict[str, object]]) -> pd.DataFrame:
-    """Compute leave-one-Cole-embryo changes in the chained B1 correction."""
-    if "cl" not in configs or "tc" not in configs:
+def _v9_genes(
+    groups: pd.DataFrame, tc_genes: Sequence[str], cl_genes: Sequence[str]
+) -> tuple[list[str], int]:
+    """Return §6's V9 genes in tc order, and how many the no_tc_primary_anchor rule drops.
+
+    Eligible: held-out evaluation genes expressed in both segments and not
+    ``no_tc_primary_anchor``.
+    """
+    reason = groups["eval_reason"].astype(str)
+    expressed = (
+        reason.str.contains("held_out")
+        & _flag(groups["expressed_tc"])
+        & _flag(groups["expressed_cl"])
+    )
+    eligible = expressed & ~_flag(groups["no_tc_primary_anchor"])
+    names = set(groups.loc[eligible, "wbgene"].astype(str))
+    missing = sorted((names - set(tc_genes)) | (names - set(cl_genes)))
+    if missing:
+        raise DataContractError(f"V9 genes have no segment values: {missing[:5]}")
+    genes = [gene for gene in tc_genes if gene in names]
+    if not genes:
+        raise DataContractError("V9 has no eligible genes")
+    return genes, int((expressed & ~eligible).sum())
+
+
+def _v9_phase1(configs: Mapping[str, dict[str, object]], groups: pd.DataFrame) -> pd.DataFrame:
+    """Compute §6's V9: leave-one-Cole-embryo changes in the chained B1_cl ∘ B1_tc map.
+
+    Both maps are the segments' own B1 fits on all their genes, refitted without the
+    embryo in the segment that contains it; the chain is evaluated at the V9 genes.
+    """
+    if set(configs) != {"cl", "tc"}:
         raise DataContractError("V9 requires both cl and tc configurations")
     cl = configs["cl"]
     tc = configs["tc"]
-    common_genes = [gene for gene in tc["genes"] if gene in set(cl["genes"])]
-    tc_positions = [tc["genes"].index(gene) for gene in common_genes]
-    cl_positions = [cl["genes"].index(gene) for gene in common_genes]
-    cl_fit = fit_b1(
-        cl["draw"].source_means[:, cl_positions],
-        cl["draw"].target_means[:, cl_positions],
-        cl["estimation_mask"][cl_positions],
-        cl["sigma_source"][cl_positions],
-        cl["sigma_target"][cl_positions],
-        np.asarray(cl["design"]["n_source"]),
-        np.asarray(cl["design"]["n_target"]),
-    )
-    tc_fit = fit_b1(
-        tc["draw"].source_means[:, tc_positions],
-        tc["draw"].target_means[:, tc_positions],
-        tc["estimation_mask"][tc_positions],
-        tc["sigma_source"][tc_positions],
-        tc["sigma_target"][tc_positions],
-        np.asarray(tc["design"]["n_source"]),
-        np.asarray(tc["design"]["n_target"]),
-    )
-    tc_source = tc["draw"].source_means[:, tc_positions]
-    full_chain = predict_b1(cl_fit, predict_b1(tc_fit, tc_source))
-    records: list[dict[str, object]] = []
-    labels_by_segment = {
-        "tc": dict.fromkeys(label for row in tc["design"]["target_replicates"] for label in row),
-        "cl": dict.fromkeys(label for row in cl["design"]["source_replicates"] for label in row),
+    genes, excluded = _v9_genes(groups, tc["genes"], cl["genes"])
+    tc_positions = [tc["genes"].index(gene) for gene in genes]
+    cl_positions = [cl["genes"].index(gene) for gene in genes]
+    tc_source = tc["draw"].source_means
+
+    def full_fit(config: dict[str, object]) -> object:
+        """Fit the segment's B1 on all its genes."""
+        return fit_b1(
+            config["draw"].source_means,
+            config["draw"].target_means,
+            config["estimation_mask"],
+            config["sigma_source"],
+            config["sigma_target"],
+            np.asarray(config["design"]["n_source"]),
+            np.asarray(config["design"]["n_target"]),
+        )
+
+    def chain(tc_map: object, cl_map: object) -> np.ndarray:
+        """Map the Tintori window means to Large at the V9 genes."""
+        cole = predict_b1(tc_map, tc_source)[:, tc_positions]
+        on_cl = np.full((cole.shape[0], len(cl["genes"])), np.nan)
+        on_cl[:, cl_positions] = cole
+        return predict_b1(cl_map, on_cl)[:, cl_positions]
+
+    tc_fit = full_fit(tc)
+    cl_fit = full_fit(cl)
+    full_chain = chain(tc_fit, cl_fit)
+    labels = {
+        "tc": list(
+            dict.fromkeys(str(label) for row in tc["design"]["target_replicates"] for label in row)
+        ),
+        "cl": list(
+            dict.fromkeys(str(label) for row in cl["design"]["source_replicates"] for label in row)
+        ),
     }
-    for segment, labels in labels_by_segment.items():
-        for label in labels:
+    overlap = sorted(set(labels["tc"]) & set(labels["cl"]))
+    if overlap:
+        raise DataContractError(f"V9 Cole embryos are in both segments: {overlap}")
+    segment_of: dict[str, str] = {}
+    rows: list[dict[str, object]] = []
+    for segment, segment_labels in labels.items():
+        for label in segment_labels:
             if segment == "tc":
-                deleted_tc = _fit_without_replicate(tc, "target", str(label), tc_positions)
-                changed = predict_b1(cl_fit, predict_b1(deleted_tc, tc_source))
+                changed = chain(_fit_without_replicate(tc, "target", label), cl_fit)
             else:
-                deleted_cl = _fit_without_replicate(cl, "source", str(label), cl_positions)
-                changed = predict_b1(deleted_cl, predict_b1(tc_fit, tc_source))
+                changed = chain(tc_fit, _fit_without_replicate(cl, "source", label))
             delta = np.sqrt(np.mean((changed - full_chain) ** 2, axis=0))
-            records.append(
-                {
-                    "segment": "cl",
-                    "embryo": str(label),
-                    "gene_count": len(common_genes),
-                    "delta": delta,
-                }
+            segment_of[label] = segment
+            rows.extend(
+                {"embryo": label, "gene": gene, "delta": value}
+                for gene, value in zip(genes, delta, strict=True)
             )
-    if not records:
+    if not rows:
         raise DataContractError("V9 found no Cole embryos")
-    # The library consumes one row per embryo and gene; retain the segment-wide sigma.
-    rows = [
-        {"embryo": item["embryo"], "gene": gene, "delta": value}
-        for item in records
-        for gene, value in zip(common_genes, item["delta"], strict=True)
-    ]
-    result = v9(pd.DataFrame(rows), cl["sigma_target"][cl_positions])
+    result = v9(pd.DataFrame(rows), cl["sigma_target"][cl_positions], threshold=V9_MAX)
     return pd.DataFrame(
         [
             {
-                "segment": "cl",
+                "segment": segment_of[embryo],
                 "embryo": embryo,
                 "v9_e": value,
                 "v9": result.value,
                 "median": result.median,
                 "passes": result.passes,
-                "gene_count": len(common_genes),
+                "gene_count": len(genes),
+                "genes_excluded": excluded,
             }
             for embryo, value in result.per_embryo.items()
         ]
@@ -2249,13 +2278,8 @@ def run(data_root: Path) -> Path:
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
     write_tsv(contrasts, output_dir / "contrasts.tsv")
-    v9_output = (
-        _v9_phase1(configs)
-        if set(configs) == {"cl", "tc"}
-        else pd.DataFrame([{"segment": "cl", "status": "not_computable"}])
-    )
-    write_tsv(v9_output, output_dir / "v9.tsv")
     groups = _read(data_root, "gene_groups.tsv")
+    write_tsv(_v9_phase1(configs, groups), output_dir / "v9.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     mapped_genes = late_output.loc[~late_output["excluded"].astype(bool), "wbgene"].tolist()
     tintori_primary, _, _, _ = _tc_primary_pseudobulks(data_root, configs["tc"], mapped_genes)

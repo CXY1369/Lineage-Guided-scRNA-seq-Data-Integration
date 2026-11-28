@@ -16,10 +16,11 @@ from scipy.stats import norm
 
 from lgi import anchors as anchor_module
 from lgi import pseudobulk
-from lgi.b1 import SCALE_EPS, bracket_offset, fit_b1
+from lgi.b1 import SCALE_EPS, bracket_offset, fit_b1, predict_b1
 from lgi.census import bracket_table
 from lgi.endpoint import (
     LAMBDA_24,
+    V9_MAX,
     BootstrapDiscard,
     _bootstrap_resample_status,
     _clade_from_cells,
@@ -1837,46 +1838,267 @@ def test_hab_gene_lists_span_in_tc_genes_minus_the_excluded_ones(tmp_path: Path)
     assert (maternal, zygotic) == ("g2", "")
 
 
-def test_v9_phase1_refits_each_cole_embryo_in_the_chain() -> None:
-    """P36(e): V9 is based on leave-one-Cole-embryo chained predictions."""
-    from lgi.powersim import SimulationResult
+def _v9_groups(rows: list[tuple[str, str, bool, bool, bool]]) -> pd.DataFrame:
+    """gene_groups rows: (wbgene, eval_reason, expressed_tc, expressed_cl, no_tc_primary_anchor)."""
+    return pd.DataFrame(
+        [
+            {
+                "wbgene": gene,
+                "eval_reason": reason,
+                "expressed_tc": str(tc).lower(),
+                "expressed_cl": str(cl).lower(),
+                "no_tc_primary_anchor": str(no_anchor).lower(),
+            }
+            for gene, reason, tc, cl, no_anchor in rows
+        ]
+    )
 
-    labels = [["e1", "e2", "e3"]] * 3
-    cl_arrays = [
-        np.array([[1.0, 2.0], [1.1, 2.1], [0.9, 1.9]]),
-        np.array([[2.0, 3.0], [2.1, 3.1], [1.9, 2.9]]),
-        np.array([[3.0, 4.0], [3.1, 4.1], [2.9, 3.9]]),
-    ]
-    tc_arrays = [array + 1.0 for array in cl_arrays]
 
-    def config(source: list[np.ndarray], target: list[np.ndarray]) -> dict[str, object]:
-        source_means = np.asarray([value.mean(axis=0) for value in source])
-        target_means = np.asarray([value.mean(axis=0) for value in target])
-        return {
-            "genes": ["g1", "g2"],
-            "draw": SimulationResult(
-                source, target, source_means, target_means, target_means, np.zeros(2), np.ones(2)
-            ),
-            "source_arrays": source,
-            "target_arrays": target,
-            "sigma_source": np.ones(2),
-            "sigma_target": np.ones(2),
-            "estimation_mask": np.ones(2, dtype=bool),
-            "design": {
-                "n_source": [3, 3, 3],
-                "n_target": [3, 3, 3],
-                "source_replicates": labels,
-                "target_replicates": labels,
-            },
-        }
+def _v9_config(
+    genes: list[str],
+    source: list[np.ndarray],
+    target: list[np.ndarray],
+    source_labels: list[list[str]],
+    target_labels: list[list[str]],
+    estimation: list[bool],
+    sigma_target: np.ndarray,
+) -> dict[str, object]:
+    """One segment's V9 inputs, in the driver's config layout."""
+    source_means = np.asarray([value.mean(axis=0) for value in source])
+    target_means = np.asarray([value.mean(axis=0) for value in target])
+    return {
+        "genes": genes,
+        "draw": SimulationResult(
+            source,
+            target,
+            source_means,
+            target_means,
+            target_means,
+            np.zeros(len(genes)),
+            np.ones(len(genes)),
+        ),
+        "source_arrays": source,
+        "target_arrays": target,
+        "sigma_source": np.ones(len(genes)),
+        "sigma_target": np.asarray(sigma_target, dtype=float),
+        "estimation_mask": np.asarray(estimation, dtype=bool),
+        "design": {
+            "n_source": [len(value) for value in source],
+            "n_target": [len(value) for value in target],
+            "source_replicates": source_labels,
+            "target_replicates": target_labels,
+        },
+    }
 
-    cl_config = config(cl_arrays, tc_arrays)
-    tc_config = config(tc_arrays, cl_arrays)
-    tc_config["design"]["target_replicates"] = [["e4", "e5", "e6"]] * 3
-    result = _v9_phase1({"cl": cl_config, "tc": tc_config})
-    assert len(result) == 6
+
+def _v9_hand_inputs(
+    cl_source_labels: list[list[str]] | None = None,
+) -> tuple[dict[str, dict[str, object]], pd.DataFrame]:
+    """Two-window tc and cl segments whose rows hold one value across all genes.
+
+    tc genes a, b, z, x and cl genes a, b, z, y. Only a and b are V9 genes: z is
+    no_tc_primary_anchor (counted as excluded) and has sigma_L = 100; x and y are
+    estimation genes of one segment only.
+    """
+
+    def rows(values: list[float], width: int = 4) -> np.ndarray:
+        return np.repeat(np.asarray(values, dtype=float)[:, None], width, axis=1)
+
+    tc = _v9_config(
+        ["a", "b", "z", "x"],
+        [rows([0, 2]), rows([4, 6])],
+        [rows([1, 3]), rows([5, 9])],
+        [["s1", "s2"], ["s1", "s3"]],
+        [["c1", "c2"], ["c1", "c3"]],
+        [False, False, False, True],
+        np.ones(4),
+    )
+    cl = _v9_config(
+        ["a", "b", "z", "y"],
+        [rows([1, 3]), rows([5, 7])],
+        [rows([2, 4]), rows([6, 10])],
+        cl_source_labels or [["d1", "d2"], ["d1", "d3"]],
+        [["b1", "b2"], ["b1", "b2"]],
+        [False, False, False, True],
+        np.array([1.0, 1.0, 100.0, 1.0]),
+    )
+    groups = _v9_groups(
+        [
+            ("a", "held_out", True, True, False),
+            ("b", "held_out", True, True, False),
+            ("z", "held_out", True, True, True),
+            ("x", "", True, False, False),
+            ("y", "", False, True, False),
+        ]
+    )
+    return {"cl": cl, "tc": tc}, groups
+
+
+def test_v9_phase1_hand_values_from_leave_one_cole_embryo_refits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P36(e): each V9_e, V9, the median and the point rule by hand.
+
+    B1 is stubbed as y = x + offset, the offset being mean(target means) - mean(source
+    means). Deleting a Cole embryo moves one segment's offset by delta, so the chain
+    moves by delta at every gene and window: Delta = |delta| and V9_e = |delta| / RMS of
+    sigma_L over a and b (= 1). tc: offset 4.5 - 3 = 1.5; without c1, c2, c3 it is 3.0,
+    1.0, 0.5. cl: offset 5.5 - 4 = 1.5; without d1, d2, d3 it is 0.5, 2.0, 2.0.
+    """
+    configs, groups = _v9_hand_inputs()
+    fit_calls: list[float] = []
+    _offset_b1(monkeypatch, fit_calls)
+    result = _v9_phase1(configs, groups).set_index("embryo")
+    expected = {"c1": 1.5, "c2": 0.5, "c3": 1.0, "d1": 1.0, "d2": 0.5, "d3": 0.5}
+    assert result["v9_e"].to_dict() == pytest.approx(expected)
+    assert result["segment"].to_dict() == {
+        **dict.fromkeys(("c1", "c2", "c3"), "tc"),
+        **dict.fromkeys(("d1", "d2", "d3"), "cl"),
+    }
+    assert result["v9"].eq(1.5).all()
+    assert result["median"].to_numpy() == pytest.approx(0.75)
+    assert not result["passes"].any()
     assert result["gene_count"].eq(2).all()
-    assert result["v9_e"].notna().all()
+    assert result["genes_excluded"].eq(1).all()
+    # The two full fits, then each tc deletion refits B1_tc and each cl deletion B1_cl.
+    assert fit_calls == pytest.approx([1.5, 1.5, 3.0, 1.0, 0.5, 0.5, 2.0, 2.0])
+
+
+def test_v9_phase1_rejects_a_cole_embryo_in_both_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """§6: the tc and cl Cole embryos are disjoint; a shared label would merge two V9_e."""
+    configs, groups = _v9_hand_inputs(cl_source_labels=[["d1", "c2"], ["d1", "d3"]])
+    _offset_b1(monkeypatch, [])
+    with pytest.raises(DataContractError, match="in both segments"):
+        _v9_phase1(configs, groups)
+
+
+def _v9_real_fit_inputs() -> tuple[dict[str, dict[str, object]], pd.DataFrame]:
+    """Four-window segments where each has estimation genes the other lacks.
+
+    The V9 genes are a and b. s1-s3 are estimation genes of both segments; e1-e3 only of
+    tc and f1-f3 only of cl, with large offsets, so B1's hyperparameters differ between
+    a fit on all of a segment's genes and a fit on the genes the segments share.
+    """
+    rng = np.random.default_rng(20261127)
+
+    def segment(
+        extra: list[str], shift: float, source_prefix: str, target_prefix: str
+    ) -> dict[str, object]:
+        genes = ["a", "b", "s1", "s2", "s3", *extra]
+        offsets = np.array([0.3, -0.2, 0.1, 0.0, -0.1, *([shift] * len(extra))])
+        scales = np.array([0.1, -0.1, 0.0, 0.05, -0.05, *([0.4] * len(extra))])
+        source, target, source_labels, target_labels = [], [], [], []
+        for window in range(4):
+            level = 1.0 + window + rng.normal(0.0, 0.3, len(genes))
+            source_ids = [f"{source_prefix}{(window + r) % 5}" for r in range(3)]
+            target_ids = [f"{target_prefix}{(window + r) % 5}" for r in range(2 + window % 2)]
+            source.append(level + rng.normal(0.0, 0.2, (len(source_ids), len(genes))))
+            target.append(
+                offsets
+                + np.exp(scales) * level
+                + rng.normal(0.0, 0.2, (len(target_ids), len(genes)))
+            )
+            source_labels.append(source_ids)
+            target_labels.append(target_ids)
+        return _v9_config(
+            genes,
+            source,
+            target,
+            source_labels,
+            target_labels,
+            [gene not in ("a", "b") for gene in genes],
+            np.full(len(genes), 0.5),
+        )
+
+    configs = {
+        "tc": segment(["e1", "e2", "e3"], 2.0, "t", "c"),
+        "cl": segment(["f1", "f2", "f3"], -2.0, "d", "L"),
+    }
+    groups = _v9_groups(
+        [
+            ("a", "held_out", True, True, False),
+            ("b", "held_out", True, True, False),
+            *[(f"s{i}", "", True, True, False) for i in (1, 2, 3)],
+            *[(f"e{i}", "", True, False, False) for i in (1, 2, 3)],
+            *[(f"f{i}", "", False, True, False) for i in (1, 2, 3)],
+        ]
+    )
+    return configs, groups
+
+
+def _v9_oracle(configs: dict[str, dict[str, object]], fit_genes: dict[str, list[str]]) -> dict:
+    """§6 from fit_b1 and predict_b1 alone, each segment fitted on ``fit_genes``."""
+    genes = ["a", "b"]
+
+    def fit(config: dict[str, object], side: str | None, label: str | None, segment: str):
+        keep_genes = [config["genes"].index(gene) for gene in fit_genes[segment]]
+        means = {}
+        counts = {}
+        for name in ("source", "target"):
+            rows = []
+            n = []
+            for values, ids in zip(
+                config[f"{name}_arrays"], config["design"][f"{name}_replicates"], strict=True
+            ):
+                keep = [i for i, value in enumerate(ids) if name != side or value != label]
+                rows.append(values[keep][:, keep_genes].mean(axis=0))
+                n.append(len(keep))
+            means[name] = np.asarray(rows)
+            counts[name] = np.asarray(n)
+        return fit_b1(
+            means["source"],
+            means["target"],
+            config["estimation_mask"][keep_genes],
+            config["sigma_source"][keep_genes],
+            config["sigma_target"][keep_genes],
+            counts["source"],
+            counts["target"],
+        ), keep_genes
+
+    def chain(tc_fit, cl_fit) -> np.ndarray:
+        (tc_map, tc_keep), (cl_map, cl_keep) = tc_fit, cl_fit
+        tc_genes = [configs["tc"]["genes"][i] for i in tc_keep]
+        cl_genes = [configs["cl"]["genes"][i] for i in cl_keep]
+        x = configs["tc"]["draw"].source_means[:, tc_keep]
+        cole = predict_b1(tc_map, x)[:, [tc_genes.index(gene) for gene in genes]]
+        on_cl = np.zeros((cole.shape[0], len(cl_genes)))
+        on_cl[:, [cl_genes.index(gene) for gene in genes]] = cole
+        return predict_b1(cl_map, on_cl)[:, [cl_genes.index(gene) for gene in genes]]
+
+    full = {segment: fit(configs[segment], None, None, segment) for segment in ("tc", "cl")}
+    base = chain(full["tc"], full["cl"])
+    sigma = configs["cl"]["sigma_target"][[configs["cl"]["genes"].index(g) for g in genes]]
+    denominator = np.sqrt(np.mean(sigma**2))
+    values = {}
+    for segment, side in (("tc", "target"), ("cl", "source")):
+        labels = dict.fromkeys(
+            label for row in configs[segment]["design"][f"{side}_replicates"] for label in row
+        )
+        for label in labels:
+            refit = fit(configs[segment], side, label, segment)
+            changed = chain(refit, full["cl"]) if segment == "tc" else chain(full["tc"], refit)
+            delta = np.sqrt(np.mean((changed - base) ** 2, axis=0))
+            values[label] = float(np.sqrt(np.mean(delta**2)) / denominator)
+    return values
+
+
+def test_v9_phase1_fits_each_segment_on_all_its_genes() -> None:
+    """C2 (synthesis R-1): V9's maps are the segments' own B1 fits, with the real fit_b1.
+
+    The oracle refits each segment from fit_b1 and predict_b1 alone. The fixture must
+    separate a fit on all of a segment's genes from one on the shared genes, or the
+    test could not see C2.
+    """
+    configs, groups = _v9_real_fit_inputs()
+    result = _v9_phase1(configs, groups).set_index("embryo")["v9_e"].to_dict()
+    everything = {segment: configs[segment]["genes"] for segment in ("tc", "cl")}
+    shared = [gene for gene in configs["tc"]["genes"] if gene in configs["cl"]["genes"]]
+    expected = _v9_oracle(configs, everything)
+    on_shared = _v9_oracle(configs, {"tc": shared, "cl": shared})
+    assert result == pytest.approx(expected, rel=1e-9)
+    assert max(abs(expected[label] - on_shared[label]) for label in expected) > 1e-3
 
 
 @pytest.mark.parametrize("n_tintori", [4, 3])
@@ -3278,6 +3500,13 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
     assert result.per_embryo["e1"] > result.per_embryo["e2"]
     assert not result.passes
 
+    # §1/§6: V9_MAX is 0.25 and the point rule is V9 <= V9_MAX, so V9 = V9_MAX passes.
+    assert V9_MAX == 0.25
+    at_max = changes.assign(delta=changes["delta"] / 4.0)
+    assert v9(at_max, np.ones(2)).value == 0.25
+    assert v9(at_max, np.ones(2)).passes
+    assert not v9(at_max.assign(delta=at_max["delta"] * 1.01), np.ones(2)).passes
+
     frame = pd.DataFrame(
         {
             "gene": ["g1", "g1", "g1", "g2", "g2", "g2", "g3", "g3", "g3", "g3", "g4", "g4", "g4"],
@@ -3422,7 +3651,19 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "gene_count",
             ],
         ),
-        "v9.tsv": (20, ["segment", "embryo", "v9_e", "v9", "median", "passes", "gene_count"]),
+        "v9.tsv": (
+            20,
+            [
+                "segment",
+                "embryo",
+                "v9_e",
+                "v9",
+                "median",
+                "passes",
+                "gene_count",
+                "genes_excluded",
+            ],
+        ),
         "late_gene_rules.tsv": (
             1,
             [
@@ -3567,6 +3808,12 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         frame = pd.read_csv(phase1 / name, sep="\t", keep_default_na=False)
         assert frame.shape == (n_rows, len(columns))
         assert frame.columns.tolist() == columns
+
+    # §6 on this root: each Cole embryo is labelled by its own segment, and the V9
+    # genes are g1 and g2; "late" is held out in cl but has no tc primary anchor.
+    v9_rows = pd.read_csv(phase1 / "v9.tsv", sep="\t", dtype={"embryo": str})
+    assert v9_rows["segment"].value_counts().to_dict() == {"tc": 10, "cl": 10}
+    assert v9_rows["gene_count"].eq(2).all()
 
     cl_decision = _decision_availability(
         pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "cl"

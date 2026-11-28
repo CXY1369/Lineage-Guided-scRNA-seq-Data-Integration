@@ -32,6 +32,7 @@ D7_CI = 0.90
 Z_CI = 1.6448536
 BOOT_DISCARD_MAX = 0.10
 LAMBDA_24 = 11.0 / 30.0
+V9_MAX = 0.25
 PHASE3_ALPHA = 0.05
 LOOKUP_STEP = (0.1, 0.05, 0.1)
 RANGE_SD = 2.0
@@ -1008,7 +1009,7 @@ def v9(
     changes: pd.DataFrame | Mapping[str, np.ndarray],
     sigma_large: np.ndarray,
     *,
-    threshold: float = 0.25,
+    threshold: float = V9_MAX,
 ) -> V9Result:
     """Compute the max-over-embryos V9 drift statistic.
 
@@ -1019,7 +1020,7 @@ def v9(
         mapping.
     sigma_large : numpy.ndarray
         Large-side frozen sigma values used as the RMS denominator.
-    threshold : float, keyword-only, default=0.25
+    threshold : float, keyword-only, default=V9_MAX
         Point-gate threshold.
 
     Returns
