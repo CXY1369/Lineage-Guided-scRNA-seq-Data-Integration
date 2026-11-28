@@ -64,6 +64,7 @@ from scripts.phase1_d7 import (
     _phase1_contrasts,
     _rebuild_lobo_eligibility,
     _score_segment,
+    _v6_rows,
     _v9_phase1,
     run,
 )
@@ -3534,6 +3535,90 @@ def test_v9_and_v6_follow_the_point_and_distinct_position_rules() -> None:
     )
 
 
+def _v6_hand_inputs(
+    axes: dict[str, list[float]] | None = None,
+) -> tuple[dict[str, object], dict[str, np.ndarray], dict[str, list[float]], pd.DataFrame]:
+    """One cl segment with AB windows w1-w3 (axis 1, 2, 3) and an MS window w4 (axis 3).
+
+    Genes c1, n, c2. c1 and c2 are V6 candidates; n is not. u is a candidate not
+    expressed in cl. The observed target peaks every gene at w1 within AB; w4 is the
+    overall maximum, so a peak taken across groups would land on MS.
+    """
+    target = np.array([[5.0, 5.0, 5.0], [1.0, 1.0, 1.0], [0.0, 0.0, 0.0], [9.0, 9.0, 9.0]])
+    b0 = np.array([[0.0, 5.0, 0.0], [5.0, 0.0, 0.0], [0.0, 0.0, 5.0], [9.0, 9.0, 9.0]])
+    config = {
+        "genes": ["c1", "n", "c2"],
+        "draw": SimpleNamespace(target_means=target),
+        "design": {
+            "anchors": pd.DataFrame(
+                {"unit_id": ["w1", "w2", "w3", "w4"], "group": ["AB", "AB", "AB", "MS"]}
+            )
+        },
+    }
+    predictions = {"B0": b0, "B1": b0 + 1.0, "B1g": 2.0 * b0}
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["c1", "n", "c2", "u"],
+            "eval_reason": ["v6_candidate", "held_out", "v6_candidate", "v6_candidate"],
+            "expressed_tc": ["true"] * 4,
+            "expressed_cl": ["true", "true", "true", "false"],
+        }
+    )
+    default = {"w1": [1.0], "w2": [2.0], "w3": [3.0], "w4": [3.0]}
+    return config, predictions, axes or default, groups
+
+
+def test_v6_rows_align_each_method_with_the_observed_target_by_hand() -> None:
+    """P36 (g), C6-C8: V6 genes, the target reference and the B-family note by hand.
+
+    Within AB the target peaks at axis 1 for every gene. B0 peaks c1 at 2 (adjacent:
+    aligned) and c2 at 3 (two steps away: not aligned), so the share is 1/2. The
+    non-candidate n peaks at 1; counted, it would raise the share to 2/3. B1 and B1g are
+    increasing maps of B0, so they repeat B0's peaks.
+    """
+    config, predictions, axes, groups = _v6_hand_inputs()
+    rows = pd.DataFrame(_v6_rows("cl", config, predictions, axes, groups))
+    assert set(rows["method"]) == {"B0", "B1", "B1g"}
+    assert set(rows["group"]) == {"AB"}
+    assert rows["status"].eq("computed").all()
+    assert rows["gene_count"].eq(2).all() and rows["genes_excluded"].eq(1).all()
+    for _, method_rows in rows.groupby("method"):
+        by_gene = method_rows.set_index("gene")
+        assert sorted(by_gene.index) == ["c1", "c2"]
+        assert by_gene["peak_axis"].to_dict() == {"c1": 2.0, "c2": 3.0}
+        assert by_gene["target_peak_axis"].eq(1.0).all()
+        assert by_gene["aligned"].to_dict() == {"c1": True, "c2": False}
+        assert by_gene["alignment"].to_numpy() == pytest.approx(0.5)
+        assert by_gene["group_positions"].eq("1.0|2.0|3.0").all()
+    assert rows["b_family_identical"].all()
+
+    # A B1g that peaks c2 at axis 1 is aligned on both genes and breaks the B-family note.
+    changed = dict(predictions)
+    changed["B1g"] = predictions["B1g"].copy()
+    changed["B1g"][0, 2] = 20.0
+    rows = pd.DataFrame(_v6_rows("cl", config, changed, axes, groups))
+    assert rows.loc[rows["method"].eq("B1g"), "alignment"].to_numpy() == pytest.approx(1.0)
+    assert rows.loc[rows["method"].eq("B0"), "alignment"].to_numpy() == pytest.approx(0.5)
+    assert not rows["b_family_identical"].any()
+
+
+def test_v6_rows_are_not_computable_without_a_qualifying_group() -> None:
+    """§9: a group needs 3 distinct finite axis positions; w3 without one leaves AB with 2."""
+    config, predictions, _, groups = _v6_hand_inputs()
+    axes = {"w1": [1.0], "w2": [2.0], "w3": [], "w4": [3.0]}
+    rows = _v6_rows("cl", config, predictions, axes, groups)
+    assert rows == [
+        {"segment": "cl", "status": "not_computable", "gene_count": 2, "genes_excluded": 1}
+    ]
+
+
+def test_v6_rows_reject_an_expressed_candidate_the_segment_lacks() -> None:
+    """No fallback: in tc, u is an expressed V6 candidate with no tc values."""
+    config, predictions, axes, groups = _v6_hand_inputs()
+    with pytest.raises(DataContractError, match="V6 genes have no tc values"):
+        _v6_rows("tc", config, predictions, axes, groups)
+
+
 def test_phase1_driver_does_not_fallback_when_lobo_inputs_are_missing(tmp_path: Path) -> None:
     """P13/R5.9-8: the Phase 1 driver names missing LOBO inputs instead of substituting."""
     _phase1_fixture_root(tmp_path)
@@ -3752,9 +3837,14 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "group",
                 "gene",
                 "peak_axis",
+                "target_peak_axis",
+                "aligned",
                 "group_positions",
-                "alignment_to_b0",
+                "alignment",
+                "b_family_identical",
                 "status",
+                "gene_count",
+                "genes_excluded",
             ],
         ),
         "phase3.tsv": (1, ["primary", "benchmark", "z_m", "contrast_b1g_minus_b1"]),
@@ -3814,6 +3904,13 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     v9_rows = pd.read_csv(phase1 / "v9.tsv", sep="\t", dtype={"embryo": str})
     assert v9_rows["segment"].value_counts().to_dict() == {"tc": 10, "cl": 10}
     assert v9_rows["gene_count"].eq(2).all()
+    # §9 on this root: no gene is a V6 candidate, so each segment has one
+    # not_computable row and no B-family rows.
+    v6_rows = pd.read_csv(phase1 / "v6.tsv", sep="\t", keep_default_na=False)
+    assert v6_rows[["segment", "status", "gene_count"]].values.tolist() == [
+        ["cl", "not_computable", 0],
+        ["tc", "not_computable", 0],
+    ]
 
     cl_decision = _decision_availability(
         pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"), "cl"

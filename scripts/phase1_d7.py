@@ -1392,6 +1392,119 @@ def _v9_phase1(configs: Mapping[str, dict[str, object]], groups: pd.DataFrame) -
     )
 
 
+V6_COLUMNS = [
+    "segment",
+    "method",
+    "group",
+    "gene",
+    "peak_axis",
+    "target_peak_axis",
+    "aligned",
+    "group_positions",
+    "alignment",
+    "b_family_identical",
+    "status",
+    "gene_count",
+    "genes_excluded",
+]
+
+
+def _v6_genes(groups: pd.DataFrame, segment: str, genes: Sequence[str]) -> tuple[list[str], int]:
+    """Return §9's V6 genes for one segment, in its gene order, and how many are dropped.
+
+    The V6 genes are the ``v6_candidate`` genes expressed in the segment; a candidate
+    that is not expressed there is counted as excluded.
+    """
+    candidate = groups["eval_reason"].astype(str).str.contains("v6_candidate")
+    expressed = _flag(groups[f"expressed_{segment}"])
+    names = set(groups.loc[candidate & expressed, "wbgene"].astype(str))
+    missing = sorted(names - set(genes))
+    if missing:
+        raise DataContractError(f"V6 genes have no {segment} values: {missing[:5]}")
+    return [gene for gene in genes if gene in names], int((candidate & ~expressed).sum())
+
+
+def _v6_rows(
+    segment: str,
+    config: dict[str, object],
+    predictions: Mapping[str, np.ndarray],
+    axes_by_unit: Mapping[str, Sequence[float]],
+    groups: pd.DataFrame,
+) -> list[dict[str, object]]:
+    """Return §9's V6 rows: each method's peaks against the observed target's peaks.
+
+    ``predictions`` holds each method's window-by-gene values on ``config["genes"]``.
+    The reference is the observed target window means (Large in ``cl``; R5.15-1). A
+    segment with no qualifying founder group, or no V6 gene, gets one not_computable row.
+    """
+    genes, excluded = _v6_genes(groups, segment, config["genes"])
+    columns = [config["genes"].index(gene) for gene in genes]
+    anchors = config["design"]["anchors"]
+    units = anchors["unit_id"].astype(str).tolist()
+    window_groups = anchors["group"].astype(str).tolist()
+    axis = [axes_by_unit[unit][0] if axes_by_unit.get(unit) else np.nan for unit in units]
+    group_axes = {
+        group: sorted(
+            {
+                float(value)
+                for value, other in zip(axis, window_groups, strict=True)
+                if other == group and np.isfinite(float(value))
+            }
+        )
+        for group in sorted(set(window_groups))
+    }
+
+    def peaks(values: np.ndarray) -> dict[str, dict[str, float]]:
+        """Peak positions of one window-by-gene table, at the V6 genes."""
+        frame = pd.DataFrame(
+            [
+                {"gene": gene, "group": group, "unit_id": unit, "axis": position, "value": value}
+                for unit, group, position, row in zip(
+                    units, window_groups, axis, np.asarray(values)[:, columns], strict=True
+                )
+                for gene, value in zip(genes, row, strict=True)
+            ],
+            columns=["gene", "group", "unit_id", "axis", "value"],
+        )
+        return v6_positions(frame, "value")
+
+    target = peaks(config["draw"].target_means)
+    counts = {"gene_count": len(genes), "genes_excluded": excluded}
+    if not genes or not target:
+        return [{"segment": segment, "status": "not_computable", **counts}]
+    by_method = {method: peaks(values) for method, values in predictions.items()}
+    b_family = [by_method[method] for method in ("B0", "B1", "B1g") if method in by_method]
+    rows: list[dict[str, object]] = []
+    for method, positions in by_method.items():
+        for group, by_gene in positions.items():
+            axes = {group: group_axes[group]}
+            identical = all(other[group] == by_gene for other in b_family)
+            for gene, peak in by_gene.items():
+                reference = target[group][gene]
+                rows.append(
+                    {
+                        "segment": segment,
+                        "method": method,
+                        "group": group,
+                        "gene": gene,
+                        "peak_axis": peak,
+                        "target_peak_axis": reference,
+                        "aligned": v6_alignment(
+                            {group: {gene: reference}}, {group: {gene: peak}}, group_positions=axes
+                        )
+                        == 1.0,
+                        "group_positions": "|".join(str(value) for value in group_axes[group]),
+                        "alignment": v6_alignment(
+                            {group: target[group]}, {group: by_gene}, group_positions=axes
+                        ),
+                        "b_family_identical": identical,
+                        "status": "computed",
+                        **counts,
+                    }
+                )
+    return rows
+
+
 def _score_segment(
     data_root: Path,
     config: dict[str, object],
@@ -2362,91 +2475,10 @@ def run(data_root: Path) -> Path:
                 config["design"]["anchors"]["group"].astype(str).to_numpy(),
             ),
         }
-        value_rows = [
-            {
-                "method": method,
-                "gene": gene,
-                "group": group,
-                "unit_id": unit,
-                "axis": (axes_by_unit[str(unit)][0] if axes_by_unit.get(str(unit)) else np.nan),
-                "value": value,
-            }
-            for method, prediction in predictions.items()
-            for unit, group, values in zip(
-                config["design"]["anchors"]["unit_id"],
-                config["design"]["anchors"]["group"],
-                prediction,
-                strict=True,
-            )
-            for gene, value in zip(config["genes"], values, strict=True)
-        ]
-        value_frame = pd.DataFrame(value_rows)
-        group_axes = {
-            str(group): sorted(
-                {
-                    float(axis)
-                    for axis in frame.loc[frame["group"].astype(str).eq(str(group)), "axis"]
-                    if np.isfinite(float(axis))
-                }
-            )
-            for group, frame in value_frame.drop_duplicates(["method", "unit_id", "group"]).groupby(
-                "group", sort=True
-            )
-        }
-        positions_by_method = {
-            method: v6_positions(
-                value_frame.loc[value_frame["method"].eq(method)].drop(columns=["method"]),
-                "value",
-            )
-            for method in predictions
-        }
-        if not positions_by_method["B0"]:
-            v6_rows.append(
-                {
-                    "segment": segment,
-                    "method": "B0",
-                    "group": "",
-                    "gene": "",
-                    "peak_axis": np.nan,
-                    "group_positions": "",
-                    "alignment_to_b0": np.nan,
-                    "status": "not_computable",
-                }
-            )
-        for method, positions in positions_by_method.items():
-            for group, by_gene in positions.items():
-                alignment = (
-                    v6_alignment(
-                        positions_by_method["B0"],
-                        positions,
-                        group_positions={group: group_axes[group]},
-                    )
-                    if method != "B0"
-                    else 1.0
-                )
-                for gene, axis in by_gene.items():
-                    v6_rows.append(
-                        {
-                            "segment": segment,
-                            "method": method,
-                            "group": group,
-                            "gene": gene,
-                            "peak_axis": axis,
-                            "group_positions": "|".join(str(value) for value in group_axes[group]),
-                            "alignment_to_b0": alignment,
-                            "status": "computed",
-                        }
-                    )
+        v6_rows.extend(_v6_rows(segment, config, predictions, axes_by_unit, groups))
     write_tsv(pd.DataFrame(e2_rows), output_dir / "e2prime.tsv")
     write_tsv(pd.DataFrame(hab_rows), output_dir / "h_ab.tsv")
-    write_tsv(
-        pd.DataFrame(v6_rows)
-        if v6_rows
-        else pd.DataFrame(
-            [{"segment": "", "method": "", "group": "", "gene": "", "peak_axis": np.nan}]
-        ),
-        output_dir / "v6.tsv",
-    )
+    write_tsv(pd.DataFrame(v6_rows, columns=V6_COLUMNS), output_dir / "v6.tsv")
     primary_contrast = contrasts.loc[
         (contrasts["segment"].astype(str).eq("cl"))
         & (contrasts["scheme"].astype(str).eq("LOAO"))
