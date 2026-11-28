@@ -60,6 +60,7 @@ from scripts.phase1_d7 import (
     _borrowing_genes,
     _bracket_rows,
     _decision_availability,
+    _descriptive_rows,
     _e2prime_phase1,
     _e2prime_states,
     _fold_terms,
@@ -3738,19 +3739,25 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
             ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"],
         ),
         "descriptives.tsv": (
-            30,
+            198,
             [
                 "segment",
                 "method",
                 "scheme",
-                "fold",
                 "stratum",
-                "rho",
-                "slope",
-                "mad_d",
+                "statistic",
+                "estimate",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "bootstrap_lo",
+                "bootstrap_hi",
+                "bootstrap_discarded",
+                "bootstrap_n",
+                "bootstrap_computed",
                 "n_terms",
-                "n_genes",
-                "single_target",
+                "gene_count",
+                "genes_excluded",
             ],
         ),
         "contrasts.tsv": (
@@ -3965,11 +3972,16 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     # Plan A is sufficient; reading tc's unavailable cell would give Insufficient evidence.
     assert cl_b1_loao["category"] == "Plan A is sufficient"
 
-    # P36 (h) and M81: the D7 descriptives are written for LOAO only (J19), one row per
-    # segment, method and LOAO fold (5 folds here).
+    # P36 (h) and M81: the D7 descriptives are written for LOAO only (J19), pooled over
+    # the folds (C20): one row per segment, method, stratum (all and ten deciles) and
+    # statistic. "all" holds the primary genes: cl 3 of 3 held-out genes, tc 2 of 3.
     descriptives = pd.read_csv(phase1 / "descriptives.tsv", sep="\t", keep_default_na=False)
     assert set(descriptives["scheme"]) == {"LOAO"}
-    assert descriptives.groupby(["segment", "method"]).size().eq(5).all()
+    assert descriptives.groupby(["segment", "method"]).size().eq(33).all()
+    pooled = descriptives.loc[descriptives["stratum"].eq("all")]
+    counts = pooled.groupby("segment")[["gene_count", "genes_excluded"]].first()
+    assert counts.loc["cl"].tolist() == [3, 0] and counts.loc["tc"].tolist() == [2, 1]
+    assert pooled.loc[pooled["segment"].eq("tc"), "n_terms"].eq(5 * 2).all()
     # §4.6: B1 vs B0 is R~_B0 - R~_B1, from d7_results' own R~. In tc B1 beats B0.
     contrasts = pd.read_csv(phase1 / "contrasts.tsv", sep="\t", keep_default_na=False)
     r_tilde = pd.to_numeric(d7.set_index(["segment", "scheme", "method"])["r_tilde"])
@@ -4678,3 +4690,314 @@ def test_hierarchical_bootstrap_vector_counts_discards_per_component() -> None:
             index_matrix=index_matrix,
             min_train_windows=1,
         )
+
+
+def _stub_offset_fits(monkeypatch: pytest.MonkeyPatch, namespace: str) -> None:
+    """Stub B1 as a per-gene offset and B1g as a per-group, per-gene offset.
+
+    B1 predicts x + mean over the training windows of (z - x); B1g uses the training
+    windows of the held-out window's founder group, and all of them if there are none.
+    Both carry ell_star = 0, so V has scale 1.
+    """
+
+    def fit_b1(x_train, z_train, *args):
+        offset = (np.asarray(z_train) - np.asarray(x_train)).mean(axis=0)
+        zeros = np.zeros(np.asarray(x_train).shape[1])
+        return SimpleNamespace(offset=offset, ell_star=zeros, tau=0.0, kappa=0.0, ell_bar=0.0)
+
+    def fit_b1g(x_train, z_train, groups_train, *args):
+        base = fit_b1(x_train, z_train)
+        differences = np.asarray(z_train) - np.asarray(x_train)
+        groups = np.asarray(groups_train, dtype=str)
+        offsets = {group: differences[groups == group].mean(axis=0) for group in set(groups)}
+        return SimpleNamespace(offsets=offsets, fallback=base.offset, b1=base)
+
+    def predict_b1g(fit, x_test, groups_test):
+        rows = [fit.offsets.get(str(group), fit.fallback) for group in groups_test]
+        return np.asarray(x_test) + np.asarray(rows)
+
+    monkeypatch.setattr(f"{namespace}.fit_b1", fit_b1)
+    monkeypatch.setattr(f"{namespace}.predict_b1", lambda fit, x: np.asarray(x) + fit.offset)
+    monkeypatch.setattr(f"{namespace}.fit_b1g", fit_b1g)
+    monkeypatch.setattr(f"{namespace}.predict_b1g", predict_b1g)
+
+
+def _hand_loao(
+    source: list[np.ndarray], target: list[np.ndarray], groups: list[str], method: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the LOAO z and prediction per (window, gene) under the offset stubs, by hand."""
+    x = np.asarray([values.mean(axis=0) for values in source])
+    z = np.asarray([values.mean(axis=0) for values in target])
+    predictions = []
+    for held in range(len(x)):
+        train = [index for index in range(len(x)) if index != held]
+        same = [index for index in train if groups[index] == groups[held]] or train
+        chosen = {"B0": [], "B1": train, "B1g": same}[method]
+        offset = (z[chosen] - x[chosen]).mean(axis=0) if chosen else 0.0
+        predictions.append(x[held] + offset)
+    return z, np.asarray(predictions)
+
+
+def _descriptive_config() -> tuple[dict[str, object], pd.DataFrame]:
+    """Four cl windows, two replicates per side, and four genes in the segment.
+
+    g1 is the estimation gene; g2 and g3 are primary (held out and expressed); g4 is
+    held out but not expressed, and g5 is held out outside the segment. The source
+    levels put g1 < g2 < g3, so their deciles are 1, 4 and 7. Deleting s2 would put g1
+    above g2: deciles recomputed after a deletion would move g2 out of decile 4 (R-4).
+    """
+    offsets = {"AB": np.array([0.5, 1.0, -0.5, 0.0]), "C": np.array([1.5, -0.5, 0.8, 0.0])}
+    groups_by_window = ["AB", "AB", "C", "C"]
+    source, target = [], []
+    for window, group in enumerate(groups_by_window):
+        shift = 0.2 * window
+        s1 = np.array([3.5, 2.9, 6.0 + 0.3 * window, 0.1]) + shift
+        s2 = np.array([2.3, 3.1, 6.4, 0.1]) + shift
+        t1 = (s1 + s2) / 2 + offsets[group] + 0.15 * window * np.array([1.0, -1.0, 1.0, 0.0])
+        t2 = t1 + np.array([0.1, 0.3, -0.2, 0.0])
+        source.append(np.vstack([s1, s2]))
+        target.append(np.vstack([t1, t2]))
+    x = np.asarray([values.mean(axis=0) for values in source])
+    z = np.asarray([values.mean(axis=0) for values in target])
+    anchors = pd.DataFrame(
+        {
+            "unit_id": ["u1", "u2", "u3", "u4"],
+            "group": groups_by_window,
+            "clade": ["ABal", "ABar", "C", "E"],
+            "stage": ["15"] * 4,
+            "batch": ["b1", "b2", "b1", "b2"],
+        }
+    )
+    config = {
+        "segment": "cl",
+        "genes": ["g1", "g2", "g3", "g4"],
+        "draw": SimulationResult(source, target, x, z, z, np.zeros(4), np.ones(4)),
+        "design": {
+            "anchors": anchors,
+            "n_source": [2] * 4,
+            "n_target": [2] * 4,
+            "source_replicates": [["s1", "s2"]] * 4,
+            "target_replicates": [["t1", "t2"]] * 4,
+            "evaluation_mask": np.array([False, True, True, False]),
+        },
+        "source_arrays": source,
+        "target_arrays": target,
+        "sigma_source": np.ones(4),
+        "sigma_target": np.ones(4),
+        "estimation_mask": np.array([True, False, False, False]),
+        "evaluation_mask": np.array([False, True, True, False]),
+    }
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["g1", "g2", "g3", "g4", "g5"],
+            "eval_reason": ["", "held_out", "held_out", "held_out", "held_out"],
+            "expressed_cl": [True, True, True, False, False],
+            "in_cl": [True, True, True, True, False],
+        }
+    )
+    return config, groups
+
+
+def _hand_descriptives(z: np.ndarray, prediction: np.ndarray) -> list[float]:
+    """rho, the OLS slope of z on the prediction (numpy polyfit), and the MAD of D."""
+    errors = z - prediction
+    return [
+        float(np.corrcoef(prediction, z)[0, 1]),
+        float(np.polyfit(prediction, z, 1)[0]),
+        float(np.median(np.abs(errors - np.median(errors)))),
+    ]
+
+
+def test_descriptives_pool_the_loao_folds_by_decile_with_both_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C12, C13, C20, R-4: §4.6's descriptives by hand, primary genes only.
+
+    Each value pools the held-out (window, gene) terms over the four LOAO folds. The
+    deciles stay those of the full data in every deletion and resample. The jackknife
+    deletes s1, s2, t1 and t2; the bootstrap uses a supplied three-draw index matrix.
+    """
+    _stub_offset_fits(monkeypatch, "scripts.phase1_d7")
+    config, groups = _descriptive_config()
+    scored = config["evaluation_mask"]
+    index_table = pd.DataFrame(
+        {
+            "draw": [0, 1, 2],
+            "source_indices": ["0|1", "1|1", "0|0"],
+            "target_indices": ["1|0", "0|0", "1|1"],
+        }
+    )
+    rows = _descriptive_rows(
+        config, "cl", groups, _loao_terms(config, "cl", scored), scored, index_table
+    )
+    assert len(rows) == 3 * 11 * 3
+    assert set(rows["scheme"]) == {"LOAO"}
+    table = rows.set_index(["method", "stratum", "statistic"])
+    # Gene counts (R5.17-1): all = 2 primary of the 4 held-out genes (g4 not expressed,
+    # g5 outside the segment); decile 1 holds g1, expressed but not primary.
+    assert table.loc[("B1", "all", "rho"), ["gene_count", "genes_excluded"]].tolist() == [2, 2]
+    assert table.loc[("B1", "decile_1", "rho"), ["gene_count", "genes_excluded"]].tolist() == [0, 1]
+    assert table.loc[("B1", "decile_4", "rho"), ["gene_count", "genes_excluded"]].tolist() == [1, 0]
+    assert table.loc[("B1", "decile_7", "rho"), "n_terms"] == 4
+    assert np.isnan(table.loc[("B1", "decile_1", "rho"), "estimate"])
+    # An empty decile's interval is not computed: NaN, not a zero-width interval (R-1).
+    assert table.loc[("B1", "decile_1", "rho"), ["jackknife_se", "jackknife_lo"]].isna().all()
+
+    def labelled(arrays: list[np.ndarray], keep: list[int]) -> list[np.ndarray]:
+        return [values[keep] for values in arrays]
+
+    source, target = config["source_arrays"], config["target_arrays"]
+    windows = ["AB", "AB", "C", "C"]
+    deletions = {
+        "s1": (labelled(source, [1]), target),
+        "s2": (labelled(source, [0]), target),
+        "t1": (source, labelled(target, [1])),
+        "t2": (source, labelled(target, [0])),
+    }
+    resamples = [
+        (labelled(source, [0, 1]), labelled(target, [1, 0])),
+        (labelled(source, [1, 1]), labelled(target, [0, 0])),
+        (labelled(source, [0, 0]), labelled(target, [1, 1])),
+    ]
+    for method in ("B0", "B1", "B1g"):
+        for stratum, genes in (("all", [1, 2]), ("decile_4", [1]), ("decile_7", [2])):
+
+            def hand(
+                pair: tuple[list[np.ndarray], list[np.ndarray]],
+                method: str = method,
+                genes: list[int] = genes,
+            ) -> list[float]:
+                z, prediction = _hand_loao(pair[0], pair[1], windows, method)
+                return _hand_descriptives(z[:, genes].reshape(-1), prediction[:, genes].reshape(-1))
+
+            full = hand((source, target))
+            deleted = {label: hand(pair) for label, pair in deletions.items()}
+            draws = [hand(pair) for pair in resamples]
+            for position, statistic in enumerate(("rho", "slope", "mad_d")):
+                row = table.loc[(method, stratum, statistic)]
+                assert row["estimate"] == pytest.approx(full[position], abs=1e-12)
+                values = {label: value[position] for label, value in deleted.items()}
+                se = np.sqrt(
+                    (values["s1"] - values["s2"]) ** 2 / 4 + (values["t1"] - values["t2"]) ** 2 / 4
+                )
+                assert row["jackknife_lo"] == pytest.approx(full[position] - 1.6448536 * se)
+                assert row["jackknife_hi"] == pytest.approx(full[position] + 1.6448536 * se)
+                kept = sorted(value[position] for value in draws)
+                assert row["bootstrap_lo"] == pytest.approx(kept[0] + 0.1 * (kept[1] - kept[0]))
+                assert row["bootstrap_hi"] == pytest.approx(kept[1] + 0.9 * (kept[2] - kept[1]))
+                assert row["bootstrap_discarded"] == 0
+
+
+def _hand_r0_and_availability(r0_by_method: dict[str, float]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build a cl R0 lattice with one constant R0 per method, and its availability rows."""
+    lattice = list(product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)))
+    r0 = pd.DataFrame(
+        [
+            {
+                "method": method,
+                "segment": "cl",
+                "scheme": scheme,
+                "anchor_set": "candidate",
+                "tau_sim": tau,
+                "kappa_sim": kappa,
+                "ell0": ell0,
+                "r0": value,
+                "r0_se": 0.0,
+                "tau_hat_mean": 0.0,
+                "tau_hat_sd": 1.0,
+                "kappa_hat_mean": 0.0,
+                "kappa_hat_sd": 1.0,
+                "ell_hat_mean": 0.0,
+                "ell_hat_sd": 1.0,
+            }
+            for method, value in r0_by_method.items()
+            for scheme in ("LOAO", "LOCO")
+            for tau, kappa, ell0 in lattice
+        ]
+    )
+    availability = pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "tau": tau,
+                "kappa": kappa,
+                "ell0": ell0,
+                "sufficient": True,
+                "adverse_valid": True,
+                "power_lower": 1.0,
+                "validity_upper": 0.0,
+                "adverse_upper": 0.0,
+                "power_min": 0.8,
+                "validity_max": 0.05,
+                "d2_q99": 1.0,
+            }
+            for tau, kappa, ell0 in lattice
+        ]
+    )
+    return r0, availability
+
+
+def test_phase1_contrast_b1g_minus_b1_hand_values_and_both_intervals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R-2, C18, P36(h): a non-zero LOAO B1g - B1 contrast with both intervals by hand.
+
+    The founder groups carry different offsets, so B1g and B1 differ. R0 is 1 for B1
+    and 2 for B1g, so a contrast that drops either method's R0 also fails. V per term
+    is 1/n_t + 1/n_s (sigma = 1, scale 1).
+    """
+    _stub_offset_fits(monkeypatch, "lgi.powersim")
+    config, _ = _descriptive_config()
+    r0, availability = _hand_r0_and_availability({"B0": 1.0, "B1": 1.0, "B1g": 2.0})
+    index_table = pd.DataFrame(
+        {
+            "draw": [0, 1, 2],
+            "source_indices": ["0|1", "1|1", "0|0"],
+            "target_indices": ["1|0", "0|0", "1|1"],
+        }
+    )
+    result = _phase1_contrasts(config, r0, availability, "cl", index_table)
+    row = result.loc[result["scheme"].eq("LOAO") & result["statistic"].eq("B1g_minus_B1")].iloc[0]
+    windows = ["AB", "AB", "C", "C"]
+
+    def r_tilde(source: list[np.ndarray], target: list[np.ndarray], method: str) -> float:
+        z, prediction = _hand_loao(source, target, windows, method)
+        errors = (z - prediction)[:, [1, 2]]
+        variance = np.asarray(
+            [
+                [1.0 / len(t_rows) + 1.0 / len(s_rows)] * 2
+                for s_rows, t_rows in zip(source, target, strict=True)
+            ]
+        )
+        return float((errors**2).sum() / variance.sum()) / {"B1": 1.0, "B1g": 2.0}[method]
+
+    def contrast(source: list[np.ndarray], target: list[np.ndarray]) -> float:
+        return r_tilde(source, target, "B1g") - r_tilde(source, target, "B1")
+
+    source, target = config["source_arrays"], config["target_arrays"]
+    keep = lambda arrays, rows: [values[rows] for values in arrays]  # noqa: E731
+    full = contrast(source, target)
+    assert abs(full) > 0.05
+    deleted = {
+        "s1": contrast(keep(source, [1]), target),
+        "s2": contrast(keep(source, [0]), target),
+        "t1": contrast(source, keep(target, [1])),
+        "t2": contrast(source, keep(target, [0])),
+    }
+    # Two labels per side: (n - 1) / n * sum of squared deviations = (a - b)^2 / 4 each.
+    se = np.sqrt(
+        (deleted["s1"] - deleted["s2"]) ** 2 / 4 + (deleted["t1"] - deleted["t2"]) ** 2 / 4
+    )
+    draws = sorted(
+        [
+            contrast(keep(source, [0, 1]), keep(target, [1, 0])),
+            contrast(keep(source, [1, 1]), keep(target, [0, 0])),
+            contrast(keep(source, [0, 0]), keep(target, [1, 1])),
+        ]
+    )
+    assert row["estimate"] == pytest.approx(full)
+    assert row["jackknife_lo"] == pytest.approx(full - 1.6448536 * se)
+    assert row["jackknife_hi"] == pytest.approx(full + 1.6448536 * se)
+    assert row["bootstrap_lo"] == pytest.approx(draws[0] + 0.1 * (draws[1] - draws[0]))
+    assert row["bootstrap_hi"] == pytest.approx(draws[1] + 0.9 * (draws[2] - draws[1]))
+    assert row["bootstrap_discarded"] == 0 and bool(row["bootstrap_computed"])

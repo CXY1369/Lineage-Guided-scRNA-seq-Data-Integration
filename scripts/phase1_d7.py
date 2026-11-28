@@ -50,6 +50,7 @@ from lgi.endpoint import (
     folds,
     hab_position,
     hierarchical_bootstrap,
+    hierarchical_bootstrap_vector,
     interpolate_24,
     jackknife,
     phase3_choice,
@@ -149,38 +150,6 @@ def _pseudobulk_means(
         rows.append(selected[list(genes)].to_numpy(float).mean(axis=0))
         counts.append(int(selected["replicate"].nunique()))
     return np.asarray(rows), np.asarray(counts, dtype=float)
-
-
-def _fit_method(
-    method: str,
-    x_train: np.ndarray,
-    z_train: np.ndarray,
-    x_test: np.ndarray,
-    groups_train: np.ndarray,
-    groups_test: np.ndarray,
-    estimation_mask: np.ndarray,
-    sigma_s: np.ndarray,
-    sigma_t: np.ndarray,
-    n_s: np.ndarray,
-    n_t: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Fit one B-family method and predict its held-out rows."""
-    if method == "B0":
-        return predict_b0(x_test), np.ones(x_test.shape[1])
-    if method == "B1":
-        fit = fit_b1(x_train, z_train, estimation_mask, sigma_s, sigma_t, n_s, n_t)
-        return predict_b1(fit, x_test), np.exp(2.0 * fit.ell_star)
-    fit = fit_b1g(
-        x_train,
-        z_train,
-        groups_train,
-        estimation_mask,
-        sigma_s,
-        sigma_t,
-        n_s,
-        n_t,
-    )
-    return predict_b1g(fit, x_test, groups_test), np.exp(2.0 * fit.b1.ell_star)
 
 
 def _lobo_refit(
@@ -2435,81 +2404,253 @@ def _loao_terms(
     }
 
 
-def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
-    """Compute the §4.6 D7 descriptives from the LOAO folds (J19; M81)."""
+DESCRIPTIVE_STATISTICS = ("rho", "slope", "mad_d")
+
+
+def _segment_gene_table(config: dict[str, object], groups: pd.DataFrame) -> pd.DataFrame:
+    """Return gene_groups.tsv's rows for the segment's genes, in the segment's order."""
+    table = groups.assign(wbgene=groups["wbgene"].astype(str)).set_index("wbgene")
+    missing = [gene for gene in config["genes"] if gene not in table.index]
+    if missing:
+        raise DataContractError(f"gene_groups.tsv has no row for genes {missing[:5]}")
+    return table.reindex(config["genes"])
+
+
+def _d7_gene_counts(groups: pd.DataFrame, segment: str) -> tuple[int, int]:
+    """Return D7's gene counts: the held-out genes entered, and those excluded (R5.17-1).
+
+    The excluded ones fail the segment's expressed rule, which includes not being in
+    the segment (§4.1, line 416).
+    """
+    held_out = groups["eval_reason"].astype(str).str.contains("held_out")
+    expressed = _flag(groups[f"expressed_{segment}"]).astype(bool)
+    return int((held_out & expressed).sum()), int((held_out & ~expressed).sum())
+
+
+def _decile_strata(
+    config: dict[str, object], groups: pd.DataFrame, segment: str
+) -> dict[str, tuple[np.ndarray, int]]:
+    """Return §4.6's decile strata: each decile's primary genes and its excluded count.
+
+    The deciles are cut by ``genegroups.deciles`` over the segment's expressed genes, by
+    the source mean over the segment's primary windows, once on the full data (R5.15-2).
+    A decile's pool is its expressed genes; those not primary are excluded (R5.17-1).
+    """
+    table = _segment_gene_table(config, groups)
+    column = f"expressed_{segment}" if f"expressed_{segment}" in table else f"in_{segment}"
+    expressed = _flag(table[column]).to_numpy(dtype=bool)
+    primary = np.asarray(config["evaluation_mask"], dtype=bool)
+    levels = np.asarray(config["draw"].source_means, dtype=float).mean(axis=0)
+    genes = np.asarray(config["genes"], dtype=str)
+    deciles = np.zeros(len(genes), dtype=int)
+    deciles[expressed] = genegroups.deciles(levels[expressed], genes[expressed])
+    return {
+        f"decile_{decile}": (
+            primary & (deciles == decile),
+            int((expressed & (deciles == decile) & ~primary).sum()),
+        )
+        for decile in range(1, 11)
+    }
+
+
+def _descriptive_values(terms: Sequence[FoldTerms], columns: np.ndarray) -> np.ndarray:
+    """Return rho, the OLS slope of z on the prediction, and the MAD of D, pooled (§4.6)."""
+    z, prediction, _ = _pooled_terms(terms, columns)
+    if z.size == 0:
+        return np.full(len(DESCRIPTIVE_STATISTICS), np.nan)
+    errors = z - prediction
+    if z.size > 1 and np.std(prediction) > 0 and np.std(z) > 0:
+        rho = float(np.corrcoef(prediction, z)[0, 1])
+    else:
+        rho = np.nan
+    centered = prediction - prediction.mean()
+    denominator = float(np.sum(centered**2))
+    slope = float(np.sum(centered * (z - z.mean())) / denominator) if denominator > 0 else np.nan
+    mad = float(np.median(np.abs(errors - np.median(errors))))
+    return np.asarray([rho, slope, mad], dtype=float)
+
+
+def _labelled_windows(
+    config: dict[str, object],
+) -> tuple[dict[str, dict[str, np.ndarray]], dict[str, dict[str, np.ndarray]]]:
+    """Return each window's replicate rows keyed by label, for the bootstrap."""
+    units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
+    return tuple(  # type: ignore[return-value]
+        {
+            unit: {str(label): values[index : index + 1] for index, label in enumerate(labels)}
+            for unit, values, labels in zip(
+                units, config[f"{side}_arrays"], config["design"][f"{side}_replicates"], strict=True
+            )
+        }
+        for side in ("source", "target")
+    )
+
+
+def _index_matrix(index_table: pd.DataFrame) -> dict[str, list[list[int]]]:
+    """Parse the stream-101 index table into the bootstrap's index matrix."""
+    return {
+        side: [
+            [int(value) for value in str(row[f"{side}_indices"]).split("|") if value]
+            for _, row in index_table.sort_values("draw").iterrows()
+        ]
+        for side in ("source", "target")
+    }
+
+
+def _resampled_inputs(
+    config: dict[str, object],
+    segment: str,
+    scheme: str,
+    source_draw: dict[str, tuple[list[str], np.ndarray]],
+    target_draw: dict[str, tuple[list[str], np.ndarray]],
+) -> tuple[dict[str, object], SimulationResult]:
+    """Build one resample's design and draw, or raise §4.4's discard for the scheme."""
+    paired, discard = _bootstrap_resample_status(
+        scheme, config["design"]["anchors"], source_draw, target_draw, segment=segment
+    )
+    if discard:
+        raise BootstrapDiscard(f"bootstrap {scheme} resample has too few training windows")
+    units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
+    design = dict(config["design"])
+    design["anchors"] = design["anchors"].iloc[[units.index(unit) for unit in paired]]
+    design["anchors"] = design["anchors"].reset_index(drop=True)
+    source_arrays = [source_draw[unit][1] for unit in paired]
+    target_arrays = [target_draw[unit][1] for unit in paired]
+    design["n_source"] = [array.shape[0] for array in source_arrays]
+    design["n_target"] = [array.shape[0] for array in target_arrays]
+    design["source_replicates"] = [source_draw[unit][0] for unit in paired]
+    design["target_replicates"] = [target_draw[unit][0] for unit in paired]
+    target_means = np.asarray([array.mean(axis=0) for array in target_arrays])
+    draw = SimulationResult(
+        source_arrays,
+        target_arrays,
+        np.asarray([array.mean(axis=0) for array in source_arrays]),
+        target_means,
+        target_means,
+        np.zeros(len(config["genes"])),
+        np.ones(len(config["genes"])),
+    )
+    return design, draw
+
+
+def _descriptive_rows(
+    config: dict[str, object],
+    segment: str,
+    groups: pd.DataFrame,
+    loao: Mapping[str, Mapping[str, list[FoldTerms]]],
+    scored: np.ndarray,
+    index_table: pd.DataFrame,
+) -> pd.DataFrame:
+    """Compute §4.6's D7 descriptives under LOAO, pooled over the folds (J19; M81).
+
+    One row per method, stratum (all primary genes, and each decile) and statistic,
+    with §4.4's jackknife over the replicate deletions and the stream-101 bootstrap
+    through one vector pass per resample (D18 = A). ``loao`` holds the full-data and
+    deletion terms over the ``scored`` genes (``_loao_terms``).
+    """
+    entered, excluded = _d7_gene_counts(groups, segment)
+    primary = np.asarray(config["evaluation_mask"], dtype=bool)
+    strata = {"all": (primary, excluded), **_decile_strata(config, groups, segment)}
+    columns = {name: mask[scored] for name, (mask, _) in strata.items()}
+    source_labels, target_labels = _replicate_labels(config)
+    components = [
+        (method, name, statistic)
+        for method in B_METHODS
+        for name in strata
+        for statistic in DESCRIPTIVE_STATISTICS
+    ]
+
+    def values_for(terms_by_method: Mapping[str, list[FoldTerms]]) -> np.ndarray:
+        return np.concatenate(
+            [
+                _descriptive_values(terms_by_method[method], columns[name])
+                for method in B_METHODS
+                for name in strata
+            ]
+        )
+
+    full = values_for(loao["full"])
+    deleted = {label: values_for(loao[label]) for label in [*source_labels, *target_labels]}
+
+    def statistic(
+        source_draw: dict[str, tuple[list[str], np.ndarray]],
+        target_draw: dict[str, tuple[list[str], np.ndarray]],
+    ) -> np.ndarray:
+        """Score every descriptive on one resample, from one LOAO pass per method."""
+        design, draw = _resampled_inputs(config, segment, "LOAO", source_draw, target_draw)
+        terms = {
+            method: _fold_terms(
+                draw,
+                design,
+                segment,
+                "LOAO",
+                method,
+                config["sigma_source"],
+                config["sigma_target"],
+                config["estimation_mask"],
+                scored,
+            )
+            for method in B_METHODS
+        }
+        if not any(terms.values()):
+            raise BootstrapDiscard("bootstrap descriptives have no tested term")
+        return values_for(terms)
+
+    source, target = _labelled_windows(config)
+    matrix = _index_matrix(index_table)
+    bootstrap = hierarchical_bootstrap_vector(
+        source,
+        target,
+        statistic,
+        n_components=len(components),
+        rng=np.random.default_rng([101, 0 if segment == "cl" else 1, 0, 0, PREREG_SEED]),
+        n_boot=len(matrix["source"]),
+        index_matrix=matrix,
+        min_train_windows=4,
+    )
     rows: list[dict[str, object]] = []
-    draw = config["draw"]
-    anchors = config["design"]["anchors"]
-    unit_ids = anchors["unit_id"].astype(str).tolist()
-    for scheme in ("LOAO",):
-        for fold in folds(scheme, anchors, segment=segment):
-            if len(fold.train) < 2:
-                continue
-            (
-                train_source,
-                train_target,
-                test_source,
-                test_target,
-                train_counts,
-                test_counts,
-                single_target,
-            ) = _fold_arrays(draw, config["design"], fold, unit_ids)
-            train_indices = [unit_ids.index(unit) for unit in fold.train]
-            test_indices = [unit_ids.index(unit) for unit in fold.test]
-            groups = anchors["group"].astype(str).to_numpy()
-            for method in ("B0", "B1", "B1g"):
-                prediction, _ = _fit_method(
-                    method,
-                    train_source,
-                    train_target,
-                    test_source,
-                    groups[train_indices],
-                    groups[test_indices],
-                    config["estimation_mask"],
-                    config["sigma_source"],
-                    config["sigma_target"],
-                    train_counts[:, 0],
-                    train_counts[:, 1],
-                )
-                observed = test_target
-                errors = (observed - prediction).reshape(-1)
-                fitted = prediction.reshape(-1)
-                response = observed.reshape(-1)
-                if fitted.size > 1 and np.std(fitted) > 0 and np.std(response) > 0:
-                    rho = float(np.corrcoef(fitted, response)[0, 1])
-                else:
-                    rho = np.nan
-                centered = fitted - fitted.mean()
-                slope_denominator = float(np.sum(centered**2))
-                slope = (
-                    float(np.sum(centered * (response - response.mean())) / slope_denominator)
-                    if slope_denominator > 0
-                    else np.nan
-                )
-                rows.append(
-                    {
-                        "segment": segment,
-                        "method": method,
-                        "scheme": scheme,
-                        "fold": fold.label,
-                        "stratum": "all",
-                        "rho": rho,
-                        "slope": slope,
-                        "mad_d": float(np.median(np.abs(errors - np.median(errors)))),
-                        "n_terms": int(errors.size),
-                        "n_genes": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
-                        "single_target": single_target,
-                    }
-                )
-    if not rows:
-        raise DataContractError(f"No descriptive D7 folds were computed for {segment}")
-    return pd.DataFrame(rows)
+    for index, (method, name, statistic_name) in enumerate(components):
+        jk = jackknife(
+            full[index],
+            {label: values[index] for label, values in deleted.items()},
+            source_labels,
+            target_labels,
+        )
+        mask, stratum_excluded = strata[name]
+        z, _, _ = _pooled_terms(loao["full"][method], columns[name])
+        rows.append(
+            {
+                "segment": segment,
+                "method": method,
+                "scheme": "LOAO",
+                "stratum": name,
+                "statistic": statistic_name,
+                "estimate": full[index],
+                "jackknife_lo": jk.lo,
+                "jackknife_hi": jk.hi,
+                "jackknife_se": jk.se,
+                "bootstrap_lo": bootstrap[index].lo,
+                "bootstrap_hi": bootstrap[index].hi,
+                "bootstrap_discarded": bootstrap[index].discarded,
+                "bootstrap_n": bootstrap[index].n_boot,
+                "bootstrap_computed": bootstrap[index].computed,
+                "n_terms": int(z.size),
+                "gene_count": int(mask.sum()),
+                "genes_excluded": stratum_excluded,
+            }
+        )
+    if int(primary.sum()) != entered:
+        raise DataContractError(f"{segment} primary genes disagree with gene_groups.tsv")
+    result = pd.DataFrame(rows)
+    result["bootstrap_computed"] = result["bootstrap_computed"].astype("boolean")
+    return result
 
 
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
     availability = _read(data_root, "availability.tsv")
+    groups = _read(data_root, "gene_groups.tsv")
     decision_availability = {
         segment: _decision_availability(availability, segment) for segment in ("cl", "tc")
     }
@@ -2570,7 +2711,16 @@ def run(data_root: Path) -> Path:
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
-    descriptive_tables = [_descriptive_rows(config, segment) for segment, config in configs.items()]
+    loao = {
+        segment: _loao_terms(config, segment, config["evaluation_mask"])
+        for segment, config in configs.items()
+    }
+    descriptive_tables = [
+        _descriptive_rows(
+            config, segment, groups, loao[segment], config["evaluation_mask"], index_table
+        )
+        for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
+    ]
     write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
     contrast_tables = [
         _phase1_contrasts(config, r0, decision_availability[segment], segment, index_table)
@@ -2578,7 +2728,6 @@ def run(data_root: Path) -> Path:
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
     write_tsv(contrasts, output_dir / "contrasts.tsv")
-    groups = _read(data_root, "gene_groups.tsv")
     write_tsv(_v9_phase1(configs, groups), output_dir / "v9.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     mapped_genes = late_output.loc[~late_output["excluded"].astype(bool), "wbgene"].tolist()
