@@ -498,17 +498,27 @@ def _window_rows(frame: pd.DataFrame, unit: str, stage_a: str, stage_b: str) -> 
     ]
 
 
-def _observed_segment(root: Path, segment: str) -> dict[str, object]:
-    """Load one synthetic or frozen segment into the common D7 runner design."""
+def _observed_segment(root: Path, segment: str, anchor_set: str | None = None) -> dict[str, object]:
+    """Load one synthetic or frozen segment into the common D7 runner design.
+
+    ``anchor_set`` picks cl's tier: ``candidate`` (D7's, the default) or
+    ``with_sensitivity`` (§4.6's reported tier). Its windows and its ``sigma`` go
+    together. tc has the ``primary`` tier only.
+    """
     anchors = _read(root, "anchor_sets.tsv")
     groups = _read(root, "gene_groups.tsv")
     ceiling = _read(root, "noise_ceiling.tsv")
     if segment == "cl":
-        flag = "in_cl_candidate"
+        anchor_set = anchor_set or "candidate"
+        if anchor_set not in {"candidate", "with_sensitivity"}:
+            raise DataContractError(f"Unknown cl anchor set {anchor_set!r}")
+        flag = f"in_cl_{anchor_set}"
         source_name, target_name = "pseudobulk_cl_cole.tsv", "pseudobulk_cl_large.tsv"
-        source_dataset, target_dataset, anchor_set = "cole", "large", "candidate"
+        source_dataset, target_dataset = "cole", "large"
         group_column = "group_cl"
     elif segment == "tc":
+        if anchor_set not in (None, "primary"):
+            raise DataContractError(f"Unknown tc anchor set {anchor_set!r}")
         flag = "in_tc_primary"
         source_name, target_name = "pseudobulk_tc_tintori.tsv", "pseudobulk_tc_cole.tsv"
         source_dataset, target_dataset, anchor_set = "tintori", "cole", "primary"
@@ -519,7 +529,7 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
         anchors["segment"].astype(str).eq(segment) & _flag(anchors[flag])
     ].copy()
     if anchor_rows.empty:
-        raise DataContractError(f"No {segment} primary anchors")
+        raise DataContractError(f"No {segment} {anchor_set} anchors")
     source = _read(root, source_name)
     target = _read(root, target_name)
     genes = [
@@ -661,6 +671,7 @@ def _observed_segment(root: Path, segment: str) -> dict[str, object]:
     )
     return {
         "segment": segment,
+        "anchor_set": anchor_set,
         "design": design,
         "draw": draw,
         "mu": source_means,
@@ -2646,6 +2657,172 @@ def _descriptive_rows(
     return result
 
 
+def _rtilde_strata(
+    config: dict[str, object], groups: pd.DataFrame, segment: str
+) -> dict[str, tuple[np.ndarray, int]]:
+    """Return §4.6's R-tilde strata: masks over the segment's genes and excluded counts.
+
+    The ten deciles (``_decile_strata``); the negative controls, which are the segment's
+    expressed ones, out of all 13 (a control that is also primary stays in both); and
+    the late strata, the primary genes with ``no_tc_primary_anchor`` by §7 group, which
+    exclude those with no Tintori values (R5.15-3, R5.17-1).
+    """
+    table = _segment_gene_table(config, groups)
+    column = f"expressed_{segment}" if f"expressed_{segment}" in table else f"in_{segment}"
+    expressed = _flag(table[column]).to_numpy(dtype=bool)
+    primary = np.asarray(config["evaluation_mask"], dtype=bool)
+    reason = table["eval_reason"].astype(str)
+    negative = reason.str.contains("negative_control").to_numpy(dtype=bool) & expressed
+    all_negative = int(groups["eval_reason"].astype(str).str.contains("negative_control").sum())
+    late = primary & _flag(table["no_tc_primary_anchor"]).to_numpy(dtype=bool)
+    late_tc = _flag(table["late_tc"]).to_numpy(dtype=bool)
+    in_tc = _flag(table["in_tc"]).to_numpy(dtype=bool)
+    no_tintori = int((late & ~in_tc).sum())
+    return {
+        **_decile_strata(config, groups, segment),
+        "negative_control": (negative, all_negative - int(negative.sum())),
+        "late_tc": (late & late_tc, no_tintori),
+        "borrowed": (late & ~late_tc & in_tc, no_tintori),
+    }
+
+
+def _scored_mask(config: dict[str, object], groups: pd.DataFrame, segment: str) -> np.ndarray:
+    """Return the genes whose held-out terms §4.6 reads: the primary genes and the controls."""
+    negative, _ = _rtilde_strata(config, groups, segment)["negative_control"]
+    return np.asarray(config["evaluation_mask"], dtype=bool) | negative
+
+
+def _strata_rows(
+    config: dict[str, object],
+    segment: str,
+    groups: pd.DataFrame,
+    loao: Mapping[str, Mapping[str, list[FoldTerms]]],
+    scored: np.ndarray,
+    r0_by_method: Mapping[str, float],
+) -> pd.DataFrame:
+    """Compute §4.6's per-stratum R-tilde under LOAO, with the jackknife (descriptive).
+
+    Each stratum's R-tilde is sum D^2 / sum V over its terms, divided by the segment's
+    R0 for that method and scheme (R5.15-3), for B0, B1 and B1g (D20 = A).
+    """
+    strata = _rtilde_strata(config, groups, segment)
+    source_labels, target_labels = _replicate_labels(config)
+    rows: list[dict[str, object]] = []
+    for method in B_METHODS:
+        r0_value = float(r0_by_method.get(method, np.nan))
+        for name, (mask, excluded) in strata.items():
+            row: dict[str, object] = {
+                "segment": segment,
+                "method": method,
+                "scheme": "LOAO",
+                "stratum": name,
+                "gene_count": int(mask.sum()),
+                "genes_excluded": excluded,
+                "r0": r0_value,
+                "r_tilde": np.nan,
+                "jackknife_lo": np.nan,
+                "jackknife_hi": np.nan,
+                "jackknife_se": np.nan,
+                "status": "computed",
+                "label": "descriptive",
+            }
+            if not mask.any():
+                row["status"] = "empty"
+            elif not np.isfinite(r0_value) or r0_value <= 0:
+                row["status"] = "no_r0"
+            else:
+                columns = mask[scored]
+                value = _terms_r_tilde(loao["full"][method], r0_value, columns)[0]
+                deletions = {
+                    label: _terms_r_tilde(loao[label][method], r0_value, columns)[0]
+                    for label in [*source_labels, *target_labels]
+                }
+                jk = jackknife(value, deletions, source_labels, target_labels)
+                row.update(
+                    {
+                        "r_tilde": value,
+                        "jackknife_lo": jk.lo,
+                        "jackknife_hi": jk.hi,
+                        "jackknife_se": jk.se,
+                    }
+                )
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _sensitivity_tier_rows(
+    config: dict[str, object], r0: pd.DataFrame, groups: pd.DataFrame
+) -> pd.DataFrame:
+    """Score B1's LOAO R-tilde on cl's with_sensitivity tier (§4.6; C15).
+
+    The tier's windows and ``sigma`` come from ``config`` (``_observed_segment`` with
+    ``anchor_set="with_sensitivity"``); its R0 is r0.tsv's with_sensitivity row at the
+    tier's own fitted coordinates. An out-of-range R0 is written with its flag; only no
+    lattice point leaves the tier not computed (§4.3; R5.17-1).
+    """
+    if config.get("anchor_set") != "with_sensitivity":
+        raise DataContractError("the sensitivity tier needs the with_sensitivity windows")
+    coordinates = _fit_coordinates(
+        config["draw"],
+        config["design"],
+        config["sigma_source"],
+        config["sigma_target"],
+        config["estimation_mask"],
+    )
+    p_star, r0_value, out_of_range, d2 = r0_inverse(
+        r0, "B1", "cl", "LOAO", coordinates, anchor_set="with_sensitivity"
+    )
+    entered, excluded = _d7_gene_counts(groups, "cl")
+    source_labels, target_labels = _replicate_labels(config)
+    row: dict[str, object] = {
+        "segment": "cl",
+        "anchor_set": "with_sensitivity",
+        "method": "B1",
+        "scheme": "LOAO",
+        "n_windows": len(config["design"]["anchors"]),
+        "n_source_labels": len(source_labels),
+        "n_target_labels": len(target_labels),
+        "gene_count": entered,
+        "genes_excluded": excluded,
+        "p_star": p_star,
+        "r0": np.nan,
+        "out_of_range": bool(out_of_range),
+        "d2": d2,
+        "r_tilde": np.nan,
+        "jackknife_lo": np.nan,
+        "jackknife_hi": np.nan,
+        "jackknife_se": np.nan,
+        "status": "not_computed",
+        "reason": "no_lattice_point",
+    }
+    if p_star is None:
+        return pd.DataFrame([row])
+    mask = np.asarray(config["evaluation_mask"], dtype=bool)
+    args = (config["sigma_source"], config["sigma_target"], config["estimation_mask"], mask)
+    value = _terms_r_tilde(
+        _fold_terms(config["draw"], config["design"], "cl", "LOAO", "B1", *args), r0_value
+    )[0]
+    deletions: dict[str, float] = {}
+    for side, labels in (("source", source_labels), ("target", target_labels)):
+        for label in labels:
+            draw = _delete_replicate(config["draw"], config["design"], side, label)
+            terms = _fold_terms(draw, config["design"], "cl", "LOAO", "B1", *args)
+            deletions[label] = _terms_r_tilde(terms, r0_value)[0]
+    jk = jackknife(value, deletions, source_labels, target_labels)
+    row.update(
+        {
+            "r0": r0_value,
+            "r_tilde": value,
+            "jackknife_lo": jk.lo,
+            "jackknife_hi": jk.hi,
+            "jackknife_se": jk.se,
+            "status": "computed",
+            "reason": "out_of_range" if out_of_range else "",
+        }
+    )
+    return pd.DataFrame([row])
+
+
 def run(data_root: Path) -> Path:
     """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
     r0 = _read(data_root, "r0.tsv")
@@ -2711,16 +2888,37 @@ def run(data_root: Path) -> Path:
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
+    scored = {segment: _scored_mask(config, groups, segment) for segment, config in configs.items()}
     loao = {
-        segment: _loao_terms(config, segment, config["evaluation_mask"])
+        segment: _loao_terms(config, segment, scored[segment])
         for segment, config in configs.items()
     }
     descriptive_tables = [
-        _descriptive_rows(
-            config, segment, groups, loao[segment], config["evaluation_mask"], index_table
-        )
+        _descriptive_rows(config, segment, groups, loao[segment], scored[segment], index_table)
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
+    loao_r0 = d7_results.loc[d7_results["scheme"].astype(str).eq("LOAO")]
+    strata_tables = [
+        _strata_rows(
+            config,
+            segment,
+            groups,
+            loao[segment],
+            scored[segment],
+            {
+                str(row["method"]): float(row["r0"])
+                for _, row in loao_r0.loc[loao_r0["segment"].astype(str).eq(segment)].iterrows()
+            },
+        )
+        for segment, config in configs.items()
+    ]
+    write_tsv(pd.concat(strata_tables, ignore_index=True), output_dir / "strata.tsv")
+    write_tsv(
+        _sensitivity_tier_rows(
+            _observed_segment(data_root, "cl", anchor_set="with_sensitivity"), r0, groups
+        ),
+        output_dir / "sensitivity_tier.tsv",
+    )
     write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
     contrast_tables = [
         _phase1_contrasts(config, r0, decision_availability[segment], segment, index_table)

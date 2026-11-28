@@ -75,6 +75,8 @@ from scripts.phase1_d7 import (
     _phase1_contrasts,
     _rebuild_lobo_eligibility,
     _score_segment,
+    _sensitivity_tier_rows,
+    _strata_rows,
     _terms_r_tilde,
     _v6_rows,
     _v9_phase1,
@@ -135,7 +137,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                 "in_gene_windows": True,
                 "in_tc_primary": False,
                 "in_cl_candidate": True,
-                "in_cl_with_sensitivity": False,
+                "in_cl_with_sensitivity": True,
                 "same_partition": "false",
             }
         )
@@ -232,6 +234,8 @@ def _phase1_fixture_root(root: Path) -> Path:
     for segment, dataset, anchor_set, selected_genes in (
         ("cl", "cole", "candidate", genes),
         ("cl", "large", "candidate", genes),
+        ("cl", "cole", "with_sensitivity", genes),
+        ("cl", "large", "with_sensitivity", genes),
         ("tc", "tintori", "primary", genes[:2]),
         ("tc", "cole", "primary", genes[:2]),
     ):
@@ -242,7 +246,7 @@ def _phase1_fixture_root(root: Path) -> Path:
                     "dataset": dataset,
                     "anchor_set": anchor_set,
                     "wbgene": gene,
-                    "sigma": 0.1,
+                    "sigma": 0.2 if anchor_set == "with_sensitivity" else 0.1,
                     "n_windows": 5,
                     "n_replicates": 2,
                     "sigma_on": "",
@@ -914,6 +918,20 @@ def _phase1_fixture_root(root: Path) -> Path:
                             "ell_hat_sd": 1.0,
                         }
                     )
+    for tau, kappa, ell0 in product((0.0, 1.0), (0.0, 1.0), (-1.0, 1.0)):
+        r0_rows.append(
+            {
+                **r0_rows[0],
+                "method": "B1",
+                "segment": "cl",
+                "scheme": "LOAO",
+                "anchor_set": "with_sensitivity",
+                "tau_sim": tau,
+                "kappa_sim": kappa,
+                "ell0": ell0,
+                "r0": 4.0,
+            }
+        )
     pd.DataFrame(r0_rows).to_csv(prereg / "r0.tsv", sep="\t", index=False)
     availability_rows = []
     for segment in ("cl", "tc"):
@@ -3695,6 +3713,8 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "v6.tsv",
         "phase3.tsv",
         "phase1_summary.tsv",
+        "strata.tsv",
+        "sensitivity_tier.tsv",
     }
     assert expected == {path.name for path in phase1.glob("*.tsv")}
     schemas = {
@@ -3776,6 +3796,48 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "bootstrap_n",
                 "bootstrap_computed",
                 "gene_count",
+            ],
+        ),
+        "strata.tsv": (
+            78,
+            [
+                "segment",
+                "method",
+                "scheme",
+                "stratum",
+                "gene_count",
+                "genes_excluded",
+                "r0",
+                "r_tilde",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "status",
+                "label",
+            ],
+        ),
+        "sensitivity_tier.tsv": (
+            1,
+            [
+                "segment",
+                "anchor_set",
+                "method",
+                "scheme",
+                "n_windows",
+                "n_source_labels",
+                "n_target_labels",
+                "gene_count",
+                "genes_excluded",
+                "p_star",
+                "r0",
+                "out_of_range",
+                "d2",
+                "r_tilde",
+                "jackknife_lo",
+                "jackknife_hi",
+                "jackknife_se",
+                "status",
+                "reason",
             ],
         ),
         "v9.tsv": (
@@ -3993,6 +4055,20 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         )
         assert float(row.estimate) == pytest.approx(expected)
     tc_loao = sanity.loc[sanity["segment"].eq("tc") & sanity["scheme"].eq("LOAO"), "estimate"]
+    # §4.6 strata (C16): each stratum keeps its method's LOAO R0 from d7_results. On
+    # this root "late" is cl's one late_tc gene, and no gene is a negative control.
+    strata = pd.read_csv(phase1 / "strata.tsv", sep="\t", keep_default_na=False)
+    loao_r0 = d7.loc[d7["scheme"].eq("LOAO")].set_index(["segment", "method"])["r0"]
+    for row in strata.itertuples(index=False):
+        assert float(row.r0) == pytest.approx(float(loao_r0[(row.segment, row.method)]))
+    late_rows = strata.loc[strata["stratum"].eq("late_tc")].set_index(["segment", "method"])
+    assert late_rows.loc[("cl", "B1"), "gene_count"] == 1
+    assert late_rows.loc[("tc", "B1"), "gene_count"] == 0
+    assert strata.loc[strata["stratum"].eq("negative_control"), "status"].eq("empty").all()
+    # §4.6 tier (C15): cl's with_sensitivity tier, scored with its own R0 (4.0).
+    tier = pd.read_csv(phase1 / "sensitivity_tier.tsv", sep="\t", keep_default_na=False)
+    assert tier.iloc[0]["status"] == "computed"
+    assert float(tier.iloc[0]["r0"]) == pytest.approx(4.0)
     assert float(tc_loao.iloc[0]) == pytest.approx(3.208633442 - 1.181621249)
 
     # P36(f), §7 on this root, from its own pseudobulk tables. In tc, g1 and g2 are
@@ -5001,3 +5077,182 @@ def test_phase1_contrast_b1g_minus_b1_hand_values_and_both_intervals(
     assert row["bootstrap_lo"] == pytest.approx(draws[0] + 0.1 * (draws[1] - draws[0]))
     assert row["bootstrap_hi"] == pytest.approx(draws[1] + 0.9 * (draws[2] - draws[1]))
     assert row["bootstrap_discarded"] == 0 and bool(row["bootstrap_computed"])
+
+
+def _strata_config() -> tuple[dict[str, object], pd.DataFrame]:
+    """Extend the descriptive fixture with a negative control and the late strata.
+
+    g2 is primary and late, outside the tc universe (no Tintori values, excluded from the
+    late strata); g3 is primary and late_tc; g4 is an expressed negative control that is
+    not primary; g6 is a negative control outside the segment. The source levels put
+    g4 < g1 < g2 < g3, so their deciles are 1, 3, 6 and 8.
+    """
+    config, _ = _descriptive_config()
+    source = [values.copy() for values in config["source_arrays"]]
+    target = [values.copy() for values in config["target_arrays"]]
+    shifts, errors = (0.0, 0.3, 0.1, 0.4), (0.2, -0.1, 0.5, 0.0)
+    for window, (shift, error) in enumerate(zip(shifts, errors, strict=True)):
+        source[window][:, 3] = 0.1 + shift + np.array([0.0, 0.05])
+        target[window][:, 3] = source[window][:, 3].mean() + error + np.array([0.0, 0.1])
+    x = np.asarray([values.mean(axis=0) for values in source])
+    z = np.asarray([values.mean(axis=0) for values in target])
+    config["draw"] = SimulationResult(source, target, x, z, z, np.zeros(4), np.ones(4))
+    config["source_arrays"], config["target_arrays"] = source, target
+    groups = pd.DataFrame(
+        {
+            "wbgene": ["g1", "g2", "g3", "g4", "g5", "g6"],
+            "eval_reason": [
+                "",
+                "held_out",
+                "held_out",
+                "negative_control",
+                "held_out",
+                "negative_control",
+            ],
+            "expressed_cl": [True, True, True, True, False, False],
+            "in_cl": [True, True, True, True, False, False],
+            "in_tc": [True, False, True, True, True, True],
+            "no_tc_primary_anchor": [False, True, True, False, False, False],
+            "late_tc": ["false", "", "true", "false", "false", "false"],
+        }
+    )
+    return config, groups
+
+
+def test_strata_r_tilde_by_hand_with_each_methods_r0(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C16, R-7, R-3: per-stratum R-tilde under LOAO, by hand, with the jackknife.
+
+    Each stratum's R-tilde is sum D^2 / sum V over its genes' held-out terms, divided by
+    the segment's R0 for that method (B0 1, B1 2, B1g 4). The negative control g4 is
+    not a primary gene, so its terms come from the scored mask, not the evaluation mask.
+    """
+    _stub_offset_fits(monkeypatch, "scripts.phase1_d7")
+    config, groups = _strata_config()
+    scored = config["evaluation_mask"] | np.array([False, False, False, True])
+    r0_by_method = {"B0": 1.0, "B1": 2.0, "B1g": 4.0}
+    rows = _strata_rows(
+        config, "cl", groups, _loao_terms(config, "cl", scored), scored, r0_by_method
+    )
+    table = rows.set_index(["method", "stratum"])
+    assert len(rows) == 3 * 13 and set(rows["label"]) == {"descriptive"}
+    counts = table.loc["B1", ["gene_count", "genes_excluded", "status"]]
+    assert counts.loc["negative_control"].tolist() == [1, 1, "computed"]
+    assert counts.loc["late_tc"].tolist() == [1, 1, "computed"]
+    assert counts.loc["borrowed"].tolist() == [0, 1, "empty"]
+    assert counts.loc["decile_1"].tolist() == [0, 1, "empty"]
+    assert counts.loc["decile_6"].tolist() == [1, 0, "computed"]
+    windows = ["AB", "AB", "C", "C"]
+    source, target = config["source_arrays"], config["target_arrays"]
+
+    def keep(arrays: list[np.ndarray], rows_kept: list[int]) -> list[np.ndarray]:
+        return [values[rows_kept] for values in arrays]
+
+    pairs = {
+        "full": (source, target),
+        "s1": (keep(source, [1]), target),
+        "s2": (keep(source, [0]), target),
+        "t1": (source, keep(target, [1])),
+        "t2": (source, keep(target, [0])),
+    }
+    for method, r0_value in r0_by_method.items():
+        for stratum, gene in (("negative_control", 3), ("late_tc", 2), ("decile_6", 1)):
+            values = {}
+            for key, (left, right) in pairs.items():
+                z, prediction = _hand_loao(left, right, windows, method)
+                variance = 1.0 / len(right[0]) + 1.0 / len(left[0])
+                values[key] = float(
+                    np.sum((z[:, gene] - prediction[:, gene]) ** 2) / (4 * variance) / r0_value
+                )
+            se = np.sqrt(
+                (values["s1"] - values["s2"]) ** 2 / 4 + (values["t1"] - values["t2"]) ** 2 / 4
+            )
+            row = table.loc[(method, stratum)]
+            assert row["r0"] == r0_value
+            assert row["r_tilde"] == pytest.approx(values["full"])
+            assert row["jackknife_lo"] == pytest.approx(values["full"] - 1.6448536 * se)
+            assert row["jackknife_hi"] == pytest.approx(values["full"] + 1.6448536 * se)
+            assert row["r_tilde"] > 0
+
+
+def _shift_cl_large(root: Path) -> None:
+    """Shift the root's cl Large pseudobulks so cl's B1 errors are not zero."""
+    path = root / "expr0c2/pseudobulk_cl_large.tsv"
+    table = pd.read_csv(path, sep="\t", keep_default_na=False, dtype={"replicate": str})
+    genes = ["g1", "g2", "late"]
+    steps = np.arange(len(table), dtype=float)[:, None] * np.array([[0.05, -0.03, 0.04]])
+    table[genes] = table[genes].to_numpy(float) + 0.2 + np.sin(steps * 7.0)
+    table.to_csv(path, sep="\t", index=False)
+
+
+def test_sensitivity_tier_reads_its_own_sigma_and_r0(tmp_path: Path) -> None:
+    """C15: the tier's R-tilde uses the with_sensitivity sigma (0.2) and R0 (4.0).
+
+    The expected values come from powersim's scorer on the tier's own design, with
+    its jackknife over the tier's replicate deletions; candidate's sigma and R0 give a
+    different R-tilde.
+    """
+    root = _phase1_fixture_root(tmp_path)
+    _shift_cl_large(root)
+    r0 = pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t")
+    groups = pd.read_csv(root / "expr0c2/gene_groups.tsv", sep="\t")
+    tier = _observed_segment(root, "cl", anchor_set="with_sensitivity")
+    candidate = _observed_segment(root, "cl")
+    np.testing.assert_array_equal(tier["sigma_source"], 0.2)
+    row = _sensitivity_tier_rows(tier, r0, groups).iloc[0]
+    # The lattice interpolates R0 = 4 at the tier's fitted coordinates, to rounding.
+    assert row["status"] == "computed" and row["r0"] == pytest.approx(4.0)
+    r0_tier = float(row["r0"])
+    args = (tier["sigma_source"], tier["sigma_target"], tier["estimation_mask"])
+    expected = _score_method(tier["draw"], tier["design"], "cl", "LOAO", "B1", *args, r0_tier)
+    assert row["r_tilde"] == expected
+    source_labels = sorted({str(v) for r in tier["design"]["source_replicates"] for v in r})
+    target_labels = sorted({str(v) for r in tier["design"]["target_replicates"] for v in r})
+    deletions = {}
+    for side, labels in (("source", source_labels), ("target", target_labels)):
+        for label in labels:
+            draw = _delete_replicate(tier["draw"], tier["design"], side, label)
+            deletions[label] = _score_method(
+                draw, tier["design"], "cl", "LOAO", "B1", *args, r0_tier
+            )
+    result = jackknife(expected, deletions, source_labels, target_labels)
+    assert (row["jackknife_lo"], row["jackknife_hi"]) == (result.lo, result.hi)
+    assert (row["n_windows"], row["n_source_labels"], row["n_target_labels"]) == (5, 10, 2)
+    other = _score_method(
+        candidate["draw"],
+        candidate["design"],
+        "cl",
+        "LOAO",
+        "B1",
+        candidate["sigma_source"],
+        candidate["sigma_target"],
+        candidate["estimation_mask"],
+        1.0,
+    )
+    assert row["r_tilde"] != pytest.approx(other)
+
+
+def test_sensitivity_tier_flags_out_of_range_and_skips_no_lattice_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5.17-1 reading 5: an out-of-range R0 is written with its flag; no point is not."""
+    root = _phase1_fixture_root(tmp_path)
+    _shift_cl_large(root)
+    r0 = pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t")
+    groups = pd.read_csv(root / "expr0c2/gene_groups.tsv", sep="\t")
+    tier = _observed_segment(root, "cl", anchor_set="with_sensitivity")
+    monkeypatch.setattr(
+        "scripts.phase1_d7.r0_inverse",
+        lambda *args, **kwargs: ((1.0, 1.0, 1.0), 4.0, True, 9.0),
+    )
+    flagged = _sensitivity_tier_rows(tier, r0, groups).iloc[0]
+    assert flagged["status"] == "computed" and bool(flagged["out_of_range"])
+    assert flagged["reason"] == "out_of_range" and np.isfinite(flagged["r_tilde"])
+    monkeypatch.setattr(
+        "scripts.phase1_d7.r0_inverse",
+        lambda *args, **kwargs: (None, float("nan"), True, float("inf")),
+    )
+    missing = _sensitivity_tier_rows(tier, r0, groups).iloc[0]
+    assert missing["status"] == "not_computed" and missing["reason"] == "no_lattice_point"
+    assert np.isnan(missing["r_tilde"])
+    with pytest.raises(DataContractError, match="with_sensitivity"):
+        _sensitivity_tier_rows(_observed_segment(root, "cl"), r0, groups)
