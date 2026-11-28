@@ -1798,8 +1798,8 @@ def _phase1_contrasts(
             {
                 "segment": segment,
                 "scheme": scheme,
-                "statistic": "B1_minus_B0",
-                "estimate": point["B1"] - point["B0"],
+                "statistic": "B0_minus_B1",
+                "estimate": point["B0"] - point["B1"],
                 "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
             }
         )
@@ -2247,15 +2247,13 @@ def _borrowing_check(
 
 
 def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
-    """Compute the §4.6 D7 descriptives from every tested fold."""
+    """Compute the §4.6 D7 descriptives from the LOAO folds (J19; M81)."""
     rows: list[dict[str, object]] = []
     draw = config["draw"]
     anchors = config["design"]["anchors"]
     unit_ids = anchors["unit_id"].astype(str).tolist()
-    for scheme in ("LOAO", "LOCO", "LOBO", "stage"):
+    for scheme in ("LOAO",):
         for fold in folds(scheme, anchors, segment=segment):
-            if scheme == "LOBO" and len(fold.train) < 3:
-                continue
             if len(fold.train) < 2:
                 continue
             (

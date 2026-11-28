@@ -631,7 +631,8 @@ def bracket_offset(
     Raises
     ------
     DataContractError
-        If the inputs are incompatible, or a deletion would empty a state or unit.
+        If the inputs are incompatible, a state or unit is named by no row, or a
+        deletion would empty a state or unit.
 
     Notes
     -----
@@ -677,6 +678,16 @@ def bracket_offset(
             raise DataContractError(f"bracket row ({earlier!r}, {later!r}) has no Cole state")
         if unit not in arrays["tintori"]:
             raise DataContractError(f"bracket row unit {unit!r} has no Tintori values")
+    named = {
+        "cole": {state for earlier, later, _ in rows for state in (earlier, later)},
+        "tintori": {unit for _, _, unit in rows},
+    }
+    for dataset, keys in named.items():
+        unused = sorted(set(arrays[dataset]) - keys)
+        if unused:
+            # An unused state's embryos would add deletions that change nothing,
+            # inflating the jackknife's n (T-3).
+            raise DataContractError(f"bracket {dataset} states that no row names: {unused}")
 
     def state_means(dataset: str, dropped: str | None) -> dict[str, np.ndarray]:
         means: dict[str, np.ndarray] = {}

@@ -17,6 +17,8 @@ from scripts.phase1_d7 import (
     _rebuild_lobo_eligibility,
     _tc_primary_pseudobulks,
     _tintori_primary_mean,
+    _v6_genes,
+    _v9_genes,
 )
 from scripts.prereg0d1 import _segment_inputs, _write_design_and_folds
 
@@ -149,6 +151,41 @@ def test_p16_primary_gene_counts_are_frozen() -> None:
     held_out = groups["eval_reason"].fillna("").astype(str).str.contains("held_out")
     assert int((held_out & groups["expressed_cl"]).sum()) == 819
     assert int((held_out & groups["expressed_tc"]).sum()) == 966
+
+
+@pytest.mark.data
+def test_fr5_2c_v9_and_v6_gene_sets_from_metadata() -> None:
+    """§6 and §9 on the frozen inputs: the driver's V9 and V6 gene lists.
+
+    Metadata only: gene_groups.tsv and the pseudobulk headers (nrows=0), no values.
+    """
+    expr = DERIVED_DIR / "expr0c2"
+    groups = pd.read_csv(expr / "gene_groups.tsv", sep="\t", dtype=str, keep_default_na=False)
+    header = {
+        name: pd.read_csv(expr / f"pseudobulk_{name}.tsv", sep="\t", nrows=0).columns
+        for name in ("tc_tintori", "tc_cole", "cl_cole", "cl_large")
+    }
+    in_segment = {
+        segment: set(groups.loc[_bool(groups[f"in_{segment}"]), "wbgene"])
+        for segment in ("tc", "cl")
+    }
+    genes = {
+        segment: [
+            gene
+            for gene in header[f"{segment}_{source}"]
+            if gene in in_segment[segment] and gene in set(header[f"{segment}_{target}"])
+        ]
+        for segment, source, target in (("tc", "tintori", "cole"), ("cl", "cole", "large"))
+    }
+    v9_genes, v9_excluded = _v9_genes(groups, genes["tc"], genes["cl"])
+    assert (len(v9_genes), v9_excluded) == (666, 25)
+    assert (len(genes["tc"]), len(genes["cl"])) == (4702, 4129)
+    # 49 v6_candidate genes: 37 expressed in cl, 27 in tc; the rest are counted as excluded.
+    v6 = {segment: _v6_genes(groups, segment, genes[segment]) for segment in ("tc", "cl")}
+    assert {segment: (len(names), excluded) for segment, (names, excluded) in v6.items()} == {
+        "tc": (27, 22),
+        "cl": (37, 12),
+    }
 
 
 @pytest.mark.data

@@ -19,6 +19,7 @@ from lgi.b1 import (
     predict_b1g,
     scale_sampling_variance,
 )
+from lgi.errors import DataContractError
 
 
 def test_b1_recovers_noiseless_affine_data() -> None:
@@ -342,6 +343,29 @@ def test_bracket_offset_deletes_embryos_with_the_two_dataset_jackknife() -> None
     # (0.75 - 0)^2 < 121/30, so tau2_br is floored at 0 and gamma-star is the prior, 0.
     assert result.tau2_br == 0.0
     np.testing.assert_allclose(result.gamma_star, [0.0, 0.0])
+
+
+@pytest.mark.parametrize("dataset", ["cole", "tintori"])
+def test_bracket_offset_rejects_a_state_no_row_names(dataset: str) -> None:
+    """T-3: an unused state's embryos would add no-change deletions to the jackknife."""
+    rows, cole, tintori = _bracket_fixture()
+    extra = (["x1", "x2"], np.array([[1.0, 1.0], [2.0, 2.0]]))
+    if dataset == "cole":
+        cole["X"] = extra
+    else:
+        tintori["X"] = extra
+    with pytest.raises(DataContractError, match=f"bracket {dataset} states that no row names"):
+        bracket_offset(
+            rows,
+            cole,
+            tintori,
+            np.array([5.0, 5.0]),
+            np.zeros(10),
+            np.array([1, 1]),
+            np.array([True, True]),
+            gamma_bar=np.zeros(10),
+            lambda_24=0.25,
+        )
 
 
 def test_bracket_offset_prior_is_b1_tc_gamma_bar() -> None:

@@ -3703,7 +3703,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
             ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"],
         ),
         "descriptives.tsv": (
-            102,
+            30,
             [
                 "segment",
                 "method",
@@ -3929,6 +3929,24 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
     # interval is [0, 0], within 1 + 0.25, and the cl cell makes the hand category
     # Plan A is sufficient; reading tc's unavailable cell would give Insufficient evidence.
     assert cl_b1_loao["category"] == "Plan A is sufficient"
+
+    # P36 (h) and M81: the D7 descriptives are written for LOAO only (J19), one row per
+    # segment, method and LOAO fold (5 folds here).
+    descriptives = pd.read_csv(phase1 / "descriptives.tsv", sep="\t", keep_default_na=False)
+    assert set(descriptives["scheme"]) == {"LOAO"}
+    assert descriptives.groupby(["segment", "method"]).size().eq(5).all()
+    # §4.6: B1 vs B0 is R~_B0 - R~_B1, from d7_results' own R~. In tc B1 beats B0.
+    contrasts = pd.read_csv(phase1 / "contrasts.tsv", sep="\t", keep_default_na=False)
+    r_tilde = pd.to_numeric(d7.set_index(["segment", "scheme", "method"])["r_tilde"])
+    sanity = contrasts.loc[contrasts["statistic"].eq("B0_minus_B1")]
+    assert len(sanity) == 4
+    for row in sanity.itertuples(index=False):
+        expected = (
+            r_tilde[(row.segment, row.scheme, "B0")] - r_tilde[(row.segment, row.scheme, "B1")]
+        )
+        assert float(row.estimate) == pytest.approx(expected)
+    tc_loao = sanity.loc[sanity["segment"].eq("tc") & sanity["scheme"].eq("LOAO"), "estimate"]
+    assert float(tc_loao.iloc[0]) == pytest.approx(3.208633442 - 1.181621249)
 
     # P36(f), §7 on this root, from its own pseudobulk tables. In tc, g1 and g2 are
     # the estimation and the evaluation genes, both cl-expressed; "late" is late_tc.
