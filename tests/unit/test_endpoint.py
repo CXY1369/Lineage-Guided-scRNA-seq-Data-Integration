@@ -32,6 +32,7 @@ from lgi.endpoint import (
     folds,
     hab_position,
     hierarchical_bootstrap,
+    hierarchical_bootstrap_vector,
     interpolate_24,
     jackknife,
     phase3_choice,
@@ -43,7 +44,14 @@ from lgi.endpoint import (
     v_weights,
 )
 from lgi.errors import DataContractError
-from lgi.powersim import PREREG_SEED, SimulationResult, _score_method_terms
+from lgi.powersim import (
+    PREREG_SEED,
+    SimulationResult,
+    _delete_replicate,
+    _run_dataset,
+    _score_method,
+    _score_method_terms,
+)
 from scripts.phase1_d7 import (
     _ab_label_wbgenes,
     _bootstrap_index_table,
@@ -54,16 +62,19 @@ from scripts.phase1_d7 import (
     _decision_availability,
     _e2prime_phase1,
     _e2prime_states,
+    _fold_terms,
     _hab_gene_lists,
     _hab_phase1,
     _late_gene_maps,
     _late_gene_rules,
+    _loao_terms,
     _lobo_refit,
     _lobo_refit_draws,
     _observed_segment,
     _phase1_contrasts,
     _rebuild_lobo_eligibility,
     _score_segment,
+    _terms_r_tilde,
     _v6_rows,
     _v9_phase1,
     run,
@@ -2969,6 +2980,30 @@ def test_jackknife_applies_the_cluster_factor() -> None:
     assert result.lo == pytest.approx(2.0 - 1.6448536 * result.se)
 
 
+def test_jackknife_is_not_computed_with_a_non_finite_value_or_deletion() -> None:
+    """A NaN deletion or value gives a NaN SE and interval, never a zero-width one.
+
+    Spec line 389: category() raises on a non-finite bound, so a NaN deletion in D7 stops
+    the run instead of deciding on lo = hi = R-tilde.
+    """
+    clusters = (["s1", "s2"], ["t1", "t2"])
+    finite = {"s1": 0.7, "s2": 0.9, "t1": 0.85, "t2": 0.75}
+    for value, deletions in (
+        (0.8, {**finite, "s2": float("nan")}),
+        (0.8, {**finite, "t1": float("inf")}),
+        (float("nan"), finite),
+    ):
+        result = jackknife(value, deletions, *clusters)
+        assert np.isnan(result.se) and np.isnan(result.lo) and np.isnan(result.hi)
+    # A deletion outside the required clusters does not matter. By hand: source
+    # deviations +-0.1 and target +-0.05, each sum of squares times (2 - 1) / 2.
+    result = jackknife(0.8, {**finite, "extra": float("nan")}, *clusters)
+    assert result.se == pytest.approx(np.sqrt(0.5 * 0.02 + 0.5 * 0.005))
+    nan_bounds = jackknife(0.8, {**finite, "s2": float("nan")}, *clusters)
+    with pytest.raises(DataContractError, match="interval is invalid"):
+        category(nan_bounds.lo, nan_bounds.hi, True, 0.1)
+
+
 def _labelled_bootstrap_fixture() -> tuple[dict[str, dict[str, np.ndarray]], ...]:
     """Build three windows that share labelled source and target replicates."""
     source = {
@@ -4324,3 +4359,322 @@ def test_bootstrap_resample_status_scopes_each_rule_to_its_scheme() -> None:
     kept, stage_discard = _bootstrap_resample_status("stage", anchors, draw, draw, segment="tc")
     assert kept == kept_units
     assert stage_discard
+
+
+# FR5-2c2: the rest of §4.6 and §4.1's silent share.
+
+
+def _shifted_config(root: Path, segment: str) -> dict[str, object]:
+    """Load a root segment and shift its target replicates, so no error term is zero.
+
+    The fixture's cl target equals its source, which would make every B0 error zero.
+    """
+    config = _observed_segment(root, segment)
+    draw = config["draw"]
+    rng = np.random.default_rng(29)
+    target = [
+        np.asarray(values) + rng.normal(0.0, 0.3, size=np.asarray(values).shape)
+        for values in draw.target_replicates
+    ]
+    means = np.asarray([values.mean(axis=0) for values in target])
+    config["draw"] = SimulationResult(
+        draw.source_replicates, target, draw.source_means, means, means, draw.offsets, draw.scales
+    )
+    config["target_arrays"] = target
+    return config
+
+
+def test_fold_terms_equal_powersim_on_full_data_and_every_deletion(tmp_path: Path) -> None:
+    """R-7 (D19 = B): the driver's terms give powersim's R-tilde, sums and jackknife.
+
+    For B0, B1 and B1g in every scheme the segment scores, the terms reproduce
+    ``_score_method_terms`` bit for bit on the full data, after each replicate deletion,
+    and on each LOBO refit; the B1 LOAO jackknife bounds equal ``_run_dataset``'s.
+    """
+    root = _phase1_fixture_root(tmp_path)
+    r0 = pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t")
+    availability = pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t")
+    checked = 0
+    for segment in ("cl", "tc"):
+        config = _shifted_config(root, segment)
+        args = (
+            config["sigma_source"],
+            config["sigma_target"],
+            config["estimation_mask"],
+        )
+        mask = config["evaluation_mask"]
+        draws = {"full": config["draw"]}
+        design = config["design"]
+        source_labels = sorted({str(v) for row in design["source_replicates"] for v in row})
+        target_labels = sorted({str(v) for row in design["target_replicates"] for v in row})
+        for side, labels in (("source", source_labels), ("target", target_labels)):
+            for label in labels:
+                draws[label] = _delete_replicate(config["draw"], config["design"], side, label)
+        schemes = ("LOAO", "LOCO", "stage")
+        for method in ("B0", "B1", "B1g"):
+            for scheme in schemes:
+                for draw in draws.values():
+                    terms = _fold_terms(
+                        draw, config["design"], segment, scheme, method, *args, mask
+                    )
+                    expected = _score_method_terms(
+                        draw, config["design"], segment, scheme, method, *args, 2.0
+                    )
+                    got = _terms_r_tilde(terms, 2.0)
+                    np.testing.assert_array_equal(got, expected)
+                    checked += 1
+        # The driver's own deletion loop (used by the strata and descriptives).
+        loao = _loao_terms(config, segment, mask)
+        assert set(loao) == {"full", *source_labels, *target_labels}
+        for key, draw in draws.items():
+            for method in ("B0", "B1", "B1g"):
+                expected = _score_method(
+                    draw, config["design"], segment, "LOAO", method, *args, 2.0
+                )
+                assert _terms_r_tilde(loao[key][method], 2.0)[0] == expected
+        record = next(
+            item
+            for item in _run_dataset(
+                config["design"],
+                config["draw"],
+                *args,
+                r0,
+                availability.loc[availability["segment"].eq(segment)],
+                segment,
+                schemes=("LOAO",),
+                methods=("B1",),
+                with_jackknife=True,
+            )
+        )
+        r0_value = float(record["r0"])
+        value = _terms_r_tilde(loao["full"]["B1"], r0_value)[0]
+        deletions = {
+            label: _terms_r_tilde(loao[label]["B1"], r0_value)[0]
+            for label in [*source_labels, *target_labels]
+        }
+        result = jackknife(value, deletions, source_labels, target_labels)
+        assert value == record["r_tilde"]
+        assert (result.lo, result.hi) == (record["jackknife_lo"], record["jackknife_hi"])
+        assert result.hi > result.lo
+    # LOBO: each refit fold, as _score_segment scores it.
+    config = _observed_segment(root, "cl")
+    args = (config["sigma_source"], config["sigma_target"], config["estimation_mask"])
+    for batch, (design, draw) in _lobo_refit_draws(root, config).items():
+        for method in ("B0", "B1", "B1g"):
+            terms = _fold_terms(
+                draw,
+                design,
+                "cl",
+                "LOBO",
+                method,
+                *args,
+                config["evaluation_mask"],
+                fold_label=batch,
+            )
+            expected = _score_method_terms(
+                draw, design, "cl", "LOBO", method, *args, 2.0, fold_label=batch
+            )
+            np.testing.assert_array_equal(_terms_r_tilde(terms, 2.0), expected)
+            checked += 1
+    assert checked > 100
+
+
+def test_fold_terms_keep_the_masked_genes_in_powersim_order() -> None:
+    """A gene subset of the terms equals the terms over that subset, pooled fold by fold."""
+    root_free = SimulationResult(
+        [np.array([[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]])] * 4,
+        [np.array([[2.0, 1.0, 5.0], [2.5, 1.5, 6.0]])] * 4,
+        np.ones((4, 3)),
+        np.ones((4, 3)),
+        np.ones((4, 3)),
+        np.zeros(3),
+        np.ones(3),
+    )
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3", "u4"],
+                "group": ["AB", "AB", "C", "C"],
+                "clade": ["ABal", "ABar", "C", "E"],
+                "stage": ["15", "15", "15", "15"],
+                "batch": ["b1", "b2", "b1", "b2"],
+            }
+        ),
+        "n_source": [2] * 4,
+        "n_target": [2] * 4,
+        "source_replicates": [["s1", "s2"]] * 4,
+        "target_replicates": [["t1", "t2"]] * 4,
+    }
+    sigma = np.ones(3)
+    full = _fold_terms(
+        root_free, design, "cl", "LOAO", "B0", sigma, sigma, np.ones(3, bool), np.ones(3, bool)
+    )
+    part = _fold_terms(
+        root_free,
+        design,
+        "cl",
+        "LOAO",
+        "B0",
+        sigma,
+        sigma,
+        np.ones(3, bool),
+        np.array([True, False, True]),
+    )
+    assert [term.label for term in full] == ["u1", "u2", "u3", "u4"]
+    for whole, subset in zip(full, part, strict=True):
+        np.testing.assert_array_equal(whole.z[:, [0, 2]], subset.z)
+        np.testing.assert_array_equal(whole.variance[:, [0, 2]], subset.variance)
+    # B0 by hand: the window means are x = (1.25, 2.25, 3.25) and z = (2.25, 1.25, 5.5),
+    # so z - x on genes 1 and 3 is (1, 2.25) in each of the four held-out windows, and
+    # V = 1/2 + 1/2 = 1 per term.
+    value, sum_d2, sum_v = _terms_r_tilde(part, 1.0)
+    assert (sum_d2, sum_v) == (4 * (1.0 + 2.25**2), 8.0)
+    assert value == 24.25 / 8.0
+
+
+def test_fold_terms_score_two_window_folds_with_unequal_sigma_as_powersim() -> None:
+    """D19 = B: a fold that trains on two windows is scored, and V keeps each side's sigma.
+
+    Three windows, so every LOAO fold trains on two (powersim skips only below two).
+    sigma_target = 2 sigma_source and B1's scale is not 1, so V changes if the two sigma
+    are swapped. The terms must give ``_score_method_terms``' R-tilde and sums bit for bit.
+    """
+    source = [np.array([[1.0, 2.0, 3.0], [1.5, 2.5, 3.5]]) + shift for shift in (0.0, 1.0, 2.0)]
+    target = [np.array([[2.0, 1.0, 5.0], [2.6, 1.4, 6.2]]) * scale for scale in (1.0, 1.3, 1.7)]
+    draw = SimulationResult(
+        source,
+        target,
+        np.asarray([values.mean(axis=0) for values in source]),
+        np.asarray([values.mean(axis=0) for values in target]),
+        np.asarray([values.mean(axis=0) for values in target]),
+        np.zeros(3),
+        np.ones(3),
+    )
+    design = {
+        "anchors": pd.DataFrame(
+            {
+                "unit_id": ["u1", "u2", "u3"],
+                "group": ["AB", "AB", "C"],
+                "clade": ["ABal", "ABar", "C"],
+                "stage": ["15", "15", "15"],
+                "batch": ["b1", "b2", "b1"],
+            }
+        ),
+        "n_source": [2] * 3,
+        "n_target": [2] * 3,
+        "source_replicates": [["s1", "s2"]] * 3,
+        "target_replicates": [["t1", "t2"]] * 3,
+    }
+    sigma = np.array([0.5, 1.0, 1.5])
+    every = np.ones(3, bool)
+    for method in ("B0", "B1", "B1g"):
+        terms = _fold_terms(draw, design, "cl", "LOAO", method, sigma, 2.0 * sigma, every, every)
+        assert [term.label for term in terms] == ["u1", "u2", "u3"]
+        expected = _score_method_terms(
+            draw, design, "cl", "LOAO", method, sigma, 2.0 * sigma, every, 1.0
+        )
+        np.testing.assert_array_equal(_terms_r_tilde(terms, 1.0), expected)
+        # LOBO, with target replicates labelled by batch: holding out b1 trains on one
+        # window and b2 on two; powersim skips a LOBO fold below three training windows,
+        # so neither is scored.
+        batched = {**design, "target_replicates": [["b1", "b2"]] * 3}
+        lobo_terms = _fold_terms(
+            draw, batched, "cl", "LOBO", method, sigma, 2.0 * sigma, every, every
+        )
+        assert lobo_terms == []
+        lobo = _score_method_terms(
+            draw, batched, "cl", "LOBO", method, sigma, 2.0 * sigma, every, 1.0
+        )
+        assert np.isnan(lobo).all()
+
+
+def test_hierarchical_bootstrap_vector_counts_discards_per_component() -> None:
+    """D18 = A, R5.17-1: one resampling pass, a percentile interval per component.
+
+    On P9b's three windows with a supplied index matrix: component 0 is the sum of
+    target-minus-source window means; component 1 equals it except on draw 1, where it
+    is NaN. Draw 2 empties window u3 and raises BootstrapDiscard, which counts against
+    both components.
+    """
+    source, target = _labelled_bootstrap_fixture()
+
+    def statistic(
+        left: dict[str, tuple[list[str], np.ndarray]],
+        right: dict[str, tuple[list[str], np.ndarray]],
+    ) -> np.ndarray:
+        if "u3" not in left:
+            raise BootstrapDiscard("u3 was emptied")
+        value = float(sum(right[unit][1].mean() - left[unit][1].mean() for unit in left))
+        return np.array([value, np.nan if calls.append(0) or len(calls) == 2 else value])
+
+    calls: list[int] = []
+    index_matrix = {
+        "source": [[0, 1, 2], [2, 1, 0], [0, 0, 0], [1, 1, 1]],
+        "target": [[0, 1, 2], [2, 1, 0], [0, 0, 0], [1, 1, 1]],
+    }
+    results = hierarchical_bootstrap_vector(
+        source,
+        target,
+        statistic,
+        n_components=2,
+        rng=np.random.default_rng(3),
+        n_boot=4,
+        index_matrix=index_matrix,
+        min_train_windows=1,
+        discard_max=0.5,
+    )
+    # Hand values. Draw 0 keeps every label once. The window mean differences are
+    # u1 (2+4)/2 - (1+3)/2 = 1, u2 30 - 20 = 10 and u3 300 - 200 = 100, so 111. Draw 1 is
+    # the same multiset. Draw 3 keeps s2 and t2 only: u1 4 - 3 = 1, u3 200 - 100 = 100,
+    # and u2 holds neither label, so it is dropped: 101.
+    np.testing.assert_array_equal(results[0].values, [111.0, 111.0, 101.0])
+    np.testing.assert_array_equal(results[1].values, [111.0, 101.0])
+    assert (results[0].discarded, results[1].discarded) == (1, 2)
+    assert results[0].computed and results[1].computed
+    # The percentile interval at D7_CI = 0.90, by linear interpolation of the kept values.
+    assert results[0].lo == pytest.approx(101.0 + 0.1 * 10.0)
+    assert results[1].hi == pytest.approx(101.0 + 0.95 * 10.0)
+    # The scalar path on component 0 gives the same values and discards.
+    scalar = hierarchical_bootstrap(
+        source,
+        target,
+        lambda left, right: statistic(left, right)[0],
+        rng=np.random.default_rng(3),
+        n_boot=4,
+        index_matrix=index_matrix,
+        min_train_windows=1,
+        discard_max=0.5,
+    )
+    np.testing.assert_array_equal(scalar.values, results[0].values)
+    assert scalar.discarded == results[0].discarded
+    # A structural discard counts against every component. With min_train_windows=3,
+    # draw 2 (s1, t1) pairs u1 and u2 only and draw 3 (s2, t2) pairs u1 and u3 only, so
+    # both are discarded before the statistic runs. Draws 0 and 1 give 111; component 1
+    # is NaN on draw 1. Discards 2 and 3 of 4; 3/4 > 0.5 leaves component 1 not computed.
+    calls.clear()
+    structural = hierarchical_bootstrap_vector(
+        source,
+        target,
+        statistic,
+        n_components=2,
+        rng=np.random.default_rng(3),
+        n_boot=4,
+        index_matrix=index_matrix,
+        min_train_windows=3,
+        discard_max=0.5,
+    )
+    np.testing.assert_array_equal(structural[0].values, [111.0, 111.0])
+    np.testing.assert_array_equal(structural[1].values, [111.0])
+    assert (structural[0].discarded, structural[1].discarded) == (2, 3)
+    assert (structural[0].computed, structural[1].computed) == (True, False)
+    with pytest.raises(DataContractError, match="expected 3"):
+        hierarchical_bootstrap_vector(
+            source,
+            target,
+            lambda left, right: np.zeros(2),
+            n_components=3,
+            rng=np.random.default_rng(3),
+            n_boot=1,
+            index_matrix=index_matrix,
+            min_train_windows=1,
+        )

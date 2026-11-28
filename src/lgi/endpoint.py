@@ -778,7 +778,9 @@ def jackknife(
     Notes
     -----
     Design ref: phase 0d1 §4.4 and P9. The source and target factors are applied
-    separately as ``(n - 1) / n``.
+    separately as ``(n - 1) / n``. If the value or any required deletion is not finite,
+    the SE and both bounds are NaN: the interval is not computed, never narrowed to zero
+    (``max(0.0, nan)`` is 0.0; FR5-2c2 prototype review synthesis R-1).
     """
     source = list(source_clusters)
     target = list(target_clusters)
@@ -786,6 +788,11 @@ def jackknife(
     if missing or not source or not target:
         raise DataContractError(f"jackknife deletions are incomplete: {missing}")
     values = {str(key): float(item) for key, item in deletion_values.items()}
+    if not np.isfinite(float(value)) or not all(
+        np.isfinite(values[str(key)]) for key in source + target
+    ):
+        nan = float("nan")
+        return JackknifeResult(float(value), nan, nan, nan, values)
     source_mean = float(np.mean([values[key] for key in source]))
     target_mean = float(np.mean([values[key] for key in target]))
     variance = (
@@ -814,8 +821,14 @@ def _labelled_bootstrap(
     index_matrix: Mapping[str, Sequence[Sequence[int]]] | None,
     min_train_windows: int,
     discard_max: float,
-) -> BootstrapResult:
-    """Run replicate-labelled hierarchical resampling for one statistic."""
+    n_components: int | None = None,
+) -> BootstrapResult | tuple[BootstrapResult, ...]:
+    """Run replicate-labelled hierarchical resampling for one statistic or a vector.
+
+    With ``n_components`` the statistic returns that many values. A resample discarded
+    on §4.4's reasons counts against every component; a non-finite value counts against
+    its own component only (R5.17-1). Without it, the statistic is one scalar.
+    """
     source_windows = {
         str(window): {
             str(label): np.asarray(values, dtype=float) for label, values in labelled.items()
@@ -845,8 +858,9 @@ def _labelled_bootstrap(
             dict.fromkeys(label for window in target_windows.values() for label in window)
         ),
     }
-    kept: list[float] = []
-    discarded = 0
+    width = 1 if n_components is None else int(n_components)
+    kept: list[list[float]] = [[] for _ in range(width)]
+    discarded = np.zeros(width, dtype=int)
     for draw in range(n_boot):
         selected_positions: dict[str, np.ndarray] = {}
         for side, labels in labels_by_side.items():
@@ -889,14 +903,31 @@ def _labelled_bootstrap(
             discarded += 1
             continue
         try:
-            result = float(statistic(resampled["source"], resampled["target"]))
+            result = statistic(resampled["source"], resampled["target"])
         except BootstrapDiscard:
             discarded += 1
             continue
-        if not np.isfinite(result):
-            discarded += 1
-            continue
-        kept.append(result)
+        components = np.asarray(result, dtype=float).reshape(-1)
+        if components.shape != (width,):
+            raise DataContractError(
+                f"bootstrap statistic returned {components.size} values, expected {width}"
+            )
+        for component, value in enumerate(components):
+            if np.isfinite(value):
+                kept[component].append(float(value))
+            else:
+                discarded[component] += 1
+    results = tuple(
+        _percentile_result(kept[component], int(discarded[component]), n_boot, discard_max)
+        for component in range(width)
+    )
+    return results[0] if n_components is None else results
+
+
+def _percentile_result(
+    kept: Sequence[float], discarded: int, n_boot: int, discard_max: float
+) -> BootstrapResult:
+    """Return one statistic's percentile interval, or not computed past the discard cap."""
     values = np.asarray(kept, dtype=float)
     computed = bool(discarded / n_boot <= discard_max and values.size > 0)
     if not computed:
@@ -937,6 +968,75 @@ def _bootstrap_resample_status(
         segment=segment,
     )
     return paired, any(len(fold.train) < 3 for fold in scheme_folds)
+
+
+def _check_bootstrap_inputs(source: Mapping, target: Mapping, n_boot: int) -> None:
+    """Reject an empty, unlabelled or mixed hierarchical-bootstrap input."""
+    if n_boot <= 0 or not source or not target:
+        raise DataContractError("hierarchical_bootstrap needs positive n_boot and nonempty data")
+    source_is_labelled = all(isinstance(value, Mapping) for value in source.values())
+    target_is_labelled = all(isinstance(value, Mapping) for value in target.values())
+    if not source_is_labelled or not target_is_labelled:
+        raise DataContractError("hierarchical_bootstrap requires labelled windows")
+    if source_is_labelled != target_is_labelled:
+        raise DataContractError("source and target bootstrap windows must use the same format")
+
+
+def hierarchical_bootstrap_vector(
+    source: Mapping[str, Mapping[str, np.ndarray]],
+    target: Mapping[str, Mapping[str, np.ndarray]],
+    statistic: Callable[..., np.ndarray],
+    *,
+    n_components: int,
+    rng: np.random.Generator,
+    n_boot: int,
+    index_matrix: Mapping[str, Sequence[Sequence[int]]] | None = None,
+    min_train_windows: int = 3,
+    discard_max: float = BOOT_DISCARD_MAX,
+) -> tuple[BootstrapResult, ...]:
+    """Bootstrap several statistics from one resampling pass, one interval per component.
+
+    Parameters
+    ----------
+    source, target : mapping
+        Labelled windows, as for ``hierarchical_bootstrap``.
+    statistic : callable
+        Function receiving the two resampled mappings and returning ``n_components``
+        values. It raises ``BootstrapDiscard`` for a resample §4.4 discards.
+    n_components : int, keyword-only
+        Number of values the statistic returns.
+    rng, n_boot, index_matrix, min_train_windows, discard_max
+        As for ``hierarchical_bootstrap``.
+
+    Returns
+    -------
+    tuple of BootstrapResult
+        One percentile interval and discard count per component.
+
+    Raises
+    ------
+    DataContractError
+        If the inputs are invalid or the statistic returns the wrong number of values.
+
+    Notes
+    -----
+    Design ref: phase 0d1 §4.4 and R5.17-1 (D18 = A). A resample discarded on §4.4's
+    reasons counts against every component; a non-finite component against itself only.
+    """
+    if n_components < 1:
+        raise DataContractError("hierarchical_bootstrap_vector needs at least one component")
+    _check_bootstrap_inputs(source, target, n_boot)
+    return _labelled_bootstrap(  # type: ignore[return-value]
+        source,
+        target,
+        statistic,  # type: ignore[arg-type]
+        rng=rng,
+        n_boot=n_boot,
+        index_matrix=index_matrix,
+        min_train_windows=min_train_windows,
+        discard_max=discard_max,
+        n_components=n_components,
+    )
 
 
 def hierarchical_bootstrap(
@@ -985,14 +1085,7 @@ def hierarchical_bootstrap(
     Design ref: phase 0d1 §4.4 and P9b/P28/P28b. The function is deliberately pure with
     respect to randomness: it draws only from the supplied generator.
     """
-    if n_boot <= 0 or not source or not target:
-        raise DataContractError("hierarchical_bootstrap needs positive n_boot and nonempty data")
-    source_is_labelled = all(isinstance(value, Mapping) for value in source.values())
-    target_is_labelled = all(isinstance(value, Mapping) for value in target.values())
-    if not source_is_labelled or not target_is_labelled:
-        raise DataContractError("hierarchical_bootstrap requires labelled windows")
-    if source_is_labelled != target_is_labelled:
-        raise DataContractError("source and target bootstrap windows must use the same format")
+    _check_bootstrap_inputs(source, target, n_boot)
     return _labelled_bootstrap(
         source,  # type: ignore[arg-type]
         target,  # type: ignore[arg-type]

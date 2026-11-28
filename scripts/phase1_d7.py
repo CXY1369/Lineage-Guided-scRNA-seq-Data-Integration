@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import anndata
@@ -2244,6 +2245,194 @@ def _borrowing_check(
             }
         )
     return pd.DataFrame(rows)
+
+
+B_METHODS = ("B0", "B1", "B1g")
+
+
+@dataclass(frozen=True)
+class FoldTerms:
+    """One scored fold's held-out terms over a gene mask: z, the prediction and V."""
+
+    label: str
+    test_units: tuple[str, ...]
+    z: np.ndarray
+    prediction: np.ndarray
+    variance: np.ndarray
+
+
+def _fold_terms(
+    draw: SimulationResult,
+    design: Mapping[str, object],
+    segment: str,
+    scheme: str,
+    method: str,
+    sigma_source: np.ndarray,
+    sigma_target: np.ndarray,
+    estimation_mask: np.ndarray,
+    gene_mask: np.ndarray,
+    *,
+    fold_label: str | None = None,
+) -> list[FoldTerms]:
+    """Return each scored fold's held-out terms, fitted as ``powersim`` scores D7.
+
+    The fold loop, its skip rules and the method fits follow
+    ``powersim._score_method_terms`` line for line, so that the strata, the descriptives
+    and the silent share read the terms D7 scores. ``powersim`` itself is not changed
+    (D19 = B); a test keeps the two equal bit for bit, on the full data and after every
+    replicate deletion (FR5-2c2 design review synthesis R-7).
+    """
+    anchors = design["anchors"]
+    frame = anchors if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
+    frame = frame.copy()
+    frame["unit_id"] = frame["unit_id"].astype(str)
+    ids = frame["unit_id"].tolist()
+    if "group" not in frame:
+        raise DataContractError("fold terms need founder groups")
+    groups = frame["group"].astype(str).to_numpy()
+    mask = np.asarray(gene_mask, dtype=bool)
+    sigma_s = np.asarray(sigma_source, dtype=float)
+    sigma_t = np.asarray(sigma_target, dtype=float)
+    estimation = np.asarray(estimation_mask, dtype=bool)
+    if mask.shape != sigma_s.shape:
+        raise DataContractError("fold-term gene mask is not aligned with the genes")
+    scheme_folds = folds(scheme, frame, segment=segment)
+    if fold_label is not None:
+        scheme_folds = [fold for fold in scheme_folds if fold.label == fold_label]
+    terms: list[FoldTerms] = []
+    for fold in scheme_folds:
+        if scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"} and len(fold.train) < 3:
+            continue
+        if len(fold.train) < 2:
+            continue
+        x_train, z_train, x_test, z_test, train_counts, test_counts, single_target = _fold_arrays(
+            draw, design, fold, ids
+        )
+        groups_train = groups[[ids.index(unit) for unit in fold.train]]
+        groups_test = groups[[ids.index(unit) for unit in fold.test]]
+        if method == "B0":
+            prediction = predict_b0(x_test)
+            beta = np.ones(x_test.shape[1], dtype=float)
+        elif method == "B1":
+            fit = fit_b1(
+                x_train,
+                z_train,
+                estimation,
+                sigma_s,
+                sigma_t,
+                train_counts[:, 0],
+                train_counts[:, 1],
+            )
+            prediction = predict_b1(fit, x_test)
+            beta = np.exp(2.0 * fit.ell_star)
+        elif method == "B1g":
+            fit = fit_b1g(
+                x_train,
+                z_train,
+                groups_train,
+                estimation,
+                sigma_s,
+                sigma_t,
+                train_counts[:, 0],
+                train_counts[:, 1],
+            )
+            prediction = predict_b1g(fit, x_test, groups_test)
+            beta = np.exp(2.0 * fit.b1.ell_star)
+        else:
+            raise DataContractError(f"Unknown B-family method {method!r}")
+        variance = v_weights(
+            sigma_t[mask],
+            sigma_s[mask],
+            test_counts[:, 1, None],
+            test_counts[:, 0, None],
+            beta[mask],
+            single_target=single_target,
+        )
+        terms.append(
+            FoldTerms(
+                str(fold.label),
+                tuple(str(unit) for unit in fold.test),
+                np.asarray(z_test, dtype=float)[:, mask],
+                np.asarray(prediction, dtype=float)[:, mask],
+                np.asarray(variance, dtype=float),
+            )
+        )
+    return terms
+
+
+def _pooled_terms(
+    terms: Sequence[FoldTerms], columns: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pool z, the prediction and V over the folds, in powersim's (fold, window, gene) order."""
+    if not terms:
+        empty = np.empty(0, dtype=float)
+        return empty, empty, empty
+
+    def pick(values: np.ndarray) -> np.ndarray:
+        return (values if columns is None else values[:, columns]).reshape(-1)
+
+    return (
+        np.concatenate([pick(term.z) for term in terms]),
+        np.concatenate([pick(term.prediction) for term in terms]),
+        np.concatenate([pick(term.variance) for term in terms]),
+    )
+
+
+def _terms_r_tilde(
+    terms: Sequence[FoldTerms], r0_value: float, columns: np.ndarray | None = None
+) -> tuple[float, float, float]:
+    """Return R-tilde, sum D^2 and sum V over the pooled terms (NaN with no term)."""
+    if not np.isfinite(r0_value) or r0_value <= 0:
+        raise DataContractError("R0 must be positive and finite")
+    z, prediction, variance = _pooled_terms(terms, columns)
+    if z.size == 0:
+        return float("nan"), float("nan"), float("nan")
+    errors = z - prediction
+    raw = r_raw(errors, variance)
+    return float(raw / r0_value), float(np.sum(errors**2)), float(np.sum(variance))
+
+
+def _replicate_labels(config: dict[str, object]) -> tuple[list[str], list[str]]:
+    """Return the segment's sorted source and target replicate labels (§4.4's deletions)."""
+    design = config["design"]
+    return tuple(  # type: ignore[return-value]
+        sorted({str(label) for labels in design[f"{side}_replicates"] for label in labels})
+        for side in ("source", "target")
+    )
+
+
+def _loao_terms(
+    config: dict[str, object], segment: str, gene_mask: np.ndarray
+) -> dict[str, dict[str, list[FoldTerms]]]:
+    """Return the LOAO terms of B0, B1 and B1g on the full data and after each deletion.
+
+    Keys are ``"full"`` and each replicate label; a deletion refits every fold on the
+    segment's draw without that replicate (§4.4), as ``powersim`` does for D7.
+    """
+    source_labels, target_labels = _replicate_labels(config)
+    draws: dict[str, SimulationResult] = {"full": config["draw"]}
+    for side, labels in (("source", source_labels), ("target", target_labels)):
+        for label in labels:
+            if label in draws:
+                raise DataContractError(f"replicate label {label!r} is on both sides")
+            draws[label] = _delete_replicate(config["draw"], config["design"], side, label)
+    return {
+        key: {
+            method: _fold_terms(
+                draw,
+                config["design"],
+                segment,
+                "LOAO",
+                method,
+                config["sigma_source"],
+                config["sigma_target"],
+                config["estimation_mask"],
+                gene_mask,
+            )
+            for method in B_METHODS
+        }
+        for key, draw in draws.items()
+    }
 
 
 def _descriptive_rows(config: dict[str, object], segment: str) -> pd.DataFrame:
