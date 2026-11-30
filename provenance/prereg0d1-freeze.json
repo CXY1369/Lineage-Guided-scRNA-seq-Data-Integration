@@ -1,0 +1,112 @@
+{
+  "what": "Freeze record of the Phase 0d1 preregistration tables (data/derived/prereg0d1/). The data and the design documents are not tracked by git; this file ties them to the code.",
+  "written": "2026-11-30",
+  "tables_commit": "add93c748bfe809020f781e788e8939532ede63c",
+  "tables_commit_dirty": false,
+  "script": "scripts/prereg0d1.py (no arguments)",
+  "run_record": {
+    "path": "data/derived/runs/20261130T092404Z_prereg0d1.json",
+    "sha256": "75dcf22e130c340b0088ec39d40db48695822628ed8492cfdd18395e71fd88d7",
+    "started_utc": "2026-11-30T09:24:04Z",
+    "finished_utc": "2026-11-30T13:26:55Z"
+  },
+  "parameters": {
+    "N_BOOT": 2000,
+    "N_BOOT_SIM": 200,
+    "N_R0": 200,
+    "N_SIM": 1000,
+    "PREREG_SEED": 20261115,
+    "PREREG_WORKERS": 8,
+    "index_scheme": "np.random.default_rng([stream, segment, i, j, PREREG_SEED])",
+    "start_method": "spawn"
+  },
+  "python_version": "3.13.1",
+  "packages": {
+    "anndata": "0.13.4",
+    "numpy": "2.5.4",
+    "pandas": "3.1.1",
+    "scipy": "1.18.1"
+  },
+  "tables": {
+    "data/derived/prereg0d1/availability.tsv": "3bd0aaa3ba08c518699aacac300548f7078f88a0d8a50d6cd28187dfd73bc33a",
+    "data/derived/prereg0d1/bootstrap_null.tsv": "2342324683e5af4bcfd9f1d31832e564cfca56a4b0c6a7e469e79cf9aa841d16",
+    "data/derived/prereg0d1/design.tsv": "eacbe4c7b45d0553b5d12be88aa410827d1be14efb714b79b4079bbb34bfe4a3",
+    "data/derived/prereg0d1/e2prime_r0.tsv": "e0b70ce0d25866e239a4ade6b1afc2591d5b64e3c02d7974ac3e1f9520c12641",
+    "data/derived/prereg0d1/folds.tsv": "6c91bf5607cd88a7e1f94d212a7120c08c0cc7191a0adc02b363039c057d5005",
+    "data/derived/prereg0d1/margin_calibration.tsv": "f24569d44821292363068ef5b9eaaa625ea73f3f3aafbfeb2e746298843a5853",
+    "data/derived/prereg0d1/power.tsv": "1d8b60406edbb49143362b7f4e0478df6ca525537daa78a1e12e2a94997647f2",
+    "data/derived/prereg0d1/r0.tsv": "6fc0bdb22f4d2116ec2efd7b0542a857ab6bed0c0e41c13338ac0b1b78a375cd",
+    "data/derived/prereg0d1/summary0d1.tsv": "515bbb62fe62efdea4908f42b4d83aff84700b277d9bad79756cd48ff216c99b"
+  },
+  "script_inputs": {
+    "data/derived/census0c1/unitwin_cole_large.tsv": "e79e39f091bc64b1deca7805fecaa4c0465c54953178b35d43fd1c2da3b0728a",
+    "data/derived/census0c1/unitwin_tintori_cole.tsv": "4bdea91c211bb3b550b35dae0e7408e778e66b914a258dedbcc7fd366c4ccb1e",
+    "data/derived/expr0c2/anchor_sets.tsv": "a3e74ee6e105ad39476ea53fef0b62f0c71e0b50dec5974e906ecbab1c207901",
+    "data/derived/expr0c2/gene_groups.tsv": "782dd0c62fededef9fbc53252e18b42f02e859a1fc3fb1fa8058d0026948e37b",
+    "data/derived/expr0c2/noise_ceiling.tsv": "f7b13177aa0a4b37ca5ab59dbc32a7a5773e793a6273c5af94e3935fe5686ffd",
+    "data/derived/expr0c2/pseudobulk_cl_cole.tsv": "92616befd6dd7f3092c0bf0130a47ee20bfa19e07d893b35e34c2de95257c488",
+    "data/derived/expr0c2/pseudobulk_cl_large.tsv": "1cdc5e4aca32d2d8e7479ec632b6990a9355f740cac43ec33a7c798182620eba",
+    "data/derived/expr0c2/pseudobulk_tc_cole.tsv": "d54b41b8e7dfbae077f4e406e10aea1e11cc483bee1cefc726eba0bdd3febd43",
+    "data/derived/expr0c2/pseudobulk_tc_tintori.tsv": "654be8d9bd5fcafadcae367bd86228dad6c732e86e1c5e0e365790fe8ca0eef0",
+    "data/derived/expr0c2/replicates.tsv": "0e396c0389373e5690ccaf52510bb3c215dcb3e5fb05a019b43c43fb8b0aee05"
+  },
+  "frozen_inputs": {
+    "data/derived/census0c1/c4_sensitivity_cole_large.tsv": "9e39056deaa113c47e7172d3aaca1f5e2b465d1b7eab437ad2ded60b30afc7df",
+    "data/derived/census0c1/census0c1_cole_large.tsv": "eadad3b9a0c35cb09b920f0792cd4d39330361af7f94dc9150a8934f27661638",
+    "data/derived/census0c1/census0c1_tintori_cole.tsv": "35b4c8ab6ca86c15abccc8189b5bb67ce8dc6478a124099fa244827085419a58",
+    "data/derived/census0c1/large_eligibility_cole_large.tsv": "8cd147d510f9587fdc3f021a02d923a7c748a2dd977aba0de0fd0f634dcb1e3a",
+    "data/derived/census0c1/tintori_bracket.tsv": "cf9ce001509c10fc3fdb741374d4d206a62f34a305cb38250b9838a5f73064d0",
+    "data/derived/census0c1/unitwin_cole_large.tsv": "e79e39f091bc64b1deca7805fecaa4c0465c54953178b35d43fd1c2da3b0728a",
+    "data/derived/census0c1/unitwin_tintori_cole.tsv": "4bdea91c211bb3b550b35dae0e7408e778e66b914a258dedbcc7fd366c4ccb1e",
+    "data/derived/expr0c2/anchor_sets.tsv": "a3e74ee6e105ad39476ea53fef0b62f0c71e0b50dec5974e906ecbab1c207901",
+    "data/derived/expr0c2/bias_bound.tsv": "df447e6085a232bf8529a97ce0390fbeea5313777db8534ba990d4cb5adc18e3",
+    "data/derived/expr0c2/bias_bound_genes.tsv": "be8dd05b50f475f80779053b039389511b34624f586e0f9b44f0566e146c80d0",
+    "data/derived/expr0c2/decile_balance.tsv": "24dc9f621faa357a28c27d95eb59017221907ea9def8a3f31f825cac6f3cbf69",
+    "data/derived/expr0c2/gene_groups.tsv": "782dd0c62fededef9fbc53252e18b42f02e859a1fc3fb1fa8058d0026948e37b",
+    "data/derived/expr0c2/noise_ceiling.tsv": "f7b13177aa0a4b37ca5ab59dbc32a7a5773e793a6273c5af94e3935fe5686ffd",
+    "data/derived/expr0c2/noise_ceiling_summary.tsv": "931c453d6571aa70307b8f155932fcee9e1863ce84c9e4d06359977755c9fb7c",
+    "data/derived/expr0c2/noise_ceiling_windows.tsv": "d29d21762f3a8a91b63bbe097d24f7ad650d24a89e64e9939212d34eeebc855a",
+    "data/derived/expr0c2/pseudobulk_cl_cole.tsv": "92616befd6dd7f3092c0bf0130a47ee20bfa19e07d893b35e34c2de95257c488",
+    "data/derived/expr0c2/pseudobulk_cl_large.tsv": "1cdc5e4aca32d2d8e7479ec632b6990a9355f740cac43ec33a7c798182620eba",
+    "data/derived/expr0c2/pseudobulk_tc_cole.tsv": "d54b41b8e7dfbae077f4e406e10aea1e11cc483bee1cefc726eba0bdd3febd43",
+    "data/derived/expr0c2/pseudobulk_tc_tintori.tsv": "654be8d9bd5fcafadcae367bd86228dad6c732e86e1c5e0e365790fe8ca0eef0",
+    "data/derived/expr0c2/replicates.tsv": "0e396c0389373e5690ccaf52510bb3c215dcb3e5fb05a019b43c43fb8b0aee05",
+    "data/derived/expr0c2/summary0c2.tsv": "e9ba7f49a69180c4c61612d8fc77c5529777e8b79913bc9a07a7b0c06bb160b2",
+    "data/derived/expr0c2/v4_pairs.tsv": "0275ed13c4c3a0822855d110b3e95f0ad346efca30539db8983169bdf874a121",
+    "data/derived/expr0c2/v4_summary.tsv": "b4dbe8b7127784bd58a8276d45a102c708f6f1a9e093d533324dba1cac5990ec",
+    "data/derived/timing/cshaper_events.tsv": "9ad4e143924c5f8817d460d18b54183b9467e1c922712c065449192b47bd4a62",
+    "data/derived/timing/cshaper_excluded.tsv": "dfe5310d9085309a6f20ddb9690bd5aaac24e0ef93d4c43b765e1dece9ef9fd9",
+    "data/derived/timing/cshaper_fits.tsv": "87d5e6590fca739bfafdcc9169b2c1ad2bb46fe6c42b211b846583d7892a8396",
+    "data/derived/timing/cshaper_spread.tsv": "8ca77dea77641afe01ce4633393bcd20ec97228fde780503424b86b658f72f5a",
+    "data/derived/timing/intervals_cole.tsv": "8f599d7297591b667394b1ec03d324ef510999ce26395f3701bdb24c44533a4e",
+    "data/derived/timing/intervals_large_a.tsv": "e857ae48837b3af261ecee48eee6c1543893ed6ba981b961e8bc9453510441bf",
+    "data/derived/timing/intervals_large_b.tsv": "e4a4967a9a8e6fbe925472e8070e9c5e3b3ae9f7cad3ced60ac87655f173ba24",
+    "data/derived/timing/intervals_tintori.tsv": "9e57821656dc5057411d9e728a364afdc473d8626f9b390066087da505222189",
+    "data/derived/timing/large_time_band.tsv": "0788bcd18cbc1015a026e7a7ee13b70853f51d80ce1938a7b48a880ae0d46c88",
+    "data/derived/timing/stage_windows.tsv": "6ce383cb355f30c6aeea3bb034b0eaa832e30a020afd95e5fd4fe09c05c39a8c"
+  },
+  "spec": {
+    "path": "docs/plans/2026-11-15-phase0d1-task-spec-claude.md",
+    "revision": "r5.19",
+    "sha256": "a8ae82e8e651eb81fad36c3927e58dc5b2b42c7905e0530a4f63c485ecee765c",
+    "note": "r5.19 differs from r5.18, under which the tables were run, in disclosure wording only."
+  },
+  "previous_tables": {
+    "commit": "38b4251",
+    "run_record": "data/derived/runs/20261119T232457Z_prereg0d1.json",
+    "kept_in": "data/derived/prereg0d1-38b4251/",
+    "sha256": {
+      "availability.tsv": "3bd0aaa3ba08c518699aacac300548f7078f88a0d8a50d6cd28187dfd73bc33a",
+      "bootstrap_null.tsv": "fa78216f38169bdbd8de29fa51d89eee3af23498636e152dcdec19ed32d583af",
+      "design.tsv": "eacbe4c7b45d0553b5d12be88aa410827d1be14efb714b79b4079bbb34bfe4a3",
+      "e2prime_r0.tsv": "e0b70ce0d25866e239a4ade6b1afc2591d5b64e3c02d7974ac3e1f9520c12641",
+      "folds.tsv": "6c91bf5607cd88a7e1f94d212a7120c08c0cc7191a0adc02b363039c057d5005",
+      "margin_calibration.tsv": "f24569d44821292363068ef5b9eaaa625ea73f3f3aafbfeb2e746298843a5853",
+      "power.tsv": "554aa30afe26190d3035f2b45ebb12295f256767e58e11f4b1fd8d931be9b6b5",
+      "r0.tsv": "6fc0bdb22f4d2116ec2efd7b0542a857ab6bed0c0e41c13338ac0b1b78a375cd",
+      "summary0d1.tsv": "515bbb62fe62efdea4908f42b4d83aff84700b277d9bad79756cd48ff216c99b"
+    },
+    "relation": "7 tables byte-identical; bootstrap_null.tsv gains n_computed; power.tsv gains 3 columns and its 8 reported_group rows change (spec R5.18-4)."
+  },
+  "phase1_reads": "the tables above; scripts/phase1_d7.py had not been run on real data when this was written."
+}
