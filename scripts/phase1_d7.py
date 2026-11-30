@@ -40,9 +40,11 @@ from lgi.b1 import (
     predict_b1g,
 )
 from lgi.endpoint import (
+    D7_MARGIN,
     LAMBDA_24,
     N_BOOT,
     V9_MAX,
+    Z_CI,
     BootstrapDiscard,
     _bootstrap_resample_status,
     _clade_from_cells,
@@ -73,7 +75,109 @@ from lgi.powersim import (
     _run_dataset,
     _score_method,
 )
+from lgi.provenance import start_run
 from lgi.tables import write_tsv
+
+_INPUTS: dict[Path, None] = {}
+_OUTPUTS: list[Path] = []
+INDEX_SCHEME = "np.random.default_rng([stream, segment, i, j, PREREG_SEED])"
+
+
+def _register(path: Path) -> Path:
+    """Note one file the driver reads, once, in first-seen order, for the run record (§12)."""
+    _INPUTS.setdefault(Path(path).resolve(), None)
+    return path
+
+
+def _write(frame: pd.DataFrame, path: Path) -> None:
+    """Write one Phase 1 table and note it as an output of the run."""
+    write_tsv(frame, path)
+    _OUTPUTS.append(path)
+
+
+def _required_column(table: pd.DataFrame, name: str) -> str:
+    """Return ``name`` if ``gene_groups.tsv`` carries it; there is no substitute (§12)."""
+    if name not in table:
+        raise DataContractError(f"gene_groups.tsv lacks the column {name!r}")
+    return name
+
+
+def _held_status(record: Mapping[str, object]) -> tuple[str, str]:
+    """Return the status and reason of an R0-based value, from its D7 record.
+
+    No lattice point or no tested term: ``not_computed``. Out of range with a p*: the
+    value is computed and flagged ``out_of_range`` (§4.6, as the tier; D30 = A2). Else
+    ``computed``. A status never makes a value a conclusion; only the deciding row's
+    category does (§4.5).
+    """
+    if bool(record.get("no_p", False)):
+        return "not_computed", "no_lattice_point"
+    if not np.isfinite(float(record.get("r_tilde", np.nan))):
+        return "not_computed", str(record.get("reason") or "no_test_term")
+    if bool(record.get("out_of_range", False)):
+        return "out_of_range", "out_of_range"
+    return "computed", ""
+
+
+def _pair_status(
+    states: Mapping[str, tuple[str, str]], methods: tuple[str, str]
+) -> tuple[str, str]:
+    """Combine two methods' states into their contrast's status and reason."""
+    missing = [name for name in methods if states[name][0] == "not_computed"]
+    if missing:
+        return "not_computed", f"{missing[0]}:{states[missing[0]][1]}"
+    if any(states[name][0] == "out_of_range" for name in methods):
+        return "out_of_range", "out_of_range"
+    return "computed", ""
+
+
+_CONTRAST_METHODS = {"B0_minus_B1": ("B0", "B1"), "B1g_minus_B1": ("B1", "B1g")}
+
+
+def _require_status_parity(
+    d7_results: pd.DataFrame, bootstrap: pd.DataFrame, contrasts: pd.DataFrame
+) -> None:
+    """Raise if ``bootstrap.tsv`` or ``contrasts.tsv`` states a segment differently from D7.
+
+    Both tables score the full data again; their status and reason must be the ones the
+    ``d7_results`` rows of the same segment, method and scheme imply. The one state they
+    add is the bootstrap's own ``bootstrap_discards``, allowed only where D7 has a value.
+    """
+    states = {
+        (str(row["segment"]), str(row["method"]), str(row["scheme"])): _held_status(row)
+        for row in d7_results.to_dict("records")
+        if str(row["scheme"]) in {"LOAO", "LOCO"}
+    }
+    for row in bootstrap.to_dict("records"):
+        segment = str(row["segment"])
+        expected = states[(segment, "B1", "LOAO")]
+        found = (str(row["status"]), str(row["reason"]))
+        discards = found == ("not_computed", "bootstrap_discards")
+        if found != expected and not (discards and expected[0] != "not_computed"):
+            raise DataContractError(
+                f"bootstrap.tsv states {segment} as {found}, d7_results as {expected}"
+            )
+    for row in contrasts.to_dict("records"):
+        segment, scheme = str(row["segment"]), str(row["scheme"])
+        methods = _CONTRAST_METHODS[str(row["statistic"])]
+        expected = _pair_status(
+            {method: states[(segment, method, scheme)] for method in methods}, methods
+        )
+        found = (str(row["status"]), str(row["reason"]))
+        if found != expected:
+            raise DataContractError(
+                f"contrasts.tsv states {segment} {scheme} {row['statistic']} as {found}, "
+                f"d7_results as {expected}"
+            )
+
+
+def _require_disjoint_labels(config: Mapping[str, object]) -> None:
+    """Raise if one replicate label is on both sides: the jackknife could not tell them apart."""
+    design = config["design"]
+    source = {str(label) for labels in design.get("source_replicates", ()) for label in labels}
+    target = {str(label) for labels in design.get("target_replicates", ()) for label in labels}
+    if source & target:
+        raise DataContractError(f"replicate label {sorted(source & target)[0]!r} is on both sides")
 
 
 def _input(root: Path, name: str) -> Path:
@@ -86,7 +190,7 @@ def _input(root: Path, name: str) -> Path:
     )
     for path in candidates:
         if path.is_file():
-            return path
+            return _register(path)
     raise FileNotFoundError(f"Synthetic Phase 1 input is absent: {root / name}")
 
 
@@ -268,6 +372,8 @@ def _lobo_refit_draws(
     missing = next((path for path in required if not path.is_file()), None)
     if missing is not None:
         raise DataContractError(f"LOBO refit input is missing: {missing}")
+    for path in required:
+        _register(path)
 
     def read_observations(path: Path) -> pd.DataFrame:
         """Read and close one backed AnnData observation table."""
@@ -422,6 +528,8 @@ def _rebuild_lobo_eligibility(derived_dir: Path) -> pd.DataFrame:
     missing = next((path for path in required if not path.is_file()), None)
     if missing is not None:
         raise DataContractError(f"LOBO eligibility input is missing: {missing}")
+    for path in required:
+        _register(path)
     obs_cole = pd.read_csv(required[0], sep="\t", keep_default_na=False)
     obs_large = pd.read_csv(required[1], sep="\t", keep_default_na=False)
     obs_large["large_time"] = pd.to_numeric(obs_large["large_time"], errors="coerce")
@@ -593,13 +701,9 @@ def _observed_segment(root: Path, segment: str, anchor_set: str | None = None) -
         raise DataContractError(f"Frozen sigma is incomplete for {segment}")
     gene_index = groups.set_index("wbgene").reindex(genes)
     estimation_mask = gene_index[group_column].astype(str).eq("estimation").to_numpy()
-    expressed_column = (
-        f"expressed_{segment}" if f"expressed_{segment}" in gene_index else f"in_{segment}"
-    )
+    expressed_column = _required_column(gene_index, f"expressed_{segment}")
     evaluation_mask = (
-        gene_index.get("eval_reason", pd.Series("", index=gene_index.index))
-        .astype(str)
-        .str.contains("held_out")
+        gene_index[_required_column(gene_index, "eval_reason")].astype(str).str.contains("held_out")
         & _flag(gene_index[expressed_column])
     ).to_numpy()
     if not evaluation_mask.any():
@@ -814,11 +918,27 @@ def _bootstrap_summary(
         segment,
         schemes=("LOAO",),
     )
-    full_r0 = next(
-        float(record["r0"])
-        for record in full_records
-        if record["method"] == "B1" and record["scheme"] == "LOAO"
+    full_record = next(
+        record for record in full_records if record["method"] == "B1" and record["scheme"] == "LOAO"
     )
+    status, reason = _held_status(full_record)
+    if status == "not_computed":
+        return pd.DataFrame(
+            [
+                {
+                    "segment": segment,
+                    "statistic": "B1_LOAO_R_tilde",
+                    "lo": np.nan,
+                    "hi": np.nan,
+                    "discarded": 0,
+                    "n_boot": N_BOOT,
+                    "computed": False,
+                    "status": status,
+                    "reason": reason,
+                }
+            ]
+        )
+    full_r0 = float(full_record["r0"])
 
     def statistic(
         source_draw: dict[str, tuple[list[str], np.ndarray]],
@@ -880,7 +1000,9 @@ def _bootstrap_summary(
                 "hi": result.hi,
                 "discarded": result.discarded,
                 "n_boot": result.n_boot,
-                "computed": result.computed,
+                "computed": bool(result.computed),
+                "status": status if result.computed else "not_computed",
+                "reason": reason if result.computed else "bootstrap_discards",
             }
         ]
     )
@@ -972,6 +1094,18 @@ def _e2prime_phase1(
             clusters[dataset].append(name)
     jk = jackknife(value, deleted, clusters["tintori"], clusters["cole"])
     lo, hi = jk.lo / r0_value, jk.hi / r0_value
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        return {
+            "segment": "tc",
+            "r_e2prime": value,
+            "status": "not_computed",
+            "r0": r0_value,
+            "r_tilde": value / r0_value,
+            "jackknife_se": np.nan,
+            "jackknife_lo": np.nan,
+            "jackknife_hi": np.nan,
+            "category": "",
+        }
     return {
         "segment": "tc",
         "r_e2prime": value,
@@ -1487,6 +1621,19 @@ def _v6_rows(
     return rows
 
 
+def _v6_table(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
+    """Return v6.tsv's frame with its two boolean columns kept boolean.
+
+    A segment with no V6 gene writes one ``not_computable`` row that has no ``aligned``
+    or ``b_family_identical`` value. Beside another segment's computed rows that must
+    stay an empty cell of a boolean column, not turn the column into mixed objects.
+    """
+    table = pd.DataFrame(rows, columns=V6_COLUMNS)
+    for column in ("aligned", "b_family_identical"):
+        table[column] = table[column].astype("boolean")
+    return table
+
+
 def _score_segment(
     data_root: Path,
     config: dict[str, object],
@@ -1503,6 +1650,7 @@ def _score_segment(
     if "segment" in availability.columns:
         availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     schemes = ("LOAO", "LOCO", "LOBO", "stage") if segment == "cl" else ("LOAO", "LOCO", "stage")
+    _require_disjoint_labels(config)
     if lobo_refits is None:
         lobo_refits = _lobo_refit_draws(data_root, config) if segment == "cl" else {}
     if not lobo_refits:
@@ -1519,6 +1667,7 @@ def _score_segment(
             segment,
             schemes=schemes,
             with_jackknife=True,
+            jackknife_when_out_of_range=True,
         )
     records = _run_dataset(
         config["design"],
@@ -1531,6 +1680,7 @@ def _score_segment(
         segment,
         schemes=tuple(scheme for scheme in schemes if scheme != "LOBO"),
         with_jackknife=True,
+        jackknife_when_out_of_range=True,
     )
     all_coordinates = _fit_coordinates(
         config["draw"],
@@ -1572,6 +1722,28 @@ def _score_segment(
             and np.isfinite(float(record.get("sum_v", np.nan)))
         ]
         if not batch_rows:
+            # No batch has an R-tilde (for example no lattice point): the pooled row is
+            # still written, not computed, with the batches' own reason (§12).
+            held = [
+                record
+                for record in records
+                if record.get("scheme") == "LOBO"
+                and record.get("method") == method
+                and record.get("fold") not in (None, "pooled")
+            ]
+            if held:
+                pooled = dict(held[0])
+                pooled.update(
+                    {
+                        "fold": "pooled",
+                        "r_raw": np.nan,
+                        "r_tilde": np.nan,
+                        "sum_d2": np.nan,
+                        "sum_v": np.nan,
+                        "n_batches_not_computed": len(lobo_refits),
+                    }
+                )
+                records.append(pooled)
             continue
         sum_d2 = float(sum(float(record["sum_d2"]) for record in batch_rows))
         sum_v = float(sum(float(record["sum_v"]) for record in batch_rows))
@@ -1620,7 +1792,12 @@ def _phase1_contrasts(
     segment: str,
     index_table: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Compute the paired Phase 1 B-family contrasts and their intervals."""
+    """Compute the paired Phase 1 B-family contrasts and their intervals.
+
+    A contrast whose method has no R-tilde is written ``not_computed`` with the reason;
+    one whose method is out of range is computed and flagged (D30 = A2).
+    """
+    _require_disjoint_labels(config)
     if "segment" in availability.columns:
         availability = availability.loc[availability["segment"].astype(str).eq(segment)].copy()
     units = config["design"]["anchors"]["unit_id"].astype(str).tolist()
@@ -1667,8 +1844,42 @@ def _phase1_contrasts(
             for record in full_records
             if np.isfinite(float(record.get("r0", np.nan)))
         }
-        if set(point) != {"B0", "B1", "B1g"} or set(fixed_r0) != {"B0", "B1", "B1g"}:
-            raise DataContractError(f"Phase 1 contrast is unavailable for {segment}/{scheme}")
+        state = {str(record["method"]): _held_status(record) for record in full_records}
+        gene_count = int(np.asarray(config["evaluation_mask"], dtype=bool).sum())
+
+        b0_status, b0_reason = _pair_status(state, ("B0", "B1"))
+        b0_row = {
+            "segment": segment,
+            "scheme": scheme,
+            "statistic": "B0_minus_B1",
+            "estimate": point["B0"] - point["B1"] if b0_status != "not_computed" else np.nan,
+            "gene_count": gene_count,
+            "status": b0_status,
+            "reason": b0_reason,
+        }
+        pair_status, pair_reason = _pair_status(state, ("B1", "B1g"))
+        if pair_status == "not_computed":
+            rows.append(
+                {
+                    "segment": segment,
+                    "scheme": scheme,
+                    "statistic": "B1g_minus_B1",
+                    "estimate": np.nan,
+                    "jackknife_lo": np.nan,
+                    "jackknife_hi": np.nan,
+                    "jackknife_se": np.nan,
+                    "bootstrap_lo": np.nan,
+                    "bootstrap_hi": np.nan,
+                    "bootstrap_discarded": 0,
+                    "bootstrap_n": 0,
+                    "bootstrap_computed": False,
+                    "gene_count": gene_count,
+                    "status": pair_status,
+                    "reason": pair_reason,
+                }
+            )
+            rows.append(b0_row)
+            continue
 
         source_labels = sorted(
             {str(label) for labels in config["design"]["source_replicates"] for label in labels}
@@ -1779,18 +1990,12 @@ def _phase1_contrasts(
                 "bootstrap_discarded": bootstrap.discarded,
                 "bootstrap_n": bootstrap.n_boot,
                 "bootstrap_computed": bootstrap.computed,
-                "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
+                "gene_count": gene_count,
+                "status": pair_status,
+                "reason": pair_reason,
             }
         )
-        rows.append(
-            {
-                "segment": segment,
-                "scheme": scheme,
-                "statistic": "B0_minus_B1",
-                "estimate": point["B0"] - point["B1"],
-                "gene_count": int(np.asarray(config["evaluation_mask"], dtype=bool).sum()),
-            }
-        )
+        rows.append(b0_row)
     result = pd.DataFrame(rows)
     if "bootstrap_computed" in result:
         result["bootstrap_computed"] = result["bootstrap_computed"].astype("boolean")
@@ -2228,7 +2433,16 @@ def _borrowing_check(
                 "r0": r0_value if p_star is not None else np.nan,
                 "r_tilde": raw / r0_value if p_star is not None else np.nan,
                 "out_of_range": bool(out_of_range),
-                "reason": "" if p_star is not None else "no_lattice_point",
+                "status": (
+                    "not_computed"
+                    if p_star is None
+                    else "out_of_range"
+                    if out_of_range
+                    else "computed"
+                ),
+                "reason": (
+                    "no_lattice_point" if p_star is None else "out_of_range" if out_of_range else ""
+                ),
             }
         )
     return pd.DataFrame(rows)
@@ -2455,7 +2669,7 @@ def _decile_strata(
     A decile's pool is its expressed genes; those not primary are excluded (R5.17-1).
     """
     table = _segment_gene_table(config, groups)
-    column = f"expressed_{segment}" if f"expressed_{segment}" in table else f"in_{segment}"
+    column = _required_column(table, f"expressed_{segment}")
     expressed = _flag(table[column]).to_numpy(dtype=bool)
     primary = np.asarray(config["evaluation_mask"], dtype=bool)
     levels = np.asarray(config["draw"].source_means, dtype=float).mean(axis=0)
@@ -2675,10 +2889,10 @@ def _rtilde_strata(
     exclude those with no Tintori values (R5.15-3, R5.17-1).
     """
     table = _segment_gene_table(config, groups)
-    column = f"expressed_{segment}" if f"expressed_{segment}" in table else f"in_{segment}"
+    column = _required_column(table, f"expressed_{segment}")
     expressed = _flag(table[column]).to_numpy(dtype=bool)
     primary = np.asarray(config["evaluation_mask"], dtype=bool)
-    reason = table["eval_reason"].astype(str)
+    reason = table[_required_column(table, "eval_reason")].astype(str)
     negative = reason.str.contains("negative_control").to_numpy(dtype=bool) & expressed
     all_negative = int(groups["eval_reason"].astype(str).str.contains("negative_control").sum())
     late = primary & _flag(table["no_tc_primary_anchor"]).to_numpy(dtype=bool)
@@ -2705,18 +2919,27 @@ def _strata_rows(
     groups: pd.DataFrame,
     loao: Mapping[str, Mapping[str, list[FoldTerms]]],
     scored: np.ndarray,
-    r0_by_method: Mapping[str, float],
+    d7_by_method: Mapping[str, Mapping[str, object]],
 ) -> pd.DataFrame:
     """Compute §4.6's per-stratum R-tilde under LOAO, with the jackknife (descriptive).
 
     Each stratum's R-tilde is sum D^2 / sum V over its terms, divided by the segment's
     R0 for that method and scheme (R5.15-3), for B0, B1 and B1g (D20 = A).
+    ``d7_by_method`` is each method's LOAO D7 record: a method with no lattice point is
+    ``not_computed``; one out of range is computed and flagged (D30 = A2).
     """
     strata = _rtilde_strata(config, groups, segment)
     source_labels, target_labels = _replicate_labels(config)
     rows: list[dict[str, object]] = []
     for method in B_METHODS:
-        r0_value = float(r0_by_method.get(method, np.nan))
+        record = d7_by_method.get(method, {"no_p": True})
+        r0_value = float(record.get("r0", np.nan))
+        if bool(record.get("no_p", False)) or not np.isfinite(r0_value) or r0_value <= 0:
+            method_status, method_reason = "not_computed", "no_lattice_point"
+        elif bool(record.get("out_of_range", False)):
+            method_status, method_reason = "out_of_range", "out_of_range"
+        else:
+            method_status, method_reason = "computed", ""
         for name, (mask, excluded) in strata.items():
             row: dict[str, object] = {
                 "segment": segment,
@@ -2730,14 +2953,13 @@ def _strata_rows(
                 "jackknife_lo": np.nan,
                 "jackknife_hi": np.nan,
                 "jackknife_se": np.nan,
-                "status": "computed",
+                "status": method_status,
+                "reason": method_reason,
                 "label": "descriptive",
             }
             if not mask.any():
-                row["status"] = "empty"
-            elif not np.isfinite(r0_value) or r0_value <= 0:
-                row["status"] = "no_r0"
-            else:
+                row.update({"status": "empty", "reason": ""})
+            elif method_status != "not_computed":
                 columns = mask[scored]
                 value = _terms_r_tilde(loao["full"][method], r0_value, columns)[0]
                 deletions = {
@@ -2769,6 +2991,7 @@ def _sensitivity_tier_rows(
     """
     if config.get("anchor_set") != "with_sensitivity":
         raise DataContractError("the sensitivity tier needs the with_sensitivity windows")
+    _require_disjoint_labels(config)
     coordinates = _fit_coordinates(
         config["draw"],
         config["design"],
@@ -2823,7 +3046,7 @@ def _sensitivity_tier_rows(
             "jackknife_lo": jk.lo,
             "jackknife_hi": jk.hi,
             "jackknife_se": jk.se,
-            "status": "computed",
+            "status": "out_of_range" if out_of_range else "computed",
             "reason": "out_of_range" if out_of_range else "",
         }
     )
@@ -2871,8 +3094,117 @@ def _silent_share_rows(
     return pd.DataFrame(rows)
 
 
-def run(data_root: Path) -> Path:
-    """Run the complete synthetic-testable Phase 1 D7 and auxiliary path."""
+D7_ORDER = {"Plan A is sufficient": 0, "Insufficient evidence": 1, "Clearly insufficient": 2}
+
+
+def _d7_conclusion(d7_results: pd.DataFrame) -> pd.DataFrame:
+    """Return each segment's D7 category and the overall Phase 1 conclusion (§4.5).
+
+    The overall conclusion is the worse of the two segments, in the order sufficient <
+    insufficient evidence < clearly insufficient. A held segment makes the overall
+    conclusion held, whatever the other says: the author decides before anything is
+    reported as a conclusion.
+    """
+    deciding = d7_results.loc[d7_results["deciding"].astype(bool)]
+    rows: list[dict[str, object]] = []
+    for segment in ("cl", "tc"):
+        chosen = deciding.loc[deciding["segment"].astype(str).eq(segment)]
+        if len(chosen) != 1:
+            raise DataContractError(f"D7 needs exactly one deciding row for {segment}")
+        category_value = str(chosen.iloc[0]["category"])
+        if category_value != "held_for_author" and category_value not in D7_ORDER:
+            raise DataContractError(f"unknown D7 category for {segment}: {category_value!r}")
+        rows.append(
+            {
+                "segment": segment,
+                "category": category_value,
+                "reason": str(chosen.iloc[0]["reason"]),
+                "deciding_method": "B1",
+                "deciding_scheme": "LOAO",
+            }
+        )
+    held = [row for row in rows if row["category"] == "held_for_author"]
+    if held:
+        overall = "held_for_author"
+        reason = ";".join(f"{row['segment']}:{row['reason']}" for row in held)
+    else:
+        overall = str(max(rows, key=lambda row: D7_ORDER[str(row["category"])])["category"])
+        reason = ""
+    rows.append(
+        {
+            "segment": "overall",
+            "category": overall,
+            "reason": reason,
+            "deciding_method": "B1",
+            "deciding_scheme": "LOAO",
+        }
+    )
+    return pd.DataFrame(rows)
+
+
+def _phase3_row(d7_results: pd.DataFrame, contrasts: pd.DataFrame) -> dict[str, object]:
+    """Return ``phase3.tsv``'s row: the parametric method P, or a hold (§11).
+
+    Phase 3 is conditioned on cl's D7 category. If that category is held, or the cl LOAO
+    B1g-minus-B1 contrast is not computed or is out of range, nothing is chosen: the row
+    is ``held_for_author`` and ``phase3_choice`` is not called. No default counts as
+    passing.
+    """
+    deciding = d7_results.loc[
+        d7_results["deciding"].astype(bool) & d7_results["segment"].astype(str).eq("cl")
+    ]
+    if len(deciding) != 1:
+        raise DataContractError("Phase 3 needs exactly one deciding cl row")
+    cl_category = str(deciding.iloc[0]["category"])
+    cl_reason = str(deciding.iloc[0]["reason"])
+    primary_contrast = contrasts.loc[
+        (contrasts["segment"].astype(str).eq("cl"))
+        & (contrasts["scheme"].astype(str).eq("LOAO"))
+        & (contrasts["statistic"].astype(str).eq("B1g_minus_B1"))
+    ]
+    if len(primary_contrast) != 1:
+        raise DataContractError("Phase 3 needs one cl LOAO B1g-minus-B1 contrast")
+    primary_row = primary_contrast.iloc[0]
+    row: dict[str, object] = {
+        "primary": "",
+        "benchmark": "",
+        "z_m": np.nan,
+        "contrast_b1g_minus_b1": float(primary_row["estimate"]),
+        "cl_category": cl_category,
+        "cl_reason": cl_reason,
+        "status": "held_for_author",
+        "reason": cl_reason,
+    }
+    if cl_category == "held_for_author":
+        return row
+    contrast_status = str(primary_row["status"])
+    if contrast_status != "computed":
+        row["reason"] = f"contrast_{contrast_status}"
+        return row
+    choice = phase3_choice(
+        {
+            "lo": primary_row["bootstrap_lo"],
+            "hi": primary_row["bootstrap_hi"],
+            "jackknife_hi": primary_row["jackknife_hi"],
+            "bootstrap_computed": bool(primary_row["bootstrap_computed"]),
+        },
+        [],
+        [],
+    )
+    row.update(
+        {
+            "primary": choice.primary,
+            "benchmark": choice.benchmark or "",
+            "z_m": choice.z_m if choice.z_m is not None else np.nan,
+            "status": "computed",
+            "reason": "",
+        }
+    )
+    return row
+
+
+def _run_tables(data_root: Path) -> Path:
+    """Compute and write every Phase 1 table; ``run`` wraps this with the run record."""
     r0 = _read(data_root, "r0.tsv")
     availability = _read(data_root, "availability.tsv")
     groups = _read(data_root, "gene_groups.tsv")
@@ -2909,10 +3241,10 @@ def run(data_root: Path) -> Path:
             raise DataContractError(f"{segment} primary genes disagree with gene_groups.tsv")
     d7_results["gene_count"] = d7_results["segment"].map(lambda key: d7_counts[key][0])
     d7_results["genes_excluded"] = d7_results["segment"].map(lambda key: d7_counts[key][1])
-    write_tsv(d7_results, output_dir / "d7_results.tsv")
+    _write(d7_results, output_dir / "d7_results.tsv")
     if "cl" in configs:
         lobo = _rebuild_lobo_eligibility(data_root)
-        write_tsv(lobo, output_dir / "lobo_eligibility.tsv")
+        _write(lobo, output_dir / "lobo_eligibility.tsv")
     summaries: list[dict[str, object]] = []
     for (segment, method, scheme), group in d7_results.groupby(
         ["segment", "method", "scheme"], sort=True
@@ -2927,16 +3259,20 @@ def run(data_root: Path) -> Path:
                 "segment": segment,
                 "method": method,
                 "scheme": scheme,
-                "n_folds": len(group),
+                "n_rows": len(group),
                 "mean_r_tilde": float(values.mean()) if not values.empty else np.nan,
                 "n_no_p": int(group["no_p"].astype(bool).sum()),
+                "out_of_range": bool(group["out_of_range"].astype(bool).any()),
                 "category": str(group.iloc[0]["category"]),
+                "reason": str(group.iloc[0]["reason"]),
+                "deciding": bool(group.iloc[0]["deciding"]),
             }
         )
-    write_tsv(pd.DataFrame(summaries), output_dir / "d7_summary.tsv")
-    write_tsv(d7_results, output_dir / "phase1_summary.tsv")
+    _write(pd.DataFrame(summaries), output_dir / "d7_summary.tsv")
+    _write(_d7_conclusion(d7_results), output_dir / "d7_conclusion.tsv")
+    _write(d7_results, output_dir / "phase1_summary.tsv")
     index_tables = [_bootstrap_index_table(config, segment) for segment, config in configs.items()]
-    write_tsv(
+    _write(
         pd.concat(index_tables, ignore_index=True),
         output_dir / "bootstrap_index_matrix.tsv",
     )
@@ -2950,7 +3286,8 @@ def run(data_root: Path) -> Path:
         )
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
-    write_tsv(pd.concat(bootstrap_tables, ignore_index=True), output_dir / "bootstrap.tsv")
+    bootstrap = pd.concat(bootstrap_tables, ignore_index=True)
+    _write(bootstrap, output_dir / "bootstrap.tsv")
     scored = {segment: _scored_mask(config, groups, segment) for segment, config in configs.items()}
     loao = {
         segment: _loao_terms(config, segment, scored[segment])
@@ -2969,28 +3306,29 @@ def run(data_root: Path) -> Path:
             loao[segment],
             scored[segment],
             {
-                str(row["method"]): float(row["r0"])
+                str(row["method"]): row.to_dict()
                 for _, row in loao_r0.loc[loao_r0["segment"].astype(str).eq(segment)].iterrows()
             },
         )
         for segment, config in configs.items()
     ]
-    write_tsv(pd.concat(strata_tables, ignore_index=True), output_dir / "strata.tsv")
-    write_tsv(
+    _write(pd.concat(strata_tables, ignore_index=True), output_dir / "strata.tsv")
+    _write(
         _sensitivity_tier_rows(
             _observed_segment(data_root, "cl", anchor_set="with_sensitivity"), r0, groups
         ),
         output_dir / "sensitivity_tier.tsv",
     )
-    write_tsv(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
+    _write(pd.concat(descriptive_tables, ignore_index=True), output_dir / "descriptives.tsv")
     contrast_tables = [
         _phase1_contrasts(config, r0, decision_availability[segment], segment, index_table)
         for (segment, config), index_table in zip(configs.items(), index_tables, strict=True)
     ]
     contrasts = pd.concat(contrast_tables, ignore_index=True)
     contrasts["genes_excluded"] = contrasts["segment"].map(lambda key: d7_counts[key][1])
-    write_tsv(contrasts, output_dir / "contrasts.tsv")
-    write_tsv(
+    _require_status_parity(d7_results, bootstrap, contrasts)
+    _write(contrasts, output_dir / "contrasts.tsv")
+    _write(
         pd.concat(
             [
                 _silent_share_rows(config, segment, lobo_refits[segment])
@@ -3000,7 +3338,7 @@ def run(data_root: Path) -> Path:
         ),
         output_dir / "silent_share.tsv",
     )
-    write_tsv(_v9_phase1(configs, groups), output_dir / "v9.tsv")
+    _write(_v9_phase1(configs, groups), output_dir / "v9.tsv")
     late_output = _late_gene_rules(groups, configs["cl"], configs["tc"])
     mapped_genes = late_output.loc[~late_output["excluded"].astype(bool), "wbgene"].tolist()
     tintori_primary, _, _, _ = _tc_primary_pseudobulks(data_root, configs["tc"], mapped_genes)
@@ -3032,9 +3370,9 @@ def run(data_root: Path) -> Path:
         bracket_inputs,
         bracket_genes,
     )
-    write_tsv(late_output, output_dir / "late_gene_rules.tsv")
-    write_tsv(bracket_listing, output_dir / "bracket_rows.tsv")
-    write_tsv(
+    _write(late_output, output_dir / "late_gene_rules.tsv")
+    _write(bracket_listing, output_dir / "bracket_rows.tsv")
+    _write(
         _borrowing_check(groups, configs["tc"], configs["cl"], r0),
         output_dir / "borrowing_check.tsv",
     )
@@ -3084,42 +3422,47 @@ def run(data_root: Path) -> Path:
             ),
         }
         v6_rows.extend(_v6_rows(segment, config, predictions, axes_by_unit, groups))
-    write_tsv(pd.DataFrame(e2_rows), output_dir / "e2prime.tsv")
-    write_tsv(pd.DataFrame(hab_rows), output_dir / "h_ab.tsv")
-    write_tsv(pd.DataFrame(v6_rows, columns=V6_COLUMNS), output_dir / "v6.tsv")
-    primary_contrast = contrasts.loc[
-        (contrasts["segment"].astype(str).eq("cl"))
-        & (contrasts["scheme"].astype(str).eq("LOAO"))
-        & (contrasts["statistic"].astype(str).eq("B1g_minus_B1"))
-    ]
-    if len(primary_contrast) != 1:
-        raise DataContractError("Phase 3 needs one cl LOAO B1g-minus-B1 contrast")
-    primary_row = primary_contrast.iloc[0]
-    contrast = float(primary_row["estimate"])
-    choice = phase3_choice(
-        {
-            "lo": primary_row["bootstrap_lo"],
-            "hi": primary_row["bootstrap_hi"],
-            "jackknife_hi": primary_row["jackknife_hi"],
-            "bootstrap_computed": bool(primary_row["bootstrap_computed"]),
-        },
-        [],
-        [],
-    )
-    write_tsv(
-        pd.DataFrame(
-            [
-                {
-                    "primary": choice.primary,
-                    "benchmark": choice.benchmark or "",
-                    "z_m": choice.z_m if choice.z_m is not None else np.nan,
-                    "contrast_b1g_minus_b1": contrast,
-                }
-            ]
-        ),
-        output_dir / "phase3.tsv",
-    )
+    _write(pd.DataFrame(e2_rows), output_dir / "e2prime.tsv")
+    _write(pd.DataFrame(hab_rows), output_dir / "h_ab.tsv")
+    _write(_v6_table(v6_rows), output_dir / "v6.tsv")
+    _write(pd.DataFrame([_phase3_row(d7_results, contrasts)]), output_dir / "phase3.tsv")
     return output_dir / "phase1_summary.tsv"
+
+
+def run(data_root: Path) -> Path:
+    """Run the complete Phase 1 D7 and auxiliary path, and write its run record.
+
+    The output directory must be absent or empty: a Phase 1 run never writes beside the
+    tables of another. The record lists every file read, once, with its sha256, and
+    every table written (§12); it goes to ``<data_root>/runs``.
+    """
+    output_dir = data_root / "phase1"
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise DataContractError(f"Phase 1 output directory is not empty: {output_dir}")
+    _INPUTS.clear()
+    _OUTPUTS.clear()
+    record = start_run(
+        "phase1_d7",
+        {
+            "PREREG_SEED": PREREG_SEED,
+            "index_scheme": INDEX_SCHEME,
+            "N_BOOT": N_BOOT,
+            "Z_CI": Z_CI,
+            "D7_MARGIN": D7_MARGIN,
+            "data_root": str(data_root),
+        },
+    )
+    try:
+        summary = _run_tables(data_root)
+        for path in _INPUTS:
+            record.add_input(path)
+        for path in _OUTPUTS:
+            record.add_output(path)
+        record.finish(runs_dir=data_root / "runs")
+    finally:
+        _INPUTS.clear()
+        _OUTPUTS.clear()
+    return summary
 
 
 def main() -> int:

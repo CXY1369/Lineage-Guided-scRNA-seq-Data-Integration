@@ -322,7 +322,7 @@ def r_raw(D: np.ndarray, V: np.ndarray) -> float:
     Parameters
     ----------
     D, V : numpy.ndarray
-        Aligned error and variance terms. Non-finite pairs are treated as absent terms.
+        Aligned error and variance terms. Every supplied term is a tested term.
 
     Returns
     -------
@@ -332,7 +332,7 @@ def r_raw(D: np.ndarray, V: np.ndarray) -> float:
     Raises
     ------
     DataContractError
-        If tested terms exist but their variance sum is non-positive or non-finite.
+        If a tested term is non-finite, or the tested terms' variance sum is not positive.
 
     Notes
     -----
@@ -342,13 +342,14 @@ def r_raw(D: np.ndarray, V: np.ndarray) -> float:
     variances = np.asarray(V, dtype=float)
     if errors.shape != variances.shape:
         raise DataContractError("D and V have different shapes")
-    mask = np.isfinite(errors) & np.isfinite(variances)
-    if not mask.any():
+    if errors.size == 0:
         return float("nan")
-    total_variance = float(np.sum(variances[mask]))
+    if not (np.isfinite(errors).all() and np.isfinite(variances).all()):
+        raise DataContractError("a tested D or V term is non-finite")
+    total_variance = float(np.sum(variances))
     if not np.isfinite(total_variance) or total_variance <= 0:
         raise DataContractError("sum V is non-positive or non-finite for tested terms")
-    return float(np.sum(errors[mask] ** 2) / total_variance)
+    return float(np.sum(errors**2) / total_variance)
 
 
 def _column(table: pd.DataFrame, names: Sequence[str], default: float | None = None) -> str | None:

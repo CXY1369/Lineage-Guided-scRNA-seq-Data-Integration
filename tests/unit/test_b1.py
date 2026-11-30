@@ -413,3 +413,47 @@ def test_b1_accepts_single_replicate_windows_with_frozen_sigma() -> None:
     assert np.isfinite(fit.v[0]) and np.isfinite(fit.w[0])
     assert fit.q_s[0] == pytest.approx(0.25)
     assert fit.q_t[0] == pytest.approx(0.25)
+
+
+def test_b1_shrinks_location_and_log_scale_by_hand_with_positive_prior_variances() -> None:
+    """P2 (FR6.4): gamma* and ell* by hand when tau^2 > 0 and kappa^2 > 0.
+
+    Three windows, three estimation genes, one replicate per side and sigma = 0.1, so
+    q = 0.01 on both sides. Every quantity below is written from §3.2's formulas, not
+    taken from the library.
+    """
+    x = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, 4.0], [2.0, 4.0, 8.0]])
+    z = np.column_stack([x[:, 0] + 2.0, 2.0 * x[:, 1], 0.5 * x[:, 2] + 3.0])
+    eps, q, k = 0.05, 0.01, 3
+    fit = fit_b1(
+        x, z, np.ones(3, dtype=bool), np.full(3, 0.1), np.full(3, 0.1), np.ones(3), np.ones(3)
+    )
+
+    # Location: gamma_hat = m_T - m_S, v = (q_S + q_T) / K.
+    gamma_hat = np.array([2.0, 2.0, 1.0])
+    v = 2 * q / k
+    gamma_bar = 5.0 / 3.0
+    tau2 = np.var(gamma_hat, ddof=1) - v
+    assert tau2 > 0 and fit.tau2 == pytest.approx(tau2)
+    gamma_star = (tau2 * gamma_hat + v * gamma_bar) / (tau2 + v)
+    np.testing.assert_allclose(fit.gamma_star, gamma_star, rtol=1e-12)
+    assert not np.allclose(fit.gamma_star, gamma_hat)
+
+    # Log scale: s_S = (1, 2, 4), s_T = (1, 4, 2); every s^2 > q, so one side's term is
+    # (4 q (s^2 - q) + 2 q^2) / ((K - 1) * 4 s^2 (s + eps)^2).
+    s_s, s_t = np.array([1.0, 2.0, 4.0]), np.array([1.0, 4.0, 2.0])
+    ell_hat = np.log((s_t + eps) / (s_s + eps))
+
+    def term(s: np.ndarray) -> np.ndarray:
+        return (4 * q * (s**2 - q) + 2 * q**2) / ((k - 1) * 4 * s**2 * (s + eps) ** 2)
+
+    w = term(s_s) + term(s_t)
+    ell_bar = ell_hat.mean()
+    kappa2 = np.var(ell_hat, ddof=1) - w.mean()
+    assert kappa2 > 0 and fit.kappa2 == pytest.approx(kappa2)
+    ell_star = (kappa2 * ell_hat + w * ell_bar) / (kappa2 + w)
+    np.testing.assert_allclose(fit.ell_star, ell_star, rtol=1e-12)
+    # The shrinkage is real: genes 1 and 2, whose estimates differ from the prior mean
+    # (gene 0's is exactly the mean, 0), move toward it.
+    assert np.all(np.abs(fit.ell_star - ell_hat)[1:] > 1e-3)
+    assert np.all(np.abs(fit.ell_star[1:]) < np.abs(ell_hat[1:]))

@@ -3349,7 +3349,7 @@ def test_phase1_bootstrap_scores_four_paired_windows_after_one_drop(
     }
     monkeypatch.setattr(
         "scripts.phase1_d7._run_dataset",
-        lambda *args, **kwargs: [{"method": "B1", "scheme": "LOAO", "r0": 1.0}],
+        lambda *args, **kwargs: [{"method": "B1", "scheme": "LOAO", "r0": 1.0, "r_tilde": 1.0}],
     )
     monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
     index_table = pd.DataFrame(
@@ -3717,6 +3717,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         "strata.tsv",
         "sensitivity_tier.tsv",
         "silent_share.tsv",
+        "d7_conclusion.tsv",
     }
     assert expected == {path.name for path in phase1.glob("*.tsv")}
     schemas = {
@@ -3733,16 +3734,17 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "out_of_range",
                 "no_p",
                 "d2",
-                "category",
-                "reason",
-                "sufficient",
-                "clearly_insufficient",
-                "adverse_valid",
+                "sum_d2",
+                "sum_v",
                 "jackknife_lo",
                 "jackknife_hi",
                 "jackknife_se",
-                "sum_d2",
-                "sum_v",
+                "adverse_valid",
+                "deciding",
+                "sufficient",
+                "clearly_insufficient",
+                "category",
+                "reason",
                 "fold",
                 "n_batches_not_computed",
                 "d2_q99",
@@ -3752,7 +3754,18 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         ),
         "d7_summary.tsv": (
             21,
-            ["segment", "method", "scheme", "n_folds", "mean_r_tilde", "n_no_p", "category"],
+            [
+                "segment",
+                "method",
+                "scheme",
+                "n_rows",
+                "mean_r_tilde",
+                "n_no_p",
+                "out_of_range",
+                "category",
+                "reason",
+                "deciding",
+            ],
         ),
         "bootstrap_index_matrix.tsv": (
             4000,
@@ -3760,7 +3773,17 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
         ),
         "bootstrap.tsv": (
             2,
-            ["segment", "statistic", "lo", "hi", "discarded", "n_boot", "computed"],
+            [
+                "segment",
+                "statistic",
+                "lo",
+                "hi",
+                "discarded",
+                "n_boot",
+                "computed",
+                "status",
+                "reason",
+            ],
         ),
         "descriptives.tsv": (
             198,
@@ -3800,6 +3823,8 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "bootstrap_n",
                 "bootstrap_computed",
                 "gene_count",
+                "status",
+                "reason",
                 "genes_excluded",
             ],
         ),
@@ -3818,6 +3843,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "jackknife_hi",
                 "jackknife_se",
                 "status",
+                "reason",
                 "label",
             ],
         ),
@@ -3919,6 +3945,7 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "r0",
                 "r_tilde",
                 "out_of_range",
+                "status",
                 "reason",
             ],
         ),
@@ -3970,7 +3997,23 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "genes_excluded",
             ],
         ),
-        "phase3.tsv": (1, ["primary", "benchmark", "z_m", "contrast_b1g_minus_b1"]),
+        "phase3.tsv": (
+            1,
+            [
+                "primary",
+                "benchmark",
+                "z_m",
+                "contrast_b1g_minus_b1",
+                "cl_category",
+                "cl_reason",
+                "status",
+                "reason",
+            ],
+        ),
+        "d7_conclusion.tsv": (
+            3,
+            ["segment", "category", "reason", "deciding_method", "deciding_scheme"],
+        ),
         "phase1_summary.tsv": (
             27,
             [
@@ -3984,16 +4027,17 @@ def test_phase1_driver_completes_on_the_known_answer_root(tmp_path: Path) -> Non
                 "out_of_range",
                 "no_p",
                 "d2",
-                "category",
-                "reason",
-                "sufficient",
-                "clearly_insufficient",
-                "adverse_valid",
+                "sum_d2",
+                "sum_v",
                 "jackknife_lo",
                 "jackknife_hi",
                 "jackknife_se",
-                "sum_d2",
-                "sum_v",
+                "adverse_valid",
+                "deciding",
+                "sufficient",
+                "clearly_insufficient",
+                "category",
+                "reason",
                 "fold",
                 "n_batches_not_computed",
                 "d2_q99",
@@ -5167,7 +5211,12 @@ def test_strata_r_tilde_by_hand_with_each_methods_r0(monkeypatch: pytest.MonkeyP
     scored = config["evaluation_mask"] | np.array([False, False, False, True])
     r0_by_method = {"B0": 1.0, "B1": 2.0, "B1g": 4.0}
     rows = _strata_rows(
-        config, "cl", groups, _loao_terms(config, "cl", scored), scored, r0_by_method
+        config,
+        "cl",
+        groups,
+        _loao_terms(config, "cl", scored),
+        scored,
+        {method: {"r0": value} for method, value in r0_by_method.items()},
     )
     table = rows.set_index(["method", "stratum"])
     assert len(rows) == 3 * 13 and set(rows["label"]) == {"descriptive"}
@@ -5281,7 +5330,7 @@ def test_sensitivity_tier_flags_out_of_range_and_skips_no_lattice_point(
         lambda *args, **kwargs: ((1.0, 1.0, 1.0), 4.0, True, 9.0),
     )
     flagged = _sensitivity_tier_rows(tier, r0, groups).iloc[0]
-    assert flagged["status"] == "computed" and bool(flagged["out_of_range"])
+    assert flagged["status"] == "out_of_range" and bool(flagged["out_of_range"])
     assert flagged["reason"] == "out_of_range" and np.isfinite(flagged["r_tilde"])
     monkeypatch.setattr(
         "scripts.phase1_d7.r0_inverse",
@@ -5347,9 +5396,23 @@ def test_phase1_bootstrap_draw_count_reads_n_boot(
     config, _ = _descriptive_config()
     table = _bootstrap_index_table(config, "cl")
     assert len(table) == 7
-    # The B1 bootstrap builds its own 7-draw table and runs 7 draws.
     root = _phase1_fixture_root(tmp_path)
     monkeypatch.setattr("scripts.phase1_d7._score_method", lambda *args: 1.0)
+    # Given a 2,000-draw table, the bootstrap still runs N_BOOT = 7 draws: the count is
+    # neither a literal nor the table's length.
+    monkeypatch.setattr("scripts.phase1_d7.N_BOOT", 2000)
+    long_table = _bootstrap_index_table(_observed_segment(root, "cl"), "cl")
+    assert len(long_table) == 2000
+    monkeypatch.setattr("scripts.phase1_d7.N_BOOT", 7)
+    longer = _bootstrap_summary(
+        _observed_segment(root, "cl"),
+        pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
+        pd.read_csv(root / "prereg0d1/availability.tsv", sep="\t"),
+        "cl",
+        index_table=long_table,
+    ).iloc[0]
+    assert int(longer["n_boot"]) == 7
+    # Given no table, it builds its own 7-draw table and runs 7 draws.
     result = _bootstrap_summary(
         _observed_segment(root, "cl"),
         pd.read_csv(root / "prereg0d1/r0.tsv", sep="\t"),
@@ -5357,3 +5420,810 @@ def test_phase1_bootstrap_draw_count_reads_n_boot(
         "cl",
     ).iloc[0]
     assert int(result["n_boot"]) == 7
+
+
+def test_prereg_loader_returns_no_replicate_arrays_on_a_synthetic_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR6.2/F1, §14.4: ``_segment_inputs`` hands summaries only, never paired replicates.
+
+    Run on a synthetic tree, so the unit gate checks it without the real data. The keys
+    are listed in full: a key added later has to be added here on purpose.
+    """
+    from scripts import prereg0d1
+
+    root = _phase1_fixture_root(tmp_path)
+    monkeypatch.setattr(prereg0d1, "DERIVED_DIR", root)
+    for segment, anchor_set in (("cl", "candidate"), ("tc", "primary")):
+        inputs = prereg0d1._segment_inputs(segment, anchor_set=anchor_set)
+        assert set(inputs) == {
+            "design",
+            "mu",
+            "s2_source",
+            "s2_target",
+            "sigma_source",
+            "sigma_target",
+            "estimation_mask",
+            "evaluation_mask",
+            "genes",
+            "anchors",
+            "source_name",
+            "target_name",
+            "anchor_set",
+        }
+        windows, genes = len(inputs["anchors"]), len(inputs["genes"])
+        # One row per window: means and variances over replicates, not the replicates.
+        for key in ("mu", "s2_source", "s2_target"):
+            assert inputs[key].shape == (windows, genes)
+        assert max(inputs["design"]["n_source"]) > 1 and max(inputs["design"]["n_target"]) > 1
+
+
+def _parity_frames() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """D7 rows, a bootstrap row and contrast rows for one segment, all ordinary."""
+    d7 = pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "method": method,
+                "scheme": scheme,
+                "r_tilde": 1.0,
+                "no_p": False,
+                "out_of_range": False,
+                "reason": "",
+            }
+            for method in ("B0", "B1", "B1g")
+            for scheme in ("LOAO", "LOCO")
+        ]
+    )
+    bootstrap = pd.DataFrame([{"segment": "cl", "status": "computed", "reason": ""}])
+    contrasts = pd.DataFrame(
+        [
+            {
+                "segment": "cl",
+                "scheme": scheme,
+                "statistic": statistic,
+                "status": "computed",
+                "reason": "",
+            }
+            for scheme in ("LOAO", "LOCO")
+            for statistic in ("B1g_minus_B1", "B0_minus_B1")
+        ]
+    )
+    return d7, bootstrap, contrasts
+
+
+def test_status_parity_between_the_d7_records_and_the_rescored_tables() -> None:
+    """D34: bootstrap.tsv and contrasts.tsv may not state a segment differently from D7."""
+    from scripts.phase1_d7 import _require_status_parity
+
+    d7, bootstrap, contrasts = _parity_frames()
+    _require_status_parity(d7, bootstrap, contrasts)
+    # The bootstrap's own discards are a state D7 does not have; allowed beside a value.
+    discards = bootstrap.assign(status="not_computed", reason="bootstrap_discards")
+    _require_status_parity(d7, discards, contrasts)
+
+    # B1 LOAO out of range in D7: the bootstrap and every LOAO contrast must say so.
+    b1_loao = d7["method"].eq("B1") & d7["scheme"].eq("LOAO")
+    flagged = d7.copy()
+    flagged.loc[b1_loao, ["out_of_range", "reason"]] = [True, "out_of_range"]
+    with pytest.raises(DataContractError, match="bootstrap.tsv states cl"):
+        _require_status_parity(flagged, bootstrap, contrasts)
+    out_bootstrap = bootstrap.assign(status="out_of_range", reason="out_of_range")
+    with pytest.raises(DataContractError, match="contrasts.tsv states cl LOAO"):
+        _require_status_parity(flagged, out_bootstrap, contrasts)
+    out_contrasts = contrasts.copy()
+    out_contrasts.loc[out_contrasts["scheme"].eq("LOAO"), ["status", "reason"]] = [
+        "out_of_range",
+        "out_of_range",
+    ]
+    _require_status_parity(flagged, out_bootstrap, out_contrasts)
+
+    # B1g LOCO with no lattice point: only the LOCO B1g-minus-B1 contrast is not computed,
+    # with the method named; a discard is not an excuse where D7 has no value.
+    held = d7.copy()
+    held.loc[d7["method"].eq("B1g") & d7["scheme"].eq("LOCO"), ["no_p", "r_tilde"]] = [True, np.nan]
+    with pytest.raises(DataContractError, match="contrasts.tsv states cl LOCO B1g_minus_B1"):
+        _require_status_parity(held, bootstrap, contrasts)
+    held_contrasts = contrasts.copy()
+    held_contrasts.loc[
+        held_contrasts["scheme"].eq("LOCO") & held_contrasts["statistic"].eq("B1g_minus_B1"),
+        ["status", "reason"],
+    ] = ["not_computed", "B1g:no_lattice_point"]
+    _require_status_parity(held, bootstrap, held_contrasts)
+    # The status alone is not enough: the reason must name the same method and cause.
+    wrong_reason = held_contrasts.replace("B1g:no_lattice_point", "B1:no_lattice_point")
+    with pytest.raises(DataContractError, match="contrasts.tsv states cl LOCO B1g_minus_B1"):
+        _require_status_parity(held, bootstrap, wrong_reason)
+    no_value = d7.copy()
+    no_value.loc[b1_loao, ["no_p", "r_tilde"]] = [True, np.nan]
+    with pytest.raises(DataContractError, match="bootstrap.tsv states cl"):
+        _require_status_parity(no_value, discards, contrasts)
+
+
+def test_r_raw_raises_on_a_non_finite_tested_term() -> None:
+    """FR6.1(a)/F6, §4.3: a non-finite D or V among the tested terms is a contract breach."""
+    cases = (
+        ([1.0, 2.0], [1.0, np.nan]),
+        ([1.0, 2.0], [1.0, np.inf]),
+        ([1.0, np.nan], [1.0, 1.0]),
+        ([1.0], [np.nan]),
+    )
+    for errors, variances in cases:
+        with pytest.raises(DataContractError, match="non-finite"):
+            r_raw(np.array(errors), np.array(variances))
+    assert np.isnan(r_raw(np.array([]), np.array([])))
+
+
+# --- FR6.3: the held flow, the conclusion, the run record and the driver's guards -------
+
+_PHASE1_TABLES = {
+    "d7_results.tsv",
+    "d7_summary.tsv",
+    "d7_conclusion.tsv",
+    "bootstrap_index_matrix.tsv",
+    "bootstrap.tsv",
+    "descriptives.tsv",
+    "contrasts.tsv",
+    "v9.tsv",
+    "late_gene_rules.tsv",
+    "bracket_rows.tsv",
+    "borrowing_check.tsv",
+    "lobo_eligibility.tsv",
+    "e2prime.tsv",
+    "h_ab.tsv",
+    "v6.tsv",
+    "phase3.tsv",
+    "phase1_summary.tsv",
+    "strata.tsv",
+    "sensitivity_tier.tsv",
+    "silent_share.tsv",
+}
+
+
+def _held_fixture_root(root: Path, which: str) -> Path:
+    """Build the known-answer root with one segment's R0 rows rewritten to be held.
+
+    ``cl_out_of_range``: the cl candidate rows of B1 and B1g get a fitted log-scale mean
+    of 1.0 with SD 0.1, so the lower envelope is 0.8 and the root's cl coordinate 0 lies
+    below it while every lattice distance stays finite. ``tc_no_lattice_point``: the tc
+    rows of B1 and B1g get zero SDs and means shifted by 5, so every lattice distance is
+    infinite; cl and every B0 row are untouched, which puts held and ordinary rows in
+    the same tables.
+    """
+    from lgi.tables import write_tsv
+    from scripts import phase1_d7
+
+    root = _phase1_fixture_root(root)
+    path = phase1_d7._input(root, "r0.tsv")
+    table = pd.read_csv(path, sep="\t", keep_default_na=False)
+    parametric = table["method"].isin(["B1", "B1g"])
+    if which == "cl_out_of_range":
+        rows = parametric & table["segment"].eq("cl") & table["anchor_set"].eq("candidate")
+        table.loc[rows, "ell_hat_mean"] = 1.0
+        table.loc[rows, "ell_hat_sd"] = 0.1
+    elif which in {"tc_no_lattice_point", "cl_no_lattice_point"}:
+        rows = parametric & table["segment"].eq(which[:2])
+        if which.startswith("cl"):
+            rows &= table["anchor_set"].eq("candidate")
+        for axis in ("tau", "kappa", "ell"):
+            table.loc[rows, f"{axis}_hat_sd"] = 0.0
+            table.loc[rows, f"{axis}_hat_mean"] = (
+                pd.to_numeric(table.loc[rows, f"{axis}_hat_mean"]) + 5.0
+            )
+    else:
+        raise AssertionError(which)
+    assert rows.any()
+    write_tsv(table, path)
+    # The fixture must do its job before the driver is run on it.
+    segment, tier = ("cl", "candidate") if which.startswith("cl") else ("tc", "primary")
+    config = _observed_segment(root, segment)
+    from lgi.powersim import _fit_coordinates
+
+    h = _fit_coordinates(
+        config["draw"],
+        config["design"],
+        config["sigma_source"],
+        config["sigma_target"],
+        config["estimation_mask"],
+    )
+    p_star, _, out, _ = r0_inverse(table, "B1", segment, "LOAO", h, anchor_set=tier)
+    assert out and (p_star is not None) == (which == "cl_out_of_range")
+    return root
+
+
+def _read_phase1(directory: Path, name: str) -> pd.DataFrame:
+    """Read one Phase 1 table as text, so an empty cell and ``True`` stay what was written."""
+    return pd.read_csv(directory / name, sep="\t", keep_default_na=False, dtype=str)
+
+
+def test_phase1_holds_an_out_of_range_cl_segment_and_flags_its_values(tmp_path: Path) -> None:
+    """FR6.3/F2/D30 = A2: out of range is held; R0-based values are written, flagged."""
+    phase1 = run(_held_fixture_root(tmp_path, "cl_out_of_range")).parent
+    assert {path.name for path in phase1.glob("*.tsv")} == _PHASE1_TABLES
+    d7 = _read_phase1(phase1, "d7_results.tsv")
+    cl = d7.loc[d7["segment"].eq("cl")]
+    deciding = cl.loc[cl["deciding"].eq("true")]
+    assert len(deciding) == 1
+    row = deciding.iloc[0]
+    assert (row["method"], row["scheme"]) == ("B1", "LOAO")
+    assert (row["category"], row["reason"]) == ("held_for_author", "out_of_range")
+    # D30 = A2: the value and its jackknife exist and carry the flag.
+    assert row["r_tilde"] != "" and row["jackknife_lo"] != "" and row["out_of_range"] == "true"
+    assert row["sufficient"] == "false" and row["clearly_insufficient"] == "false"
+    others = cl.loc[cl["deciding"].eq("false")]
+    assert set(others["category"]) == {""}
+    parametric = others.loc[others["method"].isin(["B1", "B1g"]) & ~others["scheme"].eq("stage")]
+    assert set(parametric["reason"]) == {"out_of_range"}
+    assert set(cl.loc[cl["method"].eq("B0") & ~cl["scheme"].eq("stage"), "reason"]) == {""}
+    summary = _read_phase1(phase1, "d7_summary.tsv")
+    held = summary.loc[summary["deciding"].eq("true") & summary["segment"].eq("cl")].iloc[0]
+    assert (held["category"], held["reason"]) == ("held_for_author", "out_of_range")
+    assert set(summary.loc[summary["deciding"].eq("false"), "category"]) == {""}
+    # The summary carries the flag itself: a stage row's reason is no_test_term, and
+    # without the column nothing on it would say the segment was out of range.
+    flagged = summary["segment"].eq("cl") & summary["method"].isin(["B1", "B1g"])
+    assert set(summary.loc[flagged, "out_of_range"]) == {"true"}
+    assert set(summary.loc[~flagged, "out_of_range"]) == {"false"}
+    stage = summary.loc[flagged & summary["scheme"].eq("stage")]
+    assert len(stage) == 2 and set(stage["reason"]) == {"no_test_term"}
+
+    conclusion = _read_phase1(phase1, "d7_conclusion.tsv").set_index("segment")
+    assert conclusion.loc["cl", ["category", "reason"]].tolist() == [
+        "held_for_author",
+        "out_of_range",
+    ]
+    assert conclusion.loc["overall", ["category", "reason"]].tolist() == [
+        "held_for_author",
+        "cl:out_of_range",
+    ]
+    phase3 = _read_phase1(phase1, "phase3.tsv").iloc[0]
+    assert (phase3["status"], phase3["reason"], phase3["primary"]) == (
+        "held_for_author",
+        "out_of_range",
+        "",
+    )
+    assert phase3["cl_category"] == "held_for_author" and phase3["z_m"] == ""
+
+    bootstrap = _read_phase1(phase1, "bootstrap.tsv").set_index("segment")
+    assert bootstrap.loc["cl", ["status", "reason", "computed"]].tolist() == [
+        "out_of_range",
+        "out_of_range",
+        "true",
+    ]
+    assert bootstrap.loc["cl", "lo"] != ""
+    contrasts = _read_phase1(phase1, "contrasts.tsv")
+    cl_contrasts = contrasts.loc[contrasts["segment"].eq("cl")]
+    assert set(cl_contrasts["status"]) == {"out_of_range"} and set(cl_contrasts["estimate"]) != {""}
+    assert set(contrasts.loc[contrasts["segment"].eq("tc"), "status"]) == {"computed"}
+    strata = _read_phase1(phase1, "strata.tsv")
+    cl_strata = strata.loc[strata["segment"].eq("cl") & ~strata["status"].eq("empty")]
+    assert set(cl_strata.loc[cl_strata["method"].eq("B0"), "status"]) == {"computed"}
+    flagged = cl_strata.loc[cl_strata["method"].isin(["B1", "B1g"])]
+    assert set(flagged["status"]) == {"out_of_range"} and set(flagged["reason"]) == {"out_of_range"}
+    assert "" not in set(flagged["r_tilde"])
+    # R0-free tables are computed as on the ordinary root.
+    assert len(_read_phase1(phase1, "descriptives.tsv")) == 198
+    assert len(_read_phase1(phase1, "silent_share.tsv")) == 24
+    assert len(_read_phase1(phase1, "v9.tsv")) == 20
+
+
+def test_phase1_writes_every_table_when_tc_has_no_lattice_point(tmp_path: Path) -> None:
+    """FR6.3/F3: no p* is not computed and held; every table is written beside cl's values."""
+    phase1 = run(_held_fixture_root(tmp_path, "tc_no_lattice_point")).parent
+    assert {path.name for path in phase1.glob("*.tsv")} == _PHASE1_TABLES
+    d7 = _read_phase1(phase1, "d7_results.tsv")
+    tc = d7.loc[d7["segment"].eq("tc")]
+    row = tc.loc[tc["deciding"].eq("true")].iloc[0]
+    assert (row["category"], row["reason"]) == ("held_for_author", "no_lattice_point")
+    assert (row["r_tilde"], row["r0"], row["jackknife_lo"]) == ("", "", "")
+    assert row["no_p"] == "true" and row["adverse_valid"] == "false"
+    parametric = tc.loc[tc["method"].isin(["B1", "B1g"])]
+    assert set(parametric["reason"]) == {"no_lattice_point"} and set(parametric["r_tilde"]) == {""}
+    assert set(parametric.loc[parametric["deciding"].eq("false"), "category"]) == {""}
+    b0 = tc.loc[tc["method"].eq("B0")]
+    assert "" not in set(b0["r_tilde"]) and "" not in set(b0["jackknife_lo"])
+    cl_deciding = d7.loc[d7["segment"].eq("cl") & d7["deciding"].eq("true")].iloc[0]
+    assert cl_deciding["category"] == "Plan A is sufficient"
+
+    conclusion = _read_phase1(phase1, "d7_conclusion.tsv").set_index("segment")
+    assert conclusion.loc["tc", ["category", "reason"]].tolist() == [
+        "held_for_author",
+        "no_lattice_point",
+    ]
+    assert conclusion.loc["overall", ["category", "reason"]].tolist() == [
+        "held_for_author",
+        "tc:no_lattice_point",
+    ]
+    # Phase 3 is conditioned on cl, which is ordinary here.
+    phase3 = _read_phase1(phase1, "phase3.tsv").iloc[0]
+    assert (phase3["status"], phase3["primary"]) == ("computed", "B1")
+
+    bootstrap = _read_phase1(phase1, "bootstrap.tsv").set_index("segment")
+    assert bootstrap.loc["tc", ["lo", "hi", "computed", "status", "reason"]].tolist() == [
+        "",
+        "",
+        "false",
+        "not_computed",
+        "no_lattice_point",
+    ]
+    assert bootstrap.loc["cl", "status"] == "computed"
+    contrasts = _read_phase1(phase1, "contrasts.tsv")
+    tc_contrasts = contrasts.loc[contrasts["segment"].eq("tc")]
+    assert len(tc_contrasts) == 4 and set(tc_contrasts["status"]) == {"not_computed"}
+    assert set(tc_contrasts["reason"]) == {"B1:no_lattice_point"}
+    assert set(tc_contrasts["estimate"]) == {""}
+    paired = tc_contrasts.loc[tc_contrasts["statistic"].eq("B1g_minus_B1")]
+    assert set(paired["bootstrap_computed"]) == {"false"}
+    assert set(contrasts.loc[contrasts["segment"].eq("cl"), "status"]) == {"computed"}
+    strata = _read_phase1(phase1, "strata.tsv")
+    tc_strata = strata.loc[strata["segment"].eq("tc") & ~strata["status"].eq("empty")]
+    held = tc_strata.loc[tc_strata["method"].isin(["B1", "B1g"])]
+    assert set(held["status"]) == {"not_computed"} and set(held["reason"]) == {"no_lattice_point"}
+    assert set(held["r_tilde"]) == {""}
+    assert set(tc_strata.loc[tc_strata["method"].eq("B0"), "status"]) == {"computed"}
+    borrowing = _read_phase1(phase1, "borrowing_check.tsv")
+    assert set(borrowing["status"]) == {"not_computed"}
+    assert set(borrowing["reason"]) == {"no_lattice_point"}
+    assert len(_read_phase1(phase1, "descriptives.tsv")) == 198
+    assert (
+        _read_phase1(phase1, "e2prime.tsv").set_index("segment").loc["tc", "status"] == "computed"
+    )
+
+
+def test_phase1_run_record_intervals_and_deciding_rows_on_the_known_answer_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR6.3/F4/F5: B0 and B1g intervals, two deciding rows, the conclusion, the record."""
+    import hashlib
+    import json
+
+    from lgi.paths import RUNS_DIR
+    from lgi.powersim import _delete_replicate, _score_method
+    from scripts import phase1_d7
+    from scripts.phase1_d7 import INDEX_SCHEME
+
+    def real_phase1_records() -> list[str]:
+        """List Phase 1 records under the repository's own runs directory (P19's gate)."""
+        if not RUNS_DIR.is_dir():
+            return []
+        return sorted(path.name for path in RUNS_DIR.glob("*") if "phase1" in path.name.lower())
+
+    assert real_phase1_records() == []
+    root = _phase1_fixture_root(tmp_path)
+    # P25/M30: §7's decile levels come from cl's candidate windows, not the 28-window tier.
+    late_configs: list[tuple[object, int]] = []
+    real_late_rules = phase1_d7._late_gene_rules
+
+    def late_rules_spy(groups: object, cl_config: dict, tc_config: dict) -> object:
+        late_configs.append((cl_config["anchor_set"], len(cl_config["design"]["anchors"])))
+        return real_late_rules(groups, cl_config, tc_config)
+
+    monkeypatch.setattr(phase1_d7, "_late_gene_rules", late_rules_spy)
+    # D34: the run compares bootstrap.tsv and contrasts.tsv with the D7 records.
+    parity_calls: list[tuple[int, int, int]] = []
+    real_parity = phase1_d7._require_status_parity
+
+    def parity_spy(d7_results: pd.DataFrame, bootstrap: pd.DataFrame, contrasts: pd.DataFrame):
+        parity_calls.append((len(d7_results), len(bootstrap), len(contrasts)))
+        return real_parity(d7_results, bootstrap, contrasts)
+
+    monkeypatch.setattr(phase1_d7, "_require_status_parity", parity_spy)
+    phase1 = run(root).parent
+    assert len(parity_calls) == 1
+    assert parity_calls[0][1:] == (2, 8)
+    # On this root the tier has as many windows as the candidate set, so the anchor set
+    # the config was loaded with is what tells them apart.
+    candidate_windows = len(_observed_segment(root, "cl")["design"]["anchors"])
+    assert late_configs == [("candidate", candidate_windows)]
+    d7 = _read_phase1(phase1, "d7_results.tsv")
+    deciding = d7.loc[d7["deciding"].eq("true")]
+    assert sorted(
+        zip(deciding["segment"], deciding["method"], deciding["scheme"], strict=True)
+    ) == [
+        ("cl", "B1", "LOAO"),
+        ("tc", "B1", "LOAO"),
+    ]
+    assert set(d7.loc[d7["deciding"].eq("false"), "category"]) == {""}
+    summary = _read_phase1(phase1, "d7_summary.tsv")
+    assert set(summary.loc[summary["deciding"].eq("false"), "category"]) == {""}
+
+    # §4.4: every reported R-tilde but LOBO's has its jackknife. The B0 and B1g tc LOAO
+    # intervals equal the delete-1 formula on the scorer's deletions (a consistency check
+    # of the driver against the library; the formula's hand values are in test_powersim).
+    config = _observed_segment(root, "tc")
+    args = (config["sigma_source"], config["sigma_target"], config["estimation_mask"])
+    source = sorted({str(v) for row in config["design"]["source_replicates"] for v in row})
+    target = sorted({str(v) for row in config["design"]["target_replicates"] for v in row})
+    for method in ("B0", "B1g"):
+        row = d7.loc[d7["segment"].eq("tc") & d7["method"].eq(method) & d7["scheme"].eq("LOAO")]
+        r0_value = float(row["r0"].iloc[0])
+        full = _score_method(
+            config["draw"], config["design"], "tc", "LOAO", method, *args, r0_value
+        )
+        deleted = {
+            label: _score_method(
+                _delete_replicate(config["draw"], config["design"], side, label),
+                config["design"],
+                "tc",
+                "LOAO",
+                method,
+                *args,
+                r0_value,
+            )
+            for side, labels in (("source", source), ("target", target))
+            for label in labels
+        }
+        variance = sum(
+            (len(labels) - 1)
+            / len(labels)
+            * sum((deleted[key] - np.mean([deleted[k] for k in labels])) ** 2 for key in labels)
+            for labels in (source, target)
+        )
+        assert float(row["jackknife_se"].iloc[0]) == pytest.approx(variance**0.5)
+        assert float(row["jackknife_lo"].iloc[0]) == pytest.approx(full - 1.6448536 * variance**0.5)
+    non_lobo = d7.loc[~d7["scheme"].eq("LOBO") & ~d7["r_tilde"].eq("")]
+    assert "" not in set(non_lobo["jackknife_lo"])
+    assert set(d7.loc[d7["scheme"].eq("LOBO"), "jackknife_lo"]) == {""}
+
+    conclusion = _read_phase1(phase1, "d7_conclusion.tsv").set_index("segment")
+    assert conclusion["category"].to_dict() == {
+        "cl": "Plan A is sufficient",
+        "tc": "Insufficient evidence",
+        "overall": "Insufficient evidence",
+    }
+    assert set(conclusion["reason"]) == {""}
+
+    records = list((root / "runs").glob("*.json"))
+    assert len(records) == 1 and records[0].name.endswith("_phase1_d7.json")
+    record = json.loads(records[0].read_text())
+    assert record["script"] == "phase1_d7"
+    assert record["parameters"].get("index_scheme") == INDEX_SCHEME
+    assert (
+        record["parameters"]["PREREG_SEED"] == PREREG_SEED
+        and record["parameters"]["N_BOOT"] == 2000
+    )
+    inputs = [item["path"] for item in record["inputs"]]
+    assert len(inputs) == len(set(inputs))
+    names = {Path(path).name for path in inputs}
+    # Read through _input and through the direct LOBO reads alike.
+    assert {
+        "r0.tsv",
+        "availability.tsv",
+        "gene_groups.tsv",
+        "e2prime_r0.tsv",
+        "observations_cole.tsv",
+        "observations_large.tsv",
+        "sulston_cells.tsv",
+        "cshaper_spread.tsv",
+        "intervals_cole.tsv",
+        "intervals_large_a.tsv",
+        "intervals_tintori.tsv",
+        "large.h5ad",
+        "cole.h5ad",
+        "tintori.h5ad",
+    } <= names
+    for item in record["inputs"]:
+        assert item["sha256"] == hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest()
+    assert {Path(item["path"]).name for item in record["outputs"]} == _PHASE1_TABLES
+    assert real_phase1_records() == []
+
+
+def test_d7_conclusion_takes_the_worse_segment_and_a_hold_outranks_every_category() -> None:
+    """FR6.3/F5, §4.5: sufficient < insufficient evidence < clearly insufficient < held."""
+    from scripts.phase1_d7 import _d7_conclusion
+
+    def frame(cl: tuple[str, str], tc: tuple[str, str]) -> pd.DataFrame:
+        rows = [
+            {"segment": "cl", "method": "B1", "deciding": True, "category": cl[0], "reason": cl[1]},
+            {"segment": "tc", "method": "B1", "deciding": True, "category": tc[0], "reason": tc[1]},
+            {"segment": "cl", "method": "B0", "deciding": False, "category": "", "reason": ""},
+        ]
+        return pd.DataFrame(rows)
+
+    def overall(cl: tuple[str, str], tc: tuple[str, str]) -> tuple[str, str]:
+        row = _d7_conclusion(frame(cl, tc)).set_index("segment").loc["overall"]
+        return str(row["category"]), str(row["reason"])
+
+    sufficient, weak, clear = (
+        "Plan A is sufficient",
+        "Insufficient evidence",
+        "Clearly insufficient",
+    )
+    assert overall((sufficient, ""), (sufficient, "")) == (sufficient, "")
+    assert overall((sufficient, ""), (weak, "")) == (weak, "")
+    assert overall((clear, ""), (weak, "")) == (clear, "")
+    assert overall((clear, ""), ("held_for_author", "out_of_range")) == (
+        "held_for_author",
+        "tc:out_of_range",
+    )
+    assert overall(
+        ("held_for_author", "no_lattice_point"), ("held_for_author", "out_of_range")
+    ) == (
+        "held_for_author",
+        "cl:no_lattice_point;tc:out_of_range",
+    )
+    with pytest.raises(DataContractError, match="one deciding row"):
+        _d7_conclusion(frame((sufficient, ""), (weak, "")).iloc[[0, 2]])
+    with pytest.raises(DataContractError, match="unknown D7 category"):
+        _d7_conclusion(frame(("", ""), (weak, "")))
+
+
+def test_phase3_row_is_held_unless_cl_decides_and_its_contrast_is_computed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR6.3/F5, §11: no default counts as passing; a hold never calls ``phase3_choice``."""
+    from scripts import phase1_d7
+
+    calls: list[object] = []
+    real_choice = phase1_d7.phase3_choice
+
+    def spy(*args: object, **kwargs: object) -> object:
+        calls.append(args)
+        return real_choice(*args, **kwargs)
+
+    monkeypatch.setattr(phase1_d7, "phase3_choice", spy)
+
+    def d7(category_value: str, reason: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            [{"segment": "cl", "deciding": True, "category": category_value, "reason": reason}]
+        )
+
+    def contrasts(status: str) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "segment": "cl",
+                    "scheme": "LOAO",
+                    "statistic": "B1g_minus_B1",
+                    "estimate": -0.5 if status != "not_computed" else np.nan,
+                    "jackknife_hi": -0.1 if status != "not_computed" else np.nan,
+                    "bootstrap_lo": -0.9,
+                    "bootstrap_hi": -0.2,
+                    "bootstrap_computed": status != "not_computed",
+                    "status": status,
+                }
+            ]
+        )
+
+    held = phase1_d7._phase3_row(d7("held_for_author", "out_of_range"), contrasts("computed"))
+    assert (held["status"], held["reason"], held["primary"]) == (
+        "held_for_author",
+        "out_of_range",
+        "",
+    )
+    missing = phase1_d7._phase3_row(d7("Insufficient evidence", ""), contrasts("not_computed"))
+    assert (missing["status"], missing["reason"], missing["primary"]) == (
+        "held_for_author",
+        "contrast_not_computed",
+        "",
+    )
+    flagged = phase1_d7._phase3_row(d7("Insufficient evidence", ""), contrasts("out_of_range"))
+    assert (flagged["status"], flagged["reason"]) == ("held_for_author", "contrast_out_of_range")
+    assert calls == []
+    chosen = phase1_d7._phase3_row(d7("Insufficient evidence", ""), contrasts("computed"))
+    assert (chosen["status"], chosen["primary"], chosen["cl_category"]) == (
+        "computed",
+        "B1g",
+        "Insufficient evidence",
+    )
+    assert len(calls) == 1
+
+
+def test_phase1_refuses_a_non_empty_output_directory_before_any_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR6.3/T4: a Phase 1 run never writes beside another run's tables."""
+    from scripts import phase1_d7
+
+    root = _phase1_fixture_root(tmp_path)
+    (root / "phase1").mkdir()
+    (root / "phase1" / "d7_results.tsv").write_text("stale\n")
+    called: list[str] = []
+
+    def scored(*args: object, **kwargs: object) -> None:
+        called.append("scored")
+        raise AssertionError("the driver scored a segment before checking its output directory")
+
+    monkeypatch.setattr(phase1_d7, "_observed_segment", scored)
+    with pytest.raises(DataContractError, match="not empty"):
+        run(root)
+    assert called == [] and not (root / "runs").exists()
+
+
+@pytest.mark.parametrize("column", ["expressed_cl", "eval_reason"])
+def test_phase1_gene_group_columns_are_required_with_no_substitute(
+    tmp_path: Path, column: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR6.3/C1, §12: a missing gene_groups.tsv column raises; in_* is never read instead."""
+    from lgi.tables import write_tsv
+    from scripts import phase1_d7
+    from scripts.phase1_d7 import _decile_strata, _rtilde_strata
+
+    root = _phase1_fixture_root(tmp_path)
+    path = phase1_d7._input(root, "gene_groups.tsv")
+    full = pd.read_csv(path, sep="\t", keep_default_na=False)
+    assert {"in_cl", "expressed_cl", "eval_reason"} <= set(full.columns)
+    config = _observed_segment(root, "cl")
+    groups = full.drop(columns=[column])
+    if column == "expressed_cl":
+        with pytest.raises(DataContractError, match="expressed_cl"):
+            _decile_strata(config, groups, "cl")
+    # _rtilde_strata calls _decile_strata first; with that replaced, the raise must come
+    # from _rtilde_strata's own read of the column.
+    with monkeypatch.context() as patch:
+        patch.setattr(phase1_d7, "_decile_strata", lambda *args, **kwargs: {})
+        with pytest.raises(DataContractError, match=column):
+            _rtilde_strata(config, groups, "cl")
+    write_tsv(groups, path)
+    with pytest.raises(DataContractError, match=column):
+        _observed_segment(root, "cl")
+
+
+def test_phase1_rejects_a_replicate_label_on_both_sides(tmp_path: Path) -> None:
+    """FR6.3/F12: the jackknife's clusters must be distinguishable across the two sides."""
+    root = _phase1_fixture_root(tmp_path)
+    config = _observed_segment(root, "tc")
+    design = dict(config["design"])
+    clash = str(design["source_replicates"][0][0])
+    design["target_replicates"] = [[clash, *labels[1:]] for labels in design["target_replicates"]]
+    config = {**config, "design": design}
+    with pytest.raises(DataContractError, match="on both sides"):
+        _score_segment(root, config, pd.DataFrame(), pd.DataFrame(), "tc")
+    with pytest.raises(DataContractError, match="on both sides"):
+        _phase1_contrasts(config, pd.DataFrame(), pd.DataFrame(), "tc", pd.DataFrame())
+
+
+def test_e2prime_with_a_non_finite_jackknife_is_not_computed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FR6.3/F12: a non-finite interval is written as not computed, never categorized."""
+    from scripts import phase1_d7
+
+    root = _phase1_fixture_root(tmp_path)
+    config = _observed_segment(root, "tc")
+    nan = float("nan")
+    monkeypatch.setattr(
+        phase1_d7, "jackknife", lambda *args, **kwargs: SimpleNamespace(lo=nan, hi=nan, se=nan)
+    )
+    row = phase1_d7._e2prime_phase1(root, config, phase1_d7._read(root, "e2prime_r0.tsv"))
+    assert (row["status"], row["category"]) == ("not_computed", "")
+    assert np.isnan(row["jackknife_lo"]) and np.isfinite(row["r_tilde"])
+
+
+def test_r0_inverse_envelope_is_global_not_the_spread_at_the_nearest_point() -> None:
+    """P7c/M37 (FR6.4): out of range is judged on the lattice-wide envelope, not Σ at p*.
+
+    The four kappa = 1 grid rows have a wide tau SD (10), the kappa = 0 rows a narrow one
+    (0.1), and the kappa SD is tiny (0.001), so no lookup point with kappa >= 0.05 can be
+    nearest to h = (1.3, 0, 0): its kappa distance alone is (0.05 / 0.001)^2 = 2500. So
+    p* = (1, 0, 0) at d^2 = (0.3 / 0.1)^2 = 9. The global tau envelope is 1 + 2 * 10 = 21,
+    so h is in range; the spread at p* would give 1 + 2 * 0.1 = 1.2 < 1.3, out of range.
+    """
+    rows = [
+        {
+            "method": "B1",
+            "segment": "cl",
+            "scheme": "LOAO",
+            "anchor_set": "candidate",
+            "tau_sim": tau,
+            "kappa_sim": kappa,
+            "ell0": ell,
+            "r0": 2.0 + tau + kappa + ell,
+            "tau_hat_mean": tau,
+            "kappa_hat_mean": kappa,
+            "ell_hat_mean": ell,
+            "tau_hat_sd": 10.0 if kappa == 1.0 else 0.1,
+            "kappa_hat_sd": 0.001,
+            "ell_hat_sd": 0.1,
+        }
+        for tau in (0.0, 1.0)
+        for kappa in (0.0, 1.0)
+        for ell in (-1.0, 1.0)
+    ]
+    p_star, r0, out, d2 = r0_inverse(
+        pd.DataFrame(rows), "B1", "cl", "LOAO", (1.3, 0.0, 0.0), anchor_set="candidate"
+    )
+    assert p_star == (1.0, 0.0, 0.0)
+    assert r0 == pytest.approx(3.0) and d2 == pytest.approx(9.0)
+    assert not out
+
+
+def test_phase1_holds_phase3_and_writes_the_pooled_lobo_row_when_cl_has_no_lattice_point(
+    tmp_path: Path,
+) -> None:
+    """FR6.3/F3/F5: cl with no p* holds the conclusion and Phase 3; every LOBO row is written."""
+    phase1 = run(_held_fixture_root(tmp_path, "cl_no_lattice_point")).parent
+    assert {path.name for path in phase1.glob("*.tsv")} == _PHASE1_TABLES
+    d7 = _read_phase1(phase1, "d7_results.tsv")
+    cl = d7.loc[d7["segment"].eq("cl")]
+    row = cl.loc[cl["deciding"].eq("true")].iloc[0]
+    assert (row["category"], row["reason"], row["r_tilde"]) == (
+        "held_for_author",
+        "no_lattice_point",
+        "",
+    )
+    lobo = cl.loc[cl["scheme"].eq("LOBO") & cl["method"].isin(["B1", "B1g"])]
+    # Two batches and the pooled row for each method, none with an R-tilde.
+    assert sorted(lobo.loc[lobo["method"].eq("B1"), "fold"]) == ["b1", "b2", "pooled"]
+    assert set(lobo["r_tilde"]) == {""} and set(lobo["reason"]) == {"no_lattice_point"}
+    assert set(lobo.loc[lobo["fold"].eq("pooled"), "n_batches_not_computed"]) == {"2"}
+    b0_pooled = cl.loc[cl["scheme"].eq("LOBO") & cl["method"].eq("B0") & cl["fold"].eq("pooled")]
+    assert len(b0_pooled) == 1 and b0_pooled["r_tilde"].iloc[0] != ""
+    conclusion = _read_phase1(phase1, "d7_conclusion.tsv").set_index("segment")
+    assert conclusion.loc["overall", ["category", "reason"]].tolist() == [
+        "held_for_author",
+        "cl:no_lattice_point",
+    ]
+    phase3 = _read_phase1(phase1, "phase3.tsv").iloc[0]
+    assert (phase3["status"], phase3["reason"], phase3["primary"]) == (
+        "held_for_author",
+        "no_lattice_point",
+        "",
+    )
+    contrasts = _read_phase1(phase1, "contrasts.tsv")
+    assert set(contrasts.loc[contrasts["segment"].eq("cl"), "status"]) == {"not_computed"}
+    tier = _read_phase1(phase1, "sensitivity_tier.tsv").iloc[0]
+    # The tier reads its own rows of r0.tsv, which this root leaves untouched.
+    assert tier["status"] == "computed"
+
+
+def test_borrowing_check_flags_out_of_range_and_skips_no_lattice_point(monkeypatch) -> None:
+    """FR6.3/R3: §7's borrowing check carries the tc inverse's state, as the tier does."""
+    groups, tc_config, cl_config = _borrowing_fixture()
+    point = (0.0, 0.0, 0.0)
+    states = {
+        "computed": (point, 2.0, False, 0.0),
+        "out_of_range": (point, 2.0, True, 0.0),
+        "not_computed": (None, float("nan"), True, float("inf")),
+    }
+    tables = {}
+    for name, inverse in states.items():
+        monkeypatch.setattr("scripts.phase1_d7.r0_inverse", lambda *a, _i=inverse, **k: _i)
+        tables[name] = _borrowing_check(groups, tc_config, cl_config, pd.DataFrame())
+    assert set(tables["computed"]["status"]) == {"computed"}
+    assert set(tables["computed"]["reason"]) == {""}
+    flagged = tables["out_of_range"]
+    assert set(flagged["status"]) == {"out_of_range"} and set(flagged["reason"]) == {"out_of_range"}
+    # D30 = A2: the flagged values equal the ordinary ones; only the flag differs.
+    np.testing.assert_allclose(flagged["r_tilde"], tables["computed"]["r_tilde"])
+    missing = tables["not_computed"]
+    assert set(missing["status"]) == {"not_computed"}
+    assert set(missing["reason"]) == {"no_lattice_point"}
+    assert missing["r_tilde"].isna().all() and missing["r0"].isna().all()
+
+
+def test_v6_table_mixes_a_not_computable_segment_with_computed_rows(tmp_path: Path) -> None:
+    """FR6.5 dry-run finding: one segment without V6 rows beside one with them is writable.
+
+    At real size cl has V6 rows and tc may have none (or the reverse). The row of the
+    segment without any carries no ``aligned`` or ``b_family_identical`` value; the
+    table must keep both columns boolean, with an empty cell there.
+    """
+    from lgi.tables import write_tsv
+    from scripts.phase1_d7 import V6_COLUMNS, _v6_table
+
+    computed = {
+        "segment": "cl",
+        "method": "B1",
+        "group": "AB",
+        "gene": "g1",
+        "peak_axis": 1.0,
+        "target_peak_axis": 1.0,
+        "aligned": True,
+        "group_positions": "1.0|2.0|3.0",
+        "alignment": 1.0,
+        "b_family_identical": False,
+        "status": "computed",
+        "gene_count": 1,
+        "genes_excluded": 0,
+    }
+    absent = {"segment": "tc", "status": "not_computable", "gene_count": 0, "genes_excluded": 0}
+    # The plain frame is what the driver wrote before, and it cannot be written.
+    with pytest.raises(DataContractError, match="aligned"):
+        write_tsv(pd.DataFrame([computed, absent], columns=V6_COLUMNS), tmp_path / "plain.tsv")
+    write_tsv(_v6_table([computed, absent]), tmp_path / "v6.tsv")
+    table = pd.read_csv(tmp_path / "v6.tsv", sep="\t", keep_default_na=False, dtype=str)
+    assert table.columns.tolist() == V6_COLUMNS
+    assert table["aligned"].tolist() == ["true", ""]
+    assert table["b_family_identical"].tolist() == ["false", ""]
+    assert table["status"].tolist() == ["computed", "not_computable"]

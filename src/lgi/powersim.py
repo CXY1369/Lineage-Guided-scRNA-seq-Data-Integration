@@ -527,6 +527,7 @@ def _run_dataset(
     with_jackknife: bool = False,
     fold_label: str | None = None,
     coordinates: tuple[float, float, float] | None = None,
+    jackknife_when_out_of_range: bool = False,
 ) -> list[dict[str, Any]]:
     """Run one simulated dataset through every requested B-family fold scheme.
 
@@ -534,6 +535,13 @@ def _run_dataset(
     -----
     Design ref: phase 0d1 §§4.2–5.2. This private helper is the per-dataset runner used
     by ``run_scenario`` callers and by ``scripts/prereg0d1.py``; it never creates a RNG.
+
+    Every record has the same keys, whatever its outcome (FR6.1): no p* (§4.3), no tested
+    term, out of range, or ordinary. Only B1 under LOAO decides (§4.5): it alone carries
+    a category, and a held one is ``held_for_author`` with its ``reason``; every other row
+    has an empty category. The jackknife covers every method under every scheme but LOBO
+    (§4.4). Out of range it is computed only on request: the Phase 1 driver reports it,
+    flagged, and the simulation does not need it.
     """
     anchors = design.get("anchors")
     frame = anchors if isinstance(anchors, pd.DataFrame) else pd.DataFrame(anchors)
@@ -558,23 +566,33 @@ def _run_dataset(
                 lookup_coordinates,
                 anchor_set=anchor_set,
             )
+            deciding = method == "B1" and scheme == "LOAO"
+            is_lobo = scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"}
+            record: dict[str, Any] = {
+                "method": method,
+                "segment": segment,
+                "scheme": scheme,
+                "r_raw": np.nan,
+                "r_tilde": np.nan,
+                "r0": np.nan,
+                "p_star": p_star,
+                "out_of_range": bool(out_of_range),
+                "no_p": p_star is None,
+                "d2": d2,
+                "sum_d2": np.nan,
+                "sum_v": np.nan,
+                "jackknife_lo": np.nan,
+                "jackknife_hi": np.nan,
+                "jackknife_se": np.nan,
+                "adverse_valid": False,
+                "deciding": deciding,
+                "sufficient": False,
+                "clearly_insufficient": False,
+                "category": "held_for_author" if deciding else "",
+                "reason": "no_lattice_point",
+            }
             if p_star is None:
-                record: dict[str, Any] = {
-                    "method": method,
-                    "segment": segment,
-                    "scheme": scheme,
-                    "r_raw": np.nan,
-                    "r_tilde": np.nan,
-                    "r0": np.nan,
-                    "p_star": None,
-                    "out_of_range": True,
-                    "no_p": True,
-                    "d2": np.inf,
-                    "category": "held_for_author",
-                    "reason": "no_lattice_point",
-                    "sufficient": False,
-                    "clearly_insufficient": False,
-                }
+                record.update({"out_of_range": True, "d2": np.inf})
                 records.append(record)
                 continue
             r_tilde = _score_method(
@@ -590,45 +608,23 @@ def _run_dataset(
                 fold_label=fold_label,
                 unit_ids=unit_ids,
             )
+            record["r0"] = r0_value
             if not np.isfinite(r_tilde):
-                record = {
-                    "method": method,
-                    "segment": segment,
-                    "scheme": scheme,
-                    "r_raw": np.nan,
-                    "r_tilde": np.nan,
-                    "r0": r0_value,
-                    "p_star": p_star,
-                    "out_of_range": bool(out_of_range),
-                    "no_p": False,
-                    "d2": d2,
-                    "category": "held_for_author",
-                    "reason": "no_test_term",
-                    "sufficient": False,
-                    "clearly_insufficient": False,
-                    "adverse_valid": False,
-                }
+                record["reason"] = "no_test_term"
                 records.append(record)
                 continue
             cell = decision_cell(p_star, availability)
-            record = {
-                "method": method,
-                "segment": segment,
-                "scheme": scheme,
-                "r_raw": float(r_tilde * r0_value),
-                "r_tilde": r_tilde,
-                "r0": r0_value,
-                "p_star": p_star,
-                "out_of_range": bool(out_of_range),
-                "no_p": False,
-                "d2": d2,
-                "category": "Insufficient evidence",
-                "reason": "out_of_range" if out_of_range else "",
-                "sufficient": False,
-                "clearly_insufficient": False,
-                "adverse_valid": bool(cell.adverse_valid),
-            }
-            if scheme.lower().replace("_", "") in {"lobo", "batch", "batchout"}:
+            record.update(
+                {
+                    "r_raw": float(r_tilde * r0_value),
+                    "r_tilde": r_tilde,
+                    "adverse_valid": bool(cell.adverse_valid),
+                    "reason": "out_of_range" if out_of_range else "",
+                }
+            )
+            if deciding and not out_of_range:
+                record["category"] = "Insufficient evidence"
+            if is_lobo:
                 _, sum_d2, sum_v = _score_method_terms(
                     draw,
                     design,
@@ -643,7 +639,11 @@ def _run_dataset(
                     unit_ids=unit_ids,
                 )
                 record.update({"sum_d2": sum_d2, "sum_v": sum_v})
-            if with_jackknife and method == "B1" and scheme != "LOBO" and not out_of_range:
+            if (
+                with_jackknife
+                and scheme != "LOBO"
+                and (jackknife_when_out_of_range or not out_of_range)
+            ):
                 deletion_values: dict[str, float] = {}
                 source_labels = sorted(
                     {
@@ -663,56 +663,39 @@ def _run_dataset(
                         for value in row
                     }
                 )
-                for label in source_labels:
-                    deleted = _delete_replicate(draw, design, "source", label)
-                    deletion_values[label] = _score_method(
-                        deleted,
-                        design,
-                        segment,
-                        scheme,
-                        method,
-                        np.asarray(sigma_source, dtype=float),
-                        np.asarray(sigma_target, dtype=float),
-                        np.asarray(estimation_mask, dtype=bool),
-                        r0_value,
-                        fold_label=fold_label,
-                        unit_ids=unit_ids,
-                    )
-                for label in target_labels:
-                    deleted = _delete_replicate(draw, design, "target", label)
-                    deletion_values[label] = _score_method(
-                        deleted,
-                        design,
-                        segment,
-                        scheme,
-                        method,
-                        np.asarray(sigma_source, dtype=float),
-                        np.asarray(sigma_target, dtype=float),
-                        np.asarray(estimation_mask, dtype=bool),
-                        r0_value,
-                        fold_label=fold_label,
-                        unit_ids=unit_ids,
-                    )
+                for side, labels in (("source", source_labels), ("target", target_labels)):
+                    for label in labels:
+                        deleted = _delete_replicate(draw, design, side, label)
+                        deletion_values[label] = _score_method(
+                            deleted,
+                            design,
+                            segment,
+                            scheme,
+                            method,
+                            np.asarray(sigma_source, dtype=float),
+                            np.asarray(sigma_target, dtype=float),
+                            np.asarray(estimation_mask, dtype=bool),
+                            r0_value,
+                            fold_label=fold_label,
+                            unit_ids=unit_ids,
+                        )
                 result = jackknife(r_tilde, deletion_values, source_labels, target_labels)
                 record.update(
                     {
                         "jackknife_lo": result.lo,
                         "jackknife_hi": result.hi,
                         "jackknife_se": result.se,
-                        "category": category(
-                            result.lo,
-                            result.hi,
-                            cell.sufficient and not out_of_range,
-                        ),
                     }
                 )
-                if record["category"] == "Plan A is sufficient":
-                    record["sufficient"] = True
-                elif record["category"] == "Clearly insufficient" and cell.adverse_valid:
-                    record["clearly_insufficient"] = True
-                elif record["category"] == "Clearly insufficient":
-                    record["category"] = "held_for_author"
-                    record["reason"] = "adverse_valid_false"
+                if deciding and not out_of_range:
+                    record["category"] = category(result.lo, result.hi, cell.sufficient)
+                    if record["category"] == "Plan A is sufficient":
+                        record["sufficient"] = True
+                    elif record["category"] == "Clearly insufficient" and cell.adverse_valid:
+                        record["clearly_insufficient"] = True
+                    elif record["category"] == "Clearly insufficient":
+                        record["category"] = "held_for_author"
+                        record["reason"] = "adverse_valid_false"
             records.append(record)
     return records
 
@@ -780,6 +763,11 @@ def run_scenario(
     )
     insufficient = ~(sufficient | clearly)
     no_p = frame.get("no_p", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
+    held = (
+        frame.get("out_of_range", pd.Series(False, index=frame.index)).fillna(False).astype(bool)
+        | no_p
+    )
+    lower_held, upper_held = _cp_bounds(int(held.sum()), total)
     values = pd.to_numeric(
         frame.get("r_tilde", pd.Series(np.nan, index=frame.index)), errors="coerce"
     )
@@ -804,7 +792,10 @@ def run_scenario(
                 "p_clearly_insufficient": float(clearly.mean()),
                 "p_clearly_lower": lower_clearly,
                 "p_clearly_upper": upper_clearly,
-                "out_of_range_share": float(no_p.mean()),
+                "out_of_range_share": float(held.mean()),
+                "out_of_range_lower": lower_held,
+                "out_of_range_upper": upper_held,
+                "n_out_of_range": int(held.sum()),
                 "mean_r_tilde": float(valid_values.mean()) if not valid_values.empty else np.nan,
                 "se_r_tilde": float(valid_values.sem(ddof=0)) if len(valid_values) else np.nan,
                 "n_no_p": int(no_p.sum()),

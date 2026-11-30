@@ -99,6 +99,38 @@ def _worker_warmup() -> None:
     """Force one submitted task through an initialized worker process."""
 
 
+def _group_noise(
+    variance: np.ndarray, groups: Sequence[str], *, rng: np.random.Generator
+) -> np.ndarray:
+    """Draw the group-level scenario's shared effect (§5.2).
+
+    One standard-normal vector is drawn per founder group, in the order the groups first
+    appear, and each window scales its group's draw by its own sqrt(V-bar): the effect is
+    shared within a group and every window keeps its own variance (FR6.2/F8).
+    """
+    draws = {group: rng.normal(0.0, 1.0, size=variance.shape[1]) for group in dict.fromkeys(groups)}
+    return np.asarray(
+        [np.sqrt(variance[index]) * draws[group] for index, group in enumerate(groups)]
+    )
+
+
+def _bootstrap_null_table(rows: Sequence[Mapping[str, object]]) -> pd.DataFrame:
+    """Aggregate the bootstrap-null rows; coverage is over the computed datasets (T2)."""
+    return (
+        pd.DataFrame(rows)
+        .groupby(["segment", "statistic"], sort=True)
+        .agg(
+            n=("dataset_index", "size"),
+            n_computed=("computed", "sum"),
+            mean_lo=("mean_lo", "mean"),
+            mean_hi=("mean_hi", "mean"),
+            coverage=("coverage", "mean"),
+            discarded=("discarded", "sum"),
+        )
+        .reset_index()
+    )
+
+
 def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
     """Execute one importable worker task using only its own indexed generator."""
     component = str(task["component"])
@@ -145,10 +177,7 @@ def _dataset_worker(task: Mapping[str, object]) -> dict[str, object]:
         )
         if str(task.get("reported_kind")) == "group":
             groups = data["design"]["anchors"]["group"].astype(str).tolist()
-            group_noise = {
-                group: rng.normal(0.0, np.sqrt(variance[0])) for group in dict.fromkeys(groups)
-            }
-            xi = np.asarray([group_noise[group] for group in groups])
+            xi = _group_noise(variance, groups, rng=rng)
         else:
             xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
         eta = float(task["c"]) * xi
@@ -602,14 +631,6 @@ def _segment_inputs(segment: str, *, anchor_set: str) -> dict[str, object]:
     return {
         "design": design,
         "mu": np.asarray(source_means),
-        "source_arrays": [
-            source.loc[source["unit_id"].astype(str).eq(str(row.unit_id))][genes].to_numpy(float)
-            for row in anchor_rows.itertuples(index=False)
-        ],
-        "target_arrays": [
-            target.loc[target["unit_id"].astype(str).eq(str(row.unit_id))][genes].to_numpy(float)
-            for row in anchor_rows.itertuples(index=False)
-        ],
         "s2_source": np.asarray(source_variances),
         "s2_target": np.asarray(target_variances),
         "sigma_source": sigma_source,
@@ -1136,18 +1157,7 @@ def _parallel_bootstrap_null_component(
         },
     )
     rows = [row for result in results for row in result["bootstrap_rows"]]
-    return (
-        pd.DataFrame(rows)
-        .groupby(["segment", "statistic"], sort=True)
-        .agg(
-            n=("dataset_index", "size"),
-            mean_lo=("mean_lo", "mean"),
-            mean_hi=("mean_hi", "mean"),
-            coverage=("coverage", "mean"),
-            discarded=("discarded", "sum"),
-        )
-        .reset_index()
-    )
+    return _bootstrap_null_table(rows)
 
 
 def _parallel_e2prime_component(
@@ -1253,7 +1263,8 @@ def _fixed_bootstrap_values(
 
 
 def _bootstrap_probe(
-    data: dict[str, object],
+    data: Mapping[str, object],
+    draw: SimulationResult,
     table: pd.DataFrame,
     availability: pd.DataFrame,
     segment: str,
@@ -1261,23 +1272,19 @@ def _bootstrap_probe(
     rng: np.random.Generator,
     n_boot: int,
 ) -> object:
-    """Run the real hierarchical bootstrap refit path for timing."""
+    """Time the hierarchical bootstrap refit path on one simulated draw.
+
+    ``draw`` is a simulated dataset of the real design, as §15.2 requires; ``data``
+    supplies the design, the frozen sigma and the masks only. The probe never reads a
+    real replicate array, so it never fits the two datasets' observed values (§14.4).
+    """
     units = data["design"]["anchors"]["unit_id"].astype(str).tolist()
-    source = _labelled_windows(data["source_arrays"], data["design"]["source_replicates"], units)
-    target = _labelled_windows(data["target_arrays"], data["design"]["target_replicates"], units)
-    full_draw = SimulationResult(
-        list(data["source_arrays"]),
-        list(data["target_arrays"]),
-        np.asarray([array.mean(axis=0) for array in data["source_arrays"]]),
-        np.asarray([array.mean(axis=0) for array in data["target_arrays"]]),
-        np.asarray([array.mean(axis=0) for array in data["target_arrays"]]),
-        np.zeros(len(data["genes"])),
-        np.ones(len(data["genes"])),
-    )
+    source = _labelled_windows(draw.source_replicates, data["design"]["source_replicates"], units)
+    target = _labelled_windows(draw.target_replicates, data["design"]["target_replicates"], units)
     full_records = _run_component_dataset(
         "bootstrap_null",
         design=data["design"],
-        draw=full_draw,
+        draw=draw,
         sigma_source=data["sigma_source"],
         sigma_target=data["sigma_target"],
         estimation_mask=data["estimation_mask"],
@@ -1392,6 +1399,7 @@ def _time_component(
         elif stream == 6:
             _bootstrap_probe(
                 data,
+                draw,
                 table,
                 availability,
                 segment_name,
@@ -1954,7 +1962,6 @@ def _reported_records(
     """Generate one reported sensitivity curve at the null decision point."""
     records: list[dict[str, object]] = []
     groups = data["design"]["anchors"]["group"].astype(str).tolist()
-    unique_groups = list(dict.fromkeys(groups))
     variance = data["sigma_target"][None, :] ** 2 / np.asarray(data["design"]["n_target"])[:, None]
     variance += data["sigma_source"][None, :] ** 2 / np.asarray(data["design"]["n_source"])[:, None]
     for dataset_index in range(count):
@@ -1964,10 +1971,7 @@ def _reported_records(
         eta = np.zeros_like(data["mu"])
         if c != 0:
             if scenario.startswith("reported_group"):
-                group_noise = {
-                    group: rng.normal(0.0, np.sqrt(variance[0])) for group in unique_groups
-                }
-                xi = np.asarray([group_noise[group] for group in groups])
+                xi = _group_noise(variance, groups, rng=rng)
             else:
                 xi = rng.normal(0.0, np.sqrt(variance), size=data["mu"].shape)
             eta = c * xi
@@ -2132,18 +2136,7 @@ def _bootstrap_null_component(
                     "computed": result.computed,
                 }
             )
-    frame = pd.DataFrame(rows)
-    return (
-        frame.groupby(["segment", "statistic"], sort=True)
-        .agg(
-            n=("dataset_index", "size"),
-            mean_lo=("mean_lo", "mean"),
-            mean_hi=("mean_hi", "mean"),
-            coverage=("coverage", "mean"),
-            discarded=("discarded", "sum"),
-        )
-        .reset_index()
-    )
+    return _bootstrap_null_table(rows)
 
 
 def _full_run_components(

@@ -66,6 +66,9 @@ def test_fr2_1_segment_inputs_require_matching_anchor_sets() -> None:
     """FR2-1: the simulation inputs use candidate/primary windows and matching sigma."""
     cl = _segment_inputs("cl", anchor_set="candidate")
     tc = _segment_inputs("tc", anchor_set="primary")
+    # FR6.2/F1, §14.4: the loader hands no paired real replicate arrays to any caller.
+    for inputs in (cl, tc):
+        assert "source_arrays" not in inputs and "target_arrays" not in inputs
     cl_anchors = cl["anchors"]
     tc_anchors = tc["anchors"]
     assert len(cl_anchors) == 11
@@ -380,8 +383,12 @@ def test_p29_reproduces_the_frozen_lobo_chain_sort_order() -> None:
 
 @pytest.mark.data
 def test_p13b_lobo_step6_without_batch_exclusion_reproduces_large_pseudobulks() -> None:
-    """P13b: no-exclusion LOBO step 6 reproduces all 11 frozen Large windows."""
-    config = _segment_inputs("cl", anchor_set="candidate")
+    """P13b: no-exclusion LOBO step 6 reproduces all 11 frozen Large windows.
+
+    The config is the driver's own (``_observed_segment``), as in Phase 1: the
+    preregistration loader no longer hands out replicate arrays (FR6.2/F1).
+    """
+    config = _observed_segment(DERIVED_DIR, "cl")
     refits = _lobo_refit_draws(DERIVED_DIR, config, exclude_batches=())
     frozen = pd.read_csv(
         DERIVED_DIR / "expr0c2" / "pseudobulk_cl_large.tsv",

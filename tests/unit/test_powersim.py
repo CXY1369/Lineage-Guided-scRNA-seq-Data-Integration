@@ -345,6 +345,30 @@ def test_stream_five_and_six_component_tasks_use_table_indices(
     assert captured["bootstrap_null"] == [(0, 0), (1, 0)]
 
 
+class _NoRealArrays(dict):
+    """A data mapping that fails the test if the probe reads a real replicate array."""
+
+    def __getitem__(self, key: str) -> object:
+        if key in {"source_arrays", "target_arrays"}:
+            raise AssertionError(f"the timing probe read data[{key!r}] (FR6.2/F1, §14.4)")
+        return super().__getitem__(key)
+
+
+def _probe_draw(source: list[np.ndarray], target: list[np.ndarray]) -> SimulationResult:
+    """Build the simulated draw a probe test hands to ``_bootstrap_probe``."""
+    target_means = np.asarray([array.mean(axis=0) for array in target])
+    width = source[0].shape[1]
+    return SimulationResult(
+        list(source),
+        list(target),
+        np.asarray([array.mean(axis=0) for array in source]),
+        target_means,
+        target_means,
+        np.zeros(width),
+        np.ones(width),
+    )
+
+
 def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.MonkeyPatch) -> None:
     """Check P9b (iii)/M71 that the probe fixes full-data R0 without inversion."""
     data = {
@@ -360,13 +384,13 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
             "n_source": [2, 2, 2, 2],
             "n_target": [2, 2, 2, 2],
         },
-        "source_arrays": [np.array([[1.0], [2.0]])] * 4,
-        "target_arrays": [np.array([[2.0], [3.0]])] * 4,
         "sigma_source": np.ones(1),
         "sigma_target": np.ones(1),
         "estimation_mask": np.ones(1, dtype=bool),
         "genes": ["g1"],
     }
+    data = _NoRealArrays(data, source_arrays=object(), target_arrays=object())
+    draw = _probe_draw([np.array([[1.0], [2.0]])] * 4, [np.array([[2.0], [3.0]])] * 4)
     seen: dict[str, object] = {}
     inverse_calls = 0
 
@@ -410,6 +434,7 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
     )
     result = _bootstrap_probe(
         data,
+        draw,
         pd.DataFrame(),
         availability,
         "cl",
@@ -417,6 +442,10 @@ def test_bootstrap_probe_keeps_labels_and_full_data_r0(monkeypatch: pytest.Monke
         n_boot=1,
     )
     assert result.computed
+    # FR6.2/F1: the windows the bootstrap resamples are the simulated draw's rows.
+    assert seen["source"]["u1"]["s1"] is not None
+    np.testing.assert_array_equal(seen["source"]["u1"]["s2"], np.array([[2.0]]))
+    np.testing.assert_array_equal(seen["target"]["u1"]["t1"], np.array([[2.0]]))
     assert isinstance(seen["source"]["u1"], dict)
     assert inverse_calls == 2
 
@@ -1373,8 +1402,10 @@ def test_run_dataset_holds_an_out_of_range_sufficient_cell() -> None:
         )
     finally:
         monkeypatch.undo()
-    assert "jackknife_hi" not in records[0]
-    assert records[0]["category"] == "Insufficient evidence"
+    assert np.isnan(records[0]["jackknife_hi"])
+    assert records[0]["category"] == "held_for_author"
+    assert records[0]["reason"] == "out_of_range"
+    assert not records[0]["sufficient"]
 
 
 def test_runner_is_deterministic_with_fresh_generators() -> None:
@@ -1865,15 +1896,18 @@ def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
     ]
     data = {
         "design": design,
-        "source_arrays": [np.ones((2, 1)) * value for value in (1.0, 2.0, 3.0)],
-        "target_arrays": [np.ones((2, 1)) * value for value in (2.0, 3.0, 4.0)],
         "sigma_source": np.array([0.1]),
         "sigma_target": np.array([0.1]),
         "estimation_mask": np.array([True]),
         "genes": ["g1"],
     }
+    draw = _probe_draw(
+        [np.ones((2, 1)) * value for value in (1.0, 2.0, 3.0)],
+        [np.ones((2, 1)) * value for value in (2.0, 3.0, 4.0)],
+    )
     result = _bootstrap_probe(
-        data,
+        _NoRealArrays(data, source_arrays=object(), target_arrays=object()),
+        draw,
         pd.DataFrame(rows),
         pd.DataFrame(
             [
@@ -1888,3 +1922,304 @@ def test_bootstrap_timing_probe_runs_the_hierarchical_resample_path() -> None:
         n_boot=2,
     )
     assert result.n_boot == 2
+
+
+_FR6_DESIGN = {
+    "anchors": [
+        {"unit_id": "u1", "clade": "ABal", "group": "AB", "stage": "15", "batch": "b1"},
+        {"unit_id": "u2", "clade": "ABar", "group": "AB", "stage": "28", "batch": "b2"},
+        {"unit_id": "u3", "clade": "C", "group": "C", "stage": "51", "batch": "b3"},
+    ],
+    "n_source": [2, 2, 2],
+    "n_target": [2, 2, 2],
+    "source_replicates": [["s1", "s2"]] * 3,
+    "target_replicates": [["t1", "t2"]] * 3,
+}
+_FR6_KEYS = {
+    "method",
+    "segment",
+    "scheme",
+    "r_raw",
+    "r_tilde",
+    "r0",
+    "p_star",
+    "out_of_range",
+    "no_p",
+    "d2",
+    "sum_d2",
+    "sum_v",
+    "jackknife_lo",
+    "jackknife_hi",
+    "jackknife_se",
+    "adverse_valid",
+    "deciding",
+    "sufficient",
+    "clearly_insufficient",
+    "category",
+    "reason",
+}
+_FR6_BOOLEANS = (
+    "out_of_range",
+    "no_p",
+    "adverse_valid",
+    "deciding",
+    "sufficient",
+    "clearly_insufficient",
+)
+# Hand deletion values per method: the full value, then s1, s2 (source), t1, t2 (target).
+_FR6_VALUES = {
+    "B0": (2.0, {"s1": 1.8, "s2": 2.4, "t1": 2.1, "t2": 1.9}),
+    "B1": (1.0, {"s1": 0.9, "s2": 1.1, "t1": 1.0, "t2": 1.0}),
+    "B1g": (1.5, {"s1": 1.5, "s2": 1.5, "t1": 1.2, "t2": 1.8}),
+}
+
+
+def _fr6_records(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    inverse: tuple[object, float, bool, float],
+    score: object | None = None,
+    cell: tuple[bool, bool] = (True, True),
+    **kwargs: object,
+) -> list[dict[str, object]]:
+    """Run ``_run_dataset`` on a 3-window design with a fixed inverse and hand scores."""
+
+    def hand_score(
+        draw: object,
+        _design: object,
+        _segment: str,
+        _scheme: str,
+        method: str,
+        *_a: object,
+        **_k: object,
+    ) -> float:
+        full, deleted = _FR6_VALUES[method]
+        return deleted[draw[2]] if isinstance(draw, tuple) else full
+
+    monkeypatch.setattr("lgi.powersim._fit_coordinates", lambda *args: (0.0, 0.0, 0.0))
+    monkeypatch.setattr("lgi.powersim.r0_inverse", lambda *args, **kw: inverse)
+    monkeypatch.setattr(
+        "lgi.powersim.decision_cell",
+        lambda *args, **kw: SimpleNamespace(sufficient=cell[0], adverse_valid=cell[1]),
+    )
+    monkeypatch.setattr("lgi.powersim._score_method", score or hand_score)
+    monkeypatch.setattr(
+        "lgi.powersim._delete_replicate",
+        lambda _draw, _design, side, label: ("deleted", side, label),
+    )
+    draw = simulate(
+        _FR6_DESIGN,
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        np.ones((3, 1)),
+        0.0,
+        0.0,
+        0.0,
+        np.zeros((3, 1)),
+        rng=np.random.default_rng(12),
+    )
+    return _run_dataset(
+        _FR6_DESIGN,
+        draw,
+        np.ones(1),
+        np.ones(1),
+        np.ones(1, dtype=bool),
+        pd.DataFrame(),
+        pd.DataFrame(),
+        "cl",
+        **kwargs,
+    )
+
+
+def _fr6_hand_interval(method: str) -> tuple[float, float, float]:
+    """Compute the delete-1 cluster jackknife of ``_FR6_VALUES`` by explicit arithmetic (§4.4)."""
+    full, deleted = _FR6_VALUES[method]
+    source = [deleted["s1"], deleted["s2"]]
+    target = [deleted["t1"], deleted["t2"]]
+    variance = 0.5 * sum((value - sum(source) / 2) ** 2 for value in source)
+    variance += 0.5 * sum((value - sum(target) / 2) ** 2 for value in target)
+    se = variance**0.5
+    return full - 1.6448536 * se, full + 1.6448536 * se, se
+
+
+def test_run_dataset_writes_one_schema_for_all_four_outcomes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """FR6.1(b)/F2/F3/R2: no p*, no test term, out of range and ordinary share one schema."""
+    point = (0.0, 0.0, 0.0)
+    kwargs = {"schemes": ("LOAO", "LOCO"), "methods": ("B0", "B1"), "with_jackknife": True}
+    no_p = _fr6_records(monkeypatch, inverse=(None, float("nan"), True, float("inf")), **kwargs)
+    no_term = _fr6_records(
+        monkeypatch, inverse=(point, 1.0, False, 0.5), score=lambda *a, **k: float("nan"), **kwargs
+    )
+    out = _fr6_records(monkeypatch, inverse=(point, 2.0, True, 0.5), **kwargs)
+    ordinary = _fr6_records(monkeypatch, inverse=(point, 2.0, False, 0.5), **kwargs)
+    for records in (no_p, no_term, out, ordinary):
+        assert len(records) == 4
+        for record in records:
+            assert set(record) == _FR6_KEYS
+            assert all(type(record[key]) is bool for key in _FR6_BOOLEANS)
+            assert record["deciding"] is (record["method"] == "B1" and record["scheme"] == "LOAO")
+            if not record["deciding"]:
+                assert record["category"] == ""
+            assert np.isnan(record["sum_d2"]) and np.isnan(record["sum_v"])
+
+    def deciding(records: list[dict[str, object]]) -> dict[str, object]:
+        return next(record for record in records if record["deciding"])
+
+    row = deciding(no_p)
+    assert (row["category"], row["reason"]) == ("held_for_author", "no_lattice_point")
+    assert row["no_p"] and row["out_of_range"] and not row["adverse_valid"]
+    assert np.isnan(row["r_tilde"]) and np.isnan(row["r0"]) and np.isnan(row["jackknife_lo"])
+    assert all(record["reason"] == "no_lattice_point" for record in no_p)
+
+    row = deciding(no_term)
+    assert (row["category"], row["reason"]) == ("held_for_author", "no_test_term")
+    assert not row["no_p"] and np.isnan(row["r_tilde"]) and row["r0"] == 1.0
+    assert np.isnan(row["jackknife_hi"]) and not row["adverse_valid"]
+
+    row = deciding(out)
+    assert (row["category"], row["reason"]) == ("held_for_author", "out_of_range")
+    assert row["r_tilde"] == 1.0 and row["r_raw"] == 2.0 and row["out_of_range"]
+    assert np.isnan(row["jackknife_lo"]) and not row["sufficient"]
+    assert all(record["reason"] == "out_of_range" for record in out)
+
+    row = deciding(ordinary)
+    lo, hi, se = _fr6_hand_interval("B1")
+    assert row["jackknife_lo"] == pytest.approx(lo) and row["jackknife_hi"] == pytest.approx(hi)
+    assert row["jackknife_se"] == pytest.approx(se) and row["reason"] == ""
+    assert row["category"] == "Plan A is sufficient" and row["sufficient"]
+
+    # One frame of all four outcomes must be writable: every boolean column stays boolean.
+    from lgi.tables import write_tsv
+
+    frame = pd.DataFrame([deciding(no_p), deciding(no_term), deciding(out), deciding(ordinary)])
+    frame["p_star"] = frame["p_star"].astype(str)
+    write_tsv(frame, tmp_path / "records.tsv")
+
+
+def test_run_dataset_jackknifes_every_method_and_categorizes_b1_loao_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR6.1(b)/F4, §4.4 and §4.5: intervals for B0 and B1g; a category only on B1 LOAO."""
+    records = _fr6_records(
+        monkeypatch,
+        inverse=((0.0, 0.0, 0.0), 1.0, False, 0.5),
+        schemes=("LOAO", "LOCO"),
+        methods=("B0", "B1", "B1g"),
+        with_jackknife=True,
+    )
+    assert [record["deciding"] for record in records] == [False, False, True, False, False, False]
+    for record in records:
+        lo, hi, se = _fr6_hand_interval(str(record["method"]))
+        assert record["jackknife_lo"] == pytest.approx(lo)
+        assert record["jackknife_hi"] == pytest.approx(hi)
+        assert record["jackknife_se"] == pytest.approx(se)
+        if not record["deciding"]:
+            assert record["category"] == "" and not record["sufficient"]
+    # B0's hand numbers: variance 0.5 * 0.18 + 0.5 * 0.02 = 0.10.
+    assert records[0]["jackknife_se"] == pytest.approx(0.1**0.5)
+    without = _fr6_records(
+        monkeypatch, inverse=((0.0, 0.0, 0.0), 1.0, False, 0.5), schemes=("LOAO",), methods=("B1",)
+    )
+    assert np.isnan(without[0]["jackknife_lo"])
+    assert without[0]["category"] == "Insufficient evidence"
+
+
+def test_run_dataset_out_of_range_jackknife_is_opt_in_and_never_decides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FR6.1(b)/D30 = A2: the driver may ask for the interval out of range; it stays held."""
+    kwargs = {"schemes": ("LOAO",), "methods": ("B1",), "with_jackknife": True}
+    inverse = ((0.0, 0.0, 0.0), 1.0, True, 0.5)
+    default = _fr6_records(monkeypatch, inverse=inverse, **kwargs)
+    asked = _fr6_records(monkeypatch, inverse=inverse, jackknife_when_out_of_range=True, **kwargs)
+    lo, hi, _ = _fr6_hand_interval("B1")
+    assert np.isnan(default[0]["jackknife_lo"])
+    assert asked[0]["jackknife_lo"] == pytest.approx(lo) and asked[0][
+        "jackknife_hi"
+    ] == pytest.approx(hi)
+    for record in (default[0], asked[0]):
+        assert (record["category"], record["reason"]) == ("held_for_author", "out_of_range")
+        assert not record["sufficient"] and not record["clearly_insufficient"]
+
+
+def test_run_scenario_reports_the_held_share_with_its_bounds() -> None:
+    """FR6.1(c)/F7, §5.3: envelope exits and no-p* count; the three rates are unchanged."""
+    from scipy.stats import beta
+
+    records = [
+        {"sufficient": False, "clearly_insufficient": False, "r_tilde": 3.0, "out_of_range": True},
+        {"sufficient": False, "clearly_insufficient": False, "r_tilde": np.nan, "no_p": True},
+        {"sufficient": True, "clearly_insufficient": False, "r_tilde": 1.0, "out_of_range": False},
+        {"sufficient": False, "clearly_insufficient": False, "r_tilde": 1.2, "no_p": False},
+    ]
+    row = run_scenario(records, scenario="null", segment="cl").iloc[0]
+    assert row["n"] == 4 and row["n_no_p"] == 1 and row["n_out_of_range"] == 2
+    assert row["out_of_range_share"] == pytest.approx(0.5)
+    # One-sided Clopper–Pearson bounds at CP_LEVEL = 0.95 for 2 of 4.
+    assert row["out_of_range_lower"] == pytest.approx(beta.ppf(0.05, 2, 3))
+    assert row["out_of_range_upper"] == pytest.approx(beta.ppf(0.95, 3, 2))
+    assert row["p_sufficient"] == pytest.approx(0.25)
+    assert row["p_insufficient_evidence"] == pytest.approx(0.75)
+    assert row["p_clearly_insufficient"] == pytest.approx(0.0)
+
+
+def test_reported_group_noise_scales_each_window_by_its_own_variance() -> None:
+    """FR6.2/F8, §5.2: one draw per founder group, scaled by each window's own V-bar."""
+    from scripts.prereg0d1 import _group_noise
+
+    variance = np.array([[1.0, 4.0], [4.0, 16.0], [9.0, 1.0]])
+    groups = ["AB", "AB", "C"]
+    xi = _group_noise(variance, groups, rng=np.random.default_rng(5))
+    reference = np.random.default_rng(5)
+    z_ab = reference.normal(0.0, 1.0, size=2)
+    z_c = reference.normal(0.0, 1.0, size=2)
+    np.testing.assert_allclose(xi[0], np.sqrt(variance[0]) * z_ab)
+    np.testing.assert_allclose(xi[1], np.sqrt(variance[1]) * z_ab)
+    np.testing.assert_allclose(xi[2], np.sqrt(variance[2]) * z_c)
+    # The two AB windows share the draw and differ by their own scale (2x here).
+    np.testing.assert_allclose(xi[1], 2.0 * xi[0])
+
+
+def test_bootstrap_null_table_counts_the_computed_datasets() -> None:
+    """FR6.2/T2: coverage is over the computed datasets, and their number is written."""
+    from scripts.prereg0d1 import _bootstrap_null_table
+
+    rows = [
+        {
+            "segment": "cl",
+            "statistic": "R_tilde",
+            "dataset_index": 0,
+            "mean_lo": 0.8,
+            "mean_hi": 1.2,
+            "coverage": 1.0,
+            "discarded": 1,
+            "computed": True,
+        },
+        {
+            "segment": "cl",
+            "statistic": "R_tilde",
+            "dataset_index": 1,
+            "mean_lo": 1.1,
+            "mean_hi": 1.3,
+            "coverage": 0.0,
+            "discarded": 0,
+            "computed": True,
+        },
+        {
+            "segment": "cl",
+            "statistic": "R_tilde",
+            "dataset_index": 2,
+            "mean_lo": np.nan,
+            "mean_hi": np.nan,
+            "coverage": np.nan,
+            "discarded": 5,
+            "computed": False,
+        },
+    ]
+    table = _bootstrap_null_table(rows)
+    row = table.iloc[0]
+    assert (row["n"], row["n_computed"], row["discarded"]) == (3, 2, 6)
+    assert row["coverage"] == pytest.approx(0.5)
+    assert row["mean_lo"] == pytest.approx(0.95)
