@@ -214,7 +214,9 @@ def transfer(
     """
     if query.ndim != 2 or donors.ndim != 2 or query.shape[1] != donors.shape[1]:
         raise DataContractError("transfer needs coordinates of one dimension")
-    if not 1 <= k <= len(donors) or len(donors) != len(donor_expression):
+    if not 1 <= k <= len(donors) or np.ndim(donor_expression) != 2:
+        raise DataContractError("transfer needs at least k donors with expression")
+    if len(donors) != len(donor_expression):
         raise DataContractError("transfer needs at least k donors with expression")
     if query.shape[1] < 1 or len(donor_ids) != len(donors):
         raise DataContractError("transfer needs coordinates and one id per donor")
@@ -437,7 +439,8 @@ def contrast_jackknife(
     Raises
     ------
     DataContractError
-        If a state is transductive, a deletion is missing, or ``m_count`` is below 1.
+        If a state is transductive, a deletion is missing or names no listed cluster, a
+        cluster is listed twice, ``m_count`` is below 1, or ``alpha`` is not in (0, 1).
 
     Notes
     -----
@@ -447,6 +450,8 @@ def contrast_jackknife(
     """
     if m_count < 1:
         raise DataContractError("the frozen benchmark list is empty")
+    if not 0.0 < alpha < 1.0:
+        raise DataContractError("alpha must lie strictly between 0 and 1")
     states = [full, *deletions.values()]
     if any(state.transductive for state in states):
         raise DataContractError("a transductive score cannot enter a contrast")
@@ -455,6 +460,9 @@ def contrast_jackknife(
     clusters = [*source_clusters, *target_clusters]
     if len(set(clusters)) != len(clusters):
         raise DataContractError("a cluster is listed twice or on both sides")
+    unknown = sorted(set(deletions) - set(clusters))
+    if unknown:
+        raise DataContractError(f"benchmark deletions name unknown clusters: {unknown}")
     absent = [cluster for cluster in clusters if cluster not in deletions]
     if absent:
         raise DataContractError(f"benchmark deletions are incomplete: {absent}")

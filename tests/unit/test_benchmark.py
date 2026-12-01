@@ -361,7 +361,7 @@ def test_a_not_computed_state_holds_phase_3() -> None:
     assert phase3_hold([unbounded]) == "benchmark_not_computed:nb"
     with pytest.raises(DataContractError):
         contrast_jackknife("m", _state(1.0), {"s1": _state(0.8)}, ["s1", "s2"], ["t1"], m_count=3)
-    with pytest.raises(DataContractError):
+    with pytest.raises(DataContractError, match="list is empty"):
         contrast_jackknife("m", _state(1.0), deletions, ["s1", "s2"], ["t1", "t2"], m_count=0)
 
 
@@ -482,8 +482,55 @@ def test_review_round_contracts() -> None:
         transfer(np.zeros((1, 1)), np.zeros((2, 1)), np.zeros((2, 1)), np.array(["a", "a", "b"]), 1)
     with pytest.raises(DataContractError):
         contrast_jackknife("m", _state(1.0), {"x": _state(0.5)}, ["x"], ["x"], m_count=1)
-    with pytest.raises(DataContractError):
-        contrast_jackknife("m", _state(1.0), {"x": _state(0.5)}, ["x"], ["y"], m_count=-1)
+    both = {"x": _state(0.5), "y": _state(0.5)}
+    with pytest.raises(DataContractError, match="list is empty"):
+        contrast_jackknife("m", _state(1.0), both, ["x"], ["y"], m_count=-1)
+
+
+def test_fix_round_contracts() -> None:
+    """Check each contract of the confirmation review (2026-11-30), each by its own message."""
+    score = lambda **kw: score_state(  # noqa: E731
+        **(
+            {
+                "source": _source(),
+                "target": _target(),
+                "method": _by_coordinate,
+                "p_prediction": P_PREDICTION,
+                "sigma2_t": SIGMA2,
+                "k_max": 2,
+                "floor": 1,
+                "seed": 1,
+            }
+            | kw
+        )
+    )
+    for bad in (np.nan, np.inf):  # K3: a non-finite weight, not only a negative one
+        source = _source()
+        source.weight[0] = bad
+        with pytest.raises(DataContractError, match="weights must be finite"):
+            score(source=source)
+    target = _target()  # K4: the target cells are checked too
+    target.obs_id[1] = "t1"
+    with pytest.raises(DataContractError, match="^observation ids are not unique"):
+        score(target=target)
+    target = _target()
+    target.weight[0] = -0.5  # the replicate's weights still have a positive sum
+    with pytest.raises(DataContractError, match="weights must be finite"):
+        score(target=target)
+    with pytest.raises(DataContractError, match="coordinates and one id"):  # K2
+        transfer(np.zeros((1, 0)), np.zeros((2, 0)), np.zeros((2, 1)), np.array(["a", "b"]), 1)
+    for expression in (np.zeros(2), np.zeros((2, 1, 1))):  # K9
+        with pytest.raises(DataContractError, match="at least k donors"):
+            transfer(np.zeros((1, 1)), np.zeros((2, 1)), expression, np.array(["a", "b"]), 1)
+    both = {"x": _state(0.5), "y": _state(0.5)}
+    with pytest.raises(DataContractError, match="listed twice"):  # K5: twice on one side
+        contrast_jackknife("m", _state(1.0), both, ["x", "x"], ["y"], m_count=1)
+    for alpha in (0.0, 1.0, 1.5, np.nan):  # K7
+        with pytest.raises(DataContractError, match="alpha"):
+            contrast_jackknife("m", _state(1.0), both, ["x"], ["y"], m_count=3, alpha=alpha)
+    extra = both | {"z": _state(np.nan, "not_computed", "method_failed:X")}
+    with pytest.raises(DataContractError, match="unknown clusters"):  # K8
+        contrast_jackknife("m", _state(1.0), extra, ["x"], ["y"], m_count=1)
 
 
 @pytest.mark.parametrize(
@@ -561,3 +608,6 @@ def test_the_benchmark_row_lists_what_survived_each_state() -> None:
     row = contrast_jackknife("m", full, {"e1": full, "b2": less}, ["e1"], ["b2"], m_count=1)
     assert row.survival == (("full", 2, 4), ("e1", 2, 4), ("b2", 0, 0))
     assert (row.status, row.reason) == ("not_computed", "no_eligible_row")
+    row = contrast_jackknife("m", full, {"e1": full, "b2": full}, ["e1"], ["b2"], m_count=1)
+    assert row.status == "computed"
+    assert row.survival == (("full", 2, 4), ("e1", 2, 4), ("b2", 2, 4))
