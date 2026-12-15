@@ -5788,7 +5788,7 @@ def test_phase1_run_record_intervals_and_deciding_rows_on_the_known_answer_root(
             return []
         return sorted(path.name for path in RUNS_DIR.glob("*") if "phase1" in path.name.lower())
 
-    assert real_phase1_records() == []
+    records_before = real_phase1_records()
     root = _phase1_fixture_root(tmp_path)
     # P25/M30: §7's decile levels come from cl's candidate windows, not the 28-window tier.
     late_configs: list[tuple[object, int]] = []
@@ -5905,7 +5905,7 @@ def test_phase1_run_record_intervals_and_deciding_rows_on_the_known_answer_root(
     for item in record["inputs"]:
         assert item["sha256"] == hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest()
     assert {Path(item["path"]).name for item in record["outputs"]} == _PHASE1_TABLES
-    assert real_phase1_records() == []
+    assert real_phase1_records() == records_before
 
 
 def test_d7_conclusion_takes_the_worse_segment_and_a_hold_outranks_every_category() -> None:
