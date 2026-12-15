@@ -147,13 +147,15 @@ def _hollow_key(label: str) -> Line2D:
 
 def _support_figure(data: pd.DataFrame) -> Figure:
     heights = [max(2, data.loc[data["founder"] == f, "row"].nunique()) for f in FOUNDERS]
-    fig, axes = plt.subplots(
-        len(FOUNDERS),
+    fig, grid = plt.subplots(
+        len(FOUNDERS) + 1,
         2,
         layout="constrained",
-        figsize=(12, max(8, 0.19 * sum(heights))),
-        gridspec_kw={"height_ratios": heights},
+        figsize=(12, max(8, 0.19 * (sum(heights) + 4))),
+        gridspec_kw={"height_ratios": [1.2, *heights]},
     )
+    tier_key_ax, depth_key_ax = grid[0]
+    axes = grid[1:]
     bins = np.arange(0, atlas.ATLAS_T_MAX, atlas.ATLAS_BIN)
     depth_max = max(1, data["min_cells_per_batch"].max())
     tier_map = {tier: i for i, tier in enumerate(TIER_COLORS)}
@@ -198,18 +200,19 @@ def _support_figure(data: pd.DataFrame) -> Figure:
         )
         support_ax.set_title(f"{founder} · Tier and cell count", loc="left")
         if show_key:
-            support_ax.legend(
+            tier_key_ax.axis("off")
+            tier_key_ax.legend(
                 handles=[Patch(facecolor=color, label=tier) for tier, color in TIER_COLORS.items()],
-                loc="lower right",
-                bbox_to_anchor=(1, 1),
-                borderaxespad=0,
+                loc="center",
                 ncols=3,
                 fontsize=8,
+                title="Tier",
+                title_fontsize=8,
             )
             colorbar = fig.colorbar(
                 image,
-                ax=depth_ax,
-                location="top",
+                cax=depth_key_ax,
+                orientation="horizontal",
                 label="Minimum cells per batch (one scale for all panels)",
             )
             colorbar.locator = matplotlib.ticker.MaxNLocator(integer=True)
@@ -460,7 +463,12 @@ def _depth(nodes: pd.DataFrame, scale: pd.DataFrame) -> tuple[Figure, pd.DataFra
         edgecolors="black",
         label="One cell",
     )
-    b.set(xlabel="Median pooled counts", ylabel="Median sum-first − main", title="(b) Sum-first")
+    b.set(
+        xlabel="Median pooled counts (thousands)",
+        ylabel="Median sum-first − main",
+        title="(b) Sum-first",
+    )
+    b.xaxis.set_major_formatter(matplotlib.ticker.FuncFormatter(lambda v, _: f"{v / 1000:g}"))
     b.legend(title="Batch floor")
     c.scatter(data["n_cells"], data["cm_median_diff"], color="#276493")
     c.set(xlabel="Cells per node", ylabel="Median cell-mean − main", title="(c) Cell weighting")
@@ -476,7 +484,9 @@ def _gene(
 ) -> tuple[Figure, pd.DataFrame, str]:
     values = nodes.assign(value=data.X[:, index], se=data.layers["se"][:, index])
     by_id = values.set_index("node_id")
-    fig, axes = plt.subplots(1, len(FOUNDERS), figsize=(14, 3.8), sharey=True, layout="constrained")
+    fig, axes = plt.subplots(
+        1, len(FOUNDERS), figsize=(14, 3.8), sharex=True, sharey=True, layout="constrained"
+    )
     fig.suptitle(gene)
     e_nodes = nodes.loc[nodes["founder"] == "E"]
     if e_nodes.empty:

@@ -7,6 +7,7 @@ import json
 import pathlib
 import sys
 from collections.abc import Callable
+from itertools import combinations
 from pathlib import Path
 
 import anndata
@@ -1361,6 +1362,31 @@ def test_figure_4_table(figure_bundle: tuple[Path, Path, Path]) -> None:
             figures_script.plt.close(fig)
 
 
+def test_figure_4_layout(figure_bundle: tuple[Path, Path, Path]) -> None:
+    """Keep pooled-count tick labels legible at six-digit depths."""
+    from scripts import atlas_v1_scaffold_figures as figures_script
+
+    output, _, _ = figure_bundle
+    nodes = _tsv(output / "nodes.tsv")
+    scale = _tsv(output / "scale_comparison.tsv")
+    scale["median_pooled_counts"] = np.linspace(1, 180_000, len(scale))
+    fig, _ = figures_script._depth(nodes, scale)
+    try:
+        fig.draw_without_rendering()
+        ax = fig.axes[1]
+        lower, upper = ax.get_xlim()
+        tick_bounds = [
+            label.get_window_extent()
+            for label in ax.get_xticklabels()
+            if lower <= label.get_position()[0] <= upper
+        ]
+        assert len(tick_bounds) >= 2
+        assert all(not left.overlaps(right) for left, right in combinations(tick_bounds, 2))
+        assert ax.get_xlabel() == "Median pooled counts (thousands)"
+    finally:
+        figures_script.plt.close(fig)
+
+
 def test_figure_5_table(figure_bundle: tuple[Path, Path, Path]) -> None:
     """Compare every gene table and caption with the staged node data."""
     output, figures, _ = figure_bundle
@@ -1441,7 +1467,7 @@ def _hollow_offsets(axis) -> list[tuple[float, ...]]:
 
 
 def test_figure_5_layout(figure_bundle: tuple[Path, Path, Path]) -> None:
-    """Keep the gene legend within the image and the founder panels equally wide."""
+    """Keep the legend within the image and the founder panels on one time axis."""
     from scripts import atlas_v1_scaffold_figures as figures_script
 
     output, _, _ = figure_bundle
@@ -1463,6 +1489,13 @@ def test_figure_5_layout(figure_bundle: tuple[Path, Path, Path]) -> None:
         assert len(fig.axes) == 5
         widths = [ax.get_position().width for ax in fig.axes]
         np.testing.assert_allclose(widths, max(widths), rtol=0.02, atol=0)
+        first = fig.axes[0]
+        assert all(ax.get_shared_x_axes().joined(first, ax) for ax in fig.axes)
+        start_bins = nodes.groupby("founder")["bin_start"].min()
+        later_founder = start_bins.idxmax()
+        assert start_bins[later_founder] > start_bins[FIGURE_FOUNDERS[0]]
+        later = fig.axes[FIGURE_FOUNDERS.index(later_founder)]
+        assert later.get_xlim() == first.get_xlim()
     finally:
         figures_script.plt.close(fig)
 
@@ -1515,24 +1548,49 @@ def test_figure_artists(figure_bundle: tuple[Path, Path, Path]) -> None:
     fig = figures_script._support_figure(support)
     try:
         fig.draw_without_rendering()
-        first = next(
-            i for i, founder in enumerate(FIGURE_FOUNDERS) if founder in set(nodes["founder"])
-        )
-        ax = fig.axes[2 * first]
-        legend = ax.get_legend()
+        tier_legends = [
+            legend
+            for legend in [*fig.legends, *(ax.get_legend() for ax in fig.axes)]
+            if legend is not None and legend.get_title().get_text() == "Tier"
+        ]
+        assert len(tier_legends) == 1
+        legend = tier_legends[0]
         assert _legend_labels(legend) == {"A", "B", "C"}
-        _assert_inside_figure(fig, legend.get_window_extent())
+        legend_bounds = legend.get_window_extent()
+        _assert_inside_figure(fig, legend_bounds)
 
-        colorbar_axes = [axes for axes in fig.axes if axes.get_label() == "<colorbar>"]
+        colorbar_axes = [
+            ax
+            for ax in fig.axes
+            if ax.get_xlabel() == "Minimum cells per batch (one scale for all panels)"
+        ]
         assert len(colorbar_axes) == 1
         colorbar_ax = colorbar_axes[0]
-        assert colorbar_ax.get_xlabel() == "Minimum cells per batch (one scale for all panels)"
-        bounds = colorbar_ax.get_window_extent()
-        _assert_inside_figure(fig, bounds)
+        colorbar_bounds = colorbar_ax.get_window_extent()
+        _assert_inside_figure(fig, colorbar_bounds)
         assert all(
-            not bounds.overlaps(other.get_window_extent())
-            for other in fig.axes
-            if other is not colorbar_ax
+            not colorbar_bounds.overlaps(ax.get_window_extent())
+            for ax in fig.axes
+            if ax is not colorbar_ax
+        )
+        panel_axes = [ax for ax in fig.axes if ax not in (legend.axes, colorbar_ax)]
+        assert len(panel_axes) == 2 * len(FIGURE_FOUNDERS)
+        assert all(not legend_bounds.overlaps(ax.get_window_extent()) for ax in panel_axes)
+        assert all(
+            not legend_bounds.overlaps(title.get_window_extent())
+            for ax in fig.axes
+            for title in (ax.title, ax._left_title)
+        )
+        # The visible gap ends at each panel title and starts below its key's text.
+        first_support, first_depth = panel_axes[:2]
+        key_bottoms = (legend_bounds.y0, colorbar_ax.get_tightbbox().y0)
+        title_tops = (
+            first_support._left_title.get_window_extent().y1,
+            first_depth.title.get_window_extent().y1,
+        )
+        assert all(
+            0 <= (bottom - top) / fig.dpi < 0.6
+            for bottom, top in zip(key_bottoms, title_tops, strict=True)
         )
         tick_labels = [label.get_text() for label in colorbar_ax.get_xticklabels()]
         assert tick_labels and all(label.isdecimal() for label in tick_labels)
