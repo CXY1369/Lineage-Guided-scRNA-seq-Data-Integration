@@ -39,7 +39,7 @@ def _valid_adata() -> anndata.AnnData:
             "qc_reason": to_categorical_text(["", ""]),
             "test_note": to_categorical_text(["x", "x"]),
         },
-        index=["cell1", "cell2"],
+        index=pd.Index(["cell1", "cell2"], dtype=object),
     )
     var = pd.DataFrame(
         {
@@ -47,7 +47,7 @@ def _valid_adata() -> anndata.AnnData:
             "source_identifier": to_categorical_text(["a", "b"]),
             "biotype": to_categorical_text(["protein", "protein"]),
         },
-        index=["WBGene00000001", "WBGene00000002"],
+        index=pd.Index(["WBGene00000001", "WBGene00000002"], dtype=object),
     )
     return anndata.AnnData(
         X=sp.csr_matrix(np.array([[1, 0], [0, 2]], dtype=np.int32)), obs=obs, var=var
