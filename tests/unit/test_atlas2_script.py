@@ -16,6 +16,7 @@ import h5py
 import numpy as np
 import pandas as pd
 import pytest
+from anndata.io import read_elem, write_elem
 from scipy import sparse
 
 from lgi.atlas import node_tables_equal
@@ -2009,3 +2010,1167 @@ def test_write_stage_keys_library_rows_by_dataset_and_obs_id(
         context["hashes"], context["expected"],
     )  # fmt: skip
     assert (stage / "library_assignment.tsv").is_file()
+
+
+# --- the figure script (part C, spec r5 §6 with erratum r5.1)
+
+FIG_GENES = ("short-d04", "short-gap", "short-nm1")  # both maps; cl map only; no map
+FIG_WBGENE = "WBGene00001004"  # short-d04: filled rows with d == 0 and d != 0 in cl and tc
+# Synthetic: L0012 (label EMS) is put in D so that all five step-1 founder panels hold a node.
+SCAFFOLD_FOUNDER = {"AB": "AB", "Ca": "C", "E": "E", "EMS": "D", "MS": "MS"}
+SCAFFOLD_TIER = ["A", "B", "C", "A", "C", "B", "A", "C", "A", "B", "C", "A", "B", "A"]
+# Synthetic edges. Step 1's edges join nodes of one label set; E0003 (MS -> MSp) does not, so that
+# the fixture has a dotted edge. The figure script checks only ends and founders (r5.1 E2).
+EDGES = [("E0001", "L0002", "L0003", 0), ("E0002", "L0004", "L0005", 0),
+         ("E0003", "L0013", "L0014", 1)]  # fmt: skip
+COLE_STAGES = ["1", "2", "4", "8", "15", "28", "51", "102"]
+TINTORI_STAGES = ["1-cell", "2-cell", "4-cell", "8-cell", "16-cell"]
+RELATION_TYPES_TEXT = ("equal", "contained_in", "contains", "overlaps", "parent_of", "child_of",
+                       "ancestor_of", "descendant_of")  # fmt: skip
+CLADE_ORDER = ("AB", "MS", "C", "D", "E")
+
+
+def _write_scaffold_nodes(path: Path, seed: int) -> None:
+    """Write a step-1-like scaffold node table: 14 nodes, X and layer ``se``, short names."""
+    rng = np.random.default_rng(seed)
+    obs = pd.DataFrame(SCAFFOLD, columns=["node_id", "label_set", "bin_start", "n_cells"])
+    obs["founder"] = [SCAFFOLD_FOUNDER[next(k for k in sorted(SCAFFOLD_FOUNDER, key=len,
+                      reverse=True) if s.startswith(k))] for s in obs["label_set"]]  # fmt: skip
+    obs["tier"] = SCAFFOLD_TIER
+    obs["time_min"] = obs["bin_start"] + 5.0
+    obs["time_median"] = obs["bin_start"] + 20.0
+    obs = obs.set_index(pd.Index(obs.pop("node_id"), dtype=object))
+    for column in ("label_set", "founder", "tier"):
+        obs[column] = obs[column].astype("category")
+    var = _var(LARGE_VAR, "large")
+    var["large_elegans_gene_short_name"] = pd.Categorical([f"short-{g.lower()}" for g in LARGE_VAR])
+    data = anndata.AnnData(
+        X=rng.uniform(0, 3, size=(len(obs), len(var))),
+        obs=obs,
+        var=var,
+        layers={"se": rng.uniform(0.05, 0.3, size=(len(obs), len(var)))},
+    )
+    data.write_h5ad(path)
+
+
+def _write_edges(path: Path) -> None:
+    edges = pd.DataFrame(EDGES, columns=["edge_id", "from_node", "to_node", "bins_skipped"])
+    edges.to_csv(path, sep="\t", index=False)
+
+
+def _relink_step1(paths: dict[str, Path], edges: Path) -> None:
+    """Point the step-1 record at the rewritten scaffold and add the persistence edges."""
+    record = json.loads(paths["scaffold_record"].read_text())
+    for item in record["outputs"]:
+        if item["path"] == str(paths["large_scaffold"]):
+            item["sha256"] = sha256_file(paths["large_scaffold"])
+    record["outputs"].append({"path": str(edges), "sha256": sha256_file(edges)})
+    paths["scaffold_record"].write_text(json.dumps(record))
+
+
+@pytest.fixture(scope="module")
+def figure_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    """Run step 2 on a root with a real scaffold node table, then the figure script."""
+    from scripts import atlas_v1_step2_figures as figures
+
+    tmp = tmp_path_factory.mktemp("figures")
+    paths = build_root(tmp / "data")
+    _write_scaffold_nodes(paths["large_scaffold"], 7)
+    edges = paths["large_scaffold"].parent / "persistence_edges.tsv"
+    _write_edges(edges)
+    _relink_step1(paths, edges)
+    args = _arguments(paths, tmp)
+    step2_record = step2.run_step2(**args)
+    before = {p.name: sha256_file(p) for p in [*args["output_dir"].iterdir(), step2_record]}
+    figures_dir = tmp / "figs"
+    captured: dict[str, object] = {}
+    save = figures._save
+
+    def capture(folder, stem, fig, data, caption):  # noqa: ANN001, ANN202
+        captured[stem] = fig
+        return save(folder, stem, fig, data, caption)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(figures, "GENES", FIG_GENES)
+        patch.setattr(figures, "_save", capture)
+        fig_record = figures.run_figures(args["output_dir"], args["runs_dir"], figures_dir)
+    return {"args": args, "paths": paths, "step2_record": step2_record, "edges": edges,
+            "figures": figures_dir, "record": fig_record, "module": figures,
+            "captured": captured, "before": before}  # fmt: skip
+
+
+def _fig_table(bundle: dict[str, object], stem: str) -> pd.DataFrame:
+    return _table(bundle["figures"] / f"{stem}.data.tsv")
+
+
+def _floats(values: pd.Series) -> np.ndarray:
+    return values.replace("", "nan").astype(float).to_numpy()
+
+
+def _axes(fig: object, gid: str) -> object:
+    found = [ax for ax in fig.axes if ax.get_gid() == gid]
+    assert len(found) == 1, gid
+    return found[0]
+
+
+def _marks(ax: object, prefix: str) -> list[tuple[float, float, bool, list]]:
+    """(x, y, hollow, error segments) of every errorbar point whose label starts with prefix."""
+    marks = []
+    for container in ax.containers:
+        label = container.get_label() or ""
+        if not label.startswith(prefix):
+            continue
+        line, _, bars = container.lines
+        hollow = line.get_markerfacecolor() == "none"
+        segments = (
+            [s for s in bars[0].get_segments() if len(s) == 2 and np.isfinite(s).all()]
+            if bars
+            else []
+        )
+        for x, y in zip(line.get_xdata(), line.get_ydata(), strict=True):
+            mine = [s for s in segments if np.isclose(s[0][0], x) and np.isclose(
+                (s[0][1] + s[1][1]) / 2, y)]  # fmt: skip
+            marks.append((float(x), float(y), hollow, mine))
+    return marks
+
+
+def _lines(ax: object, prefix: str) -> dict[str, object]:
+    return {line.get_gid(): line for line in ax.lines if (line.get_gid() or "").startswith(prefix)}
+
+
+def test_figure_files(figure_bundle: dict[str, object]) -> None:
+    """Every figure has a PNG at 200 dpi, a caption and a data table; the record holds all."""
+    module, figures, record_path = (figure_bundle[k] for k in ("module", "figures", "record"))
+    stems = ["fig1_support", "fig2_relations", *(f"fig3_{g}" for g in FIG_GENES)]
+    assert {p.name for p in figures.iterdir()} == {
+        f"{s}.{ext}" for s in stems for ext in ("png", "caption.txt", "data.tsv")
+    }
+    record = json.loads(record_path.read_text())
+    assert record_path.name.endswith("_atlas_v1_step2_figures.json")
+    assert record["script"] == "atlas_v1_step2_figures"
+    import matplotlib
+
+    assert record["parameters"] == {
+        "matplotlib": matplotlib.__version__,
+        "dpi": 200,
+        "genes": list(FIG_GENES),
+        "one_cell_position": "2-cell window lower bound minus the 2-cell window width",
+        "figure_3a": "five step-1 founder panels with persistence edges (spec r5.1 E1)",
+        "cole_source": COLE_SOURCE,
+    }
+    outputs = {Path(i["path"]).name: i["sha256"] for i in record["outputs"]}
+    assert outputs == {p.name: sha256_file(p) for p in figures.iterdir()}
+    inputs = {Path(i["path"]).name: i["sha256"] for i in record["inputs"]}
+    out_dir, paths = figure_bundle["args"]["output_dir"], figure_bundle["paths"]
+    assert inputs == {
+        **{name: sha256_file(out_dir / name) for name in OUTPUTS},
+        figure_bundle["step2_record"].name: sha256_file(figure_bundle["step2_record"]),
+        "large_scaffold.h5ad": sha256_file(paths["large_scaffold"]),
+        "nodes.tsv": sha256_file(paths["scaffold_nodes"]),
+        paths["scaffold_record"].name: sha256_file(paths["scaffold_record"]),
+        "persistence_edges.tsv": sha256_file(figure_bundle["edges"]),
+    }
+    from matplotlib.image import imread
+
+    assert imread(figures / "fig1_support.png").shape[0] > 0
+    assert imread(figures / f"fig3_{FIG_GENES[0]}.png").shape[:2] == (1600, 3400)
+    assert imread(figures / "fig2_relations.png").shape[:2] == (1920, 2400)
+    for stem in stems:
+        caption = (figures / f"{stem}.caption.txt").read_text()
+        assert caption.startswith(
+            "Data are from atlas v1 step 2: Cole and Tintori own nodes, with step 1's Large "
+            "scaffold in figure 3(a).\nEach dataset keeps its own clock. Stage windows are on the "
+            "S6 clock, widened by CShaper; no panel puts two clocks on one axis.\n"
+        )
+        assert "Table sorted by" in caption
+    assert module.FIGURE_3A == record["parameters"]["figure_3a"]
+
+
+def test_figure_run_leaves_the_outputs(figure_bundle: dict[str, object]) -> None:
+    """The figure run changes nothing in the step-2 outputs or the step-2 record."""
+    out_dir, record = figure_bundle["args"]["output_dir"], figure_bundle["step2_record"]
+    after = {p.name: sha256_file(p) for p in [*out_dir.iterdir(), record]}
+    assert after == figure_bundle["before"]
+    assert {p.name for p in out_dir.iterdir()} == OUTPUTS
+
+
+COLE_ROWS = ["P0", "AB", "ABa", "ABal", "ABar", "ABala", "ABalp", "ABalaa", "ABalaa|ABalap",
+             "ABalap", "P1", "EMS", "MS", "MSaa", "MSap", "MSpa", "E", "Ca", "Ca|Cp", "P3",
+             "P4", "Z2|Z3"]  # fmt: skip
+TINTORI_ROWS = ["P0", "AB", "ABa", "ABal", "ABar", POOLED, "P1", "EMS", "MS", "E", "Ca|Cp",
+                "P3", "P4"]  # fmt: skip
+
+
+def test_figure_1_table(figure_bundle: dict[str, object]) -> None:
+    """Rows by founder, then depth, then text; fill range, stages and fitted libraries."""
+    support = _fig_table(figure_bundle, "fig1_support")
+    assert len(support) == 23 + 13
+    for dataset, rows, stages, fixture in (("cole", COLE_ROWS, COLE_STAGES, COLE_NODES),
+                                           ("tintori", TINTORI_ROWS, TINTORI_STAGES,
+                                            TINTORI_NODES)):  # fmt: skip
+        part = support.loc[support["dataset"] == dataset]
+        order = part.drop_duplicates("row").sort_values("row", key=lambda s: s.astype(int))
+        assert order["label_set"].tolist() == rows
+        assert order["row"].tolist() == [str(i) for i in range(len(rows))]
+        columns = part.drop_duplicates("column").sort_values("column", key=lambda s: s.astype(int))
+        assert columns["stage"].tolist() == stages
+        # every fixture node, by its id: label, stage, row and column from the fixture lists
+        cells = part.set_index("node_id")
+        assert sorted(cells.index) == sorted(node_id for node_id, _, _ in fixture)
+        for node_id, label, stage in fixture:
+            cell = cells.loc[node_id]
+            assert (cell["label_set"], cell["stage"]) == (label, stage), node_id
+            assert int(cell["row"]) == rows.index(label), node_id
+            assert int(cell["column"]) == stages.index(stage), node_id
+    cole = support.loc[support["dataset"] == "cole"].set_index("node_id")
+    assert cole.loc[["C0004", "C0009", "C0019"], "fitted_libraries"].tolist() == ["2", "1", "0"]
+    assert set(cole.loc[cole["in_fill_range"] == "true", "stage"]) == {"15", "28", "51"}
+    tintori = support.loc[support["dataset"] == "tintori"]
+    fitted = tintori.groupby("stage")["fitted_libraries"].agg(lambda s: s.astype(int).sum())
+    assert fitted.to_dict() == {"1-cell": 3, "2-cell": 5, "4-cell": 0, "8-cell": 9, "16-cell": 0}
+    assert set(tintori.loc[tintori["in_fill_range"] == "true", "stage"]) == {
+        "1-cell", "2-cell", "4-cell", "8-cell"
+    }  # fmt: skip
+    nodes = _table(figure_bundle["args"]["output_dir"] / "own_nodes.tsv").set_index("node_id")
+    both = support.set_index("node_id")
+    assert both["tier"].to_dict() == nodes["tier"].to_dict()
+    assert both["n_exact_embryos"].to_dict() == nodes["n_exact_embryos"].to_dict()
+    for dataset, column in (
+        ("cole", "cl_n_fitted_libraries"),
+        ("tintori", "tc_n_fitted_libraries"),
+    ):
+        ids = nodes.index[nodes["dataset"] == dataset]
+        assert _floats(both.loc[ids, "fitted_libraries"]).tolist() == pytest.approx(
+            _floats(nodes.loc[ids, column]).tolist(), nan_ok=True
+        )
+
+
+def test_figure_1_artists(figure_bundle: dict[str, object]) -> None:
+    """Each node's cell has its tier colour and embryo count; the side grid its fitted count."""
+    from matplotlib.colors import to_rgba
+
+    fig = figure_bundle["captured"]["fig1_support"]
+    nodes = _table(figure_bundle["args"]["output_dir"] / "own_nodes.tsv")
+    cell = _fig_table(figure_bundle, "fig1_support").set_index("node_id")
+    fills = {"A": TIER_A, "B": TIER_B, "C": TIER_C, "none": "#ffffff"}
+    for dataset, fitted, fill in (("cole", "cl_n_fitted_libraries", {"15", "28", "51"}),
+                                  ("tintori", "tc_n_fitted_libraries",
+                                   {"1-cell", "2-cell", "4-cell", "8-cell"})):  # fmt: skip
+        cells, side = _axes(fig, f"support_{dataset}"), _axes(fig, f"fitted_{dataset}")
+        rects = {p.get_gid(): p for p in cells.patches}
+        texts = {t.get_gid(): t.get_text() for t in cells.texts}
+        side_texts = {t.get_gid(): t.get_text() for t in side.texts}
+        where = {t.get_gid(): t.get_position() for t in [*cells.texts, *side.texts]}
+        for node in nodes.loc[nodes["dataset"] == dataset].itertuples(index=False):
+            at = (
+                int(cell.loc[node.node_id, "column"]) + 0.5,
+                int(cell.loc[node.node_id, "row"]) + 0.5,
+            )
+            assert where[f"embryos_{node.node_id}"] == at
+            assert where[f"fitted_{node.node_id}"] == at
+            assert rects[f"node_{node.node_id}"].get_facecolor() == to_rgba(fills[node.tier])
+            assert texts[f"embryos_{node.node_id}"] == node.n_exact_embryos
+            value = getattr(node, fitted)
+            assert side_texts[f"fitted_{node.node_id}"] == (
+                "" if value == "" else f"{float(value):g}"
+            )
+        for ax in (cells, side):
+            outlined = {p.get_gid().removeprefix("fill_") for p in ax.patches
+                        if (p.get_gid() or "").startswith("fill_")}  # fmt: skip
+            assert outlined == fill
+
+
+TIER_A, TIER_B, TIER_C = "#225e96", "#67a7c5", "#d2dadd"
+
+
+def _expected_relations(bundle: dict[str, object]) -> pd.DataFrame:
+    """Count each node's relation rows by type, independently of the figure script."""
+    out_dir = bundle["args"]["output_dir"]
+    relations, nodes = _table(out_dir / "relations.tsv"), _table(out_dir / "own_nodes.tsv")
+    rows = []
+    for source, target in (("cole", "large"), ("tintori", "large"), ("tintori", "cole")):
+        mine = relations.loc[(relations["source_dataset"] == source)
+                             & (relations["target_dataset"] == target)]  # fmt: skip
+        for node in nodes.loc[nodes["dataset"] == source].itertuples(index=False):
+            for relation in RELATION_TYPES_TEXT:
+                count = ((mine["source_label_set"] == node.label_set)
+                         & (mine["relation"] == relation)).sum()  # fmt: skip
+                rows.append((f"{source}_{target}", node.stage, node.founder, relation,
+                             node.node_id, int(count)))  # fmt: skip
+    frame = pd.DataFrame(rows, columns=["pair", "stage", "founder", "relation", "node", "n"])
+    return frame.groupby(["pair", "stage", "founder", "relation"]).agg(
+        n_nodes=("node", "nunique"), n_relations=("n", "sum")
+    )
+
+
+def test_figure_2_table(figure_bundle: dict[str, object]) -> None:
+    """Every (pair, stage, founder, type) count; all six flag lines of the caption, exactly."""
+    data = _fig_table(figure_bundle, "fig2_relations")
+    got = data.set_index(["pair", "stage", "founder", "relation"])[["n_nodes", "n_relations"]]
+    expected = _expected_relations(figure_bundle)
+    assert got.astype(int).sort_index().equals(expected.sort_index())
+    nodes = _table(figure_bundle["args"]["output_dir"] / "own_nodes.tsv")
+    order = {s: i for i, s in enumerate([*COLE_STAGES, *TINTORI_STAGES])}
+    lines = []
+    for source, target, suffix in (("cole", "large", "large"), ("tintori", "large", "large"),
+                                   ("tintori", "cole", "cole")):  # fmt: skip
+        for kind in ("intermediate", "no_relation"):
+            chosen = nodes.loc[(nodes["dataset"] == source) & (nodes[f"{kind}_{suffix}"] == "true")]
+            groups = sorted(chosen.groupby("label_set"), key=lambda x: x[0])
+            parts = [f"{label} ({', '.join(sorted(g['stage'], key=order.get))})"
+                     for label, g in groups]  # fmt: skip
+            names = {"cole": "Cole", "tintori": "Tintori", "large": "Large"}
+            lines.append(f"{kind}, {names[source]} → {names[target]}: "
+                         f"{'; '.join(parts) if parts else 'none'}")  # fmt: skip
+    caption = (figure_bundle["figures"] / "fig2_relations.caption.txt").read_text()
+    flagged = [x for x in caption.splitlines() if x.startswith(("intermediate,", "no_relation,"))]
+    assert flagged == lines
+    assert "P4 (28)" in lines[1]
+
+
+def test_figure_2_artists(figure_bundle: dict[str, object]) -> None:
+    """Bar heights and bottoms are the independent counts, stacked in relation-type order."""
+    fig = figure_bundle["captured"]["fig2_relations"]
+    expected = _expected_relations(figure_bundle)["n_relations"]
+    data = _fig_table(figure_bundle, "fig2_relations")
+    for pair in ("cole_large", "tintori_large", "tintori_cole"):
+        ax = _axes(fig, f"relations_{pair}")
+        groups = data.loc[data["pair"] == pair, ["stage", "founder"]].drop_duplicates()
+        bottom = np.zeros(len(groups))
+        containers = {c.get_label(): c for c in ax.containers}
+        assert list(containers) == list(RELATION_TYPES_TEXT)
+        for relation in RELATION_TYPES_TEXT:
+            heights = [expected[(pair, s, f, relation)] for s, f in groups.itertuples(index=False)]
+            bars = containers[relation].patches
+            assert [b.get_height() for b in bars] == heights
+            assert [b.get_y() for b in bars] == bottom.tolist()
+            bottom += heights
+        assert ax.get_ylim() == pytest.approx((0, 1.05 * bottom.max()))
+
+
+def _fig3(bundle: dict[str, object], gene: str) -> tuple[pd.DataFrame, str]:
+    folder = bundle["figures"]
+    return (
+        _table(folder / f"fig3_{gene}.data.tsv"),
+        (folder / f"fig3_{gene}.caption.txt").read_text(),
+    )
+
+
+def test_figure_3_one_cell_position(figure_bundle: dict[str, object]) -> None:
+    """The 1-cell nodes sit at a finite fixed x, with a bar open to the left in (b) and (d)."""
+    table, caption = _fig3(figure_bundle, FIG_GENES[0])
+    for panel, node in (("b", "C0019"), ("d", "T0010")):
+        rows = table.loc[(table["panel"] == panel) & (table["node_id"] == node)]
+        assert not rows.empty
+        assert set(rows["position"]) == {"categorical_1cell"}
+        assert {float(x) for x in rows["x"]} == {15.0 - (35.0 - 15.0)}
+        assert set(rows["x_lo"]) == {""} and set(rows["x_hi"]) == {"20"}
+    assert np.isfinite(table["x"].astype(float)).all()
+    window = table.loc[(table["panel"] == "b") & (table["node_id"] == "C0004")]
+    assert window[["x", "x_lo", "x_hi", "position"]].values.tolist() == [
+        ["80", "65", "95", "window_midpoint"]
+    ]
+    assert "1-cell (window open below)" in caption
+    fig = figure_bundle["captured"][f"fig3_{FIG_GENES[0]}"]
+    for panel, prefix, node, method in (
+        ("b", "b", "C0019", "source"),
+        ("d", "d|b1", "T0010", "b1"),
+        ("d", "d|b1g", "T0010", "b1g"),
+    ):
+        rows = table.loc[(table["panel"] == panel) & (table["method"] == method)
+                         & (table["drawn"] == "true")]  # fmt: skip
+        # Hand-computed from STAGE_WINDOWS. (b): span 172.5 - -5 = 177.5, so half the 1-cell
+        # window (12.5) binds. (d): filled stages end at 70, span 75, so a tenth (7.5) binds.
+        stub = {"b": -17.5, "d": -12.5}[panel]
+        value = float(rows.loc[rows["node_id"] == node, "value"].iloc[0])
+        lines = _lines(_axes(fig, panel), prefix)
+        opened = lines[f"{prefix}|open|{node}"]
+        assert opened.get_marker() == "<" and list(opened.get_xdata()) == [stub]
+        assert list(opened.get_ydata()) == pytest.approx([value], rel=1e-8)
+        window = lines[f"{prefix}|window|{node}"]
+        assert list(window.get_xdata()) == [stub, 20.0]
+        assert list(window.get_ydata()) == pytest.approx([value, value], rel=1e-8)
+        marks = [m for m in _marks(_axes(fig, panel), f"{prefix}|") if m[0] == -5.0]
+        assert len(marks) == 1
+    fig.canvas.draw()
+    for panel in ("b", "d"):
+        ax = _axes(fig, panel)
+        (label,) = [t for t in ax.texts if t.get_gid() == "one_cell_label"]
+        assert label.get_text() == "1-cell (window open below)" and label.xy[0] == -5.0
+        rows = table.loc[(table["panel"] == panel) & (table["drawn"] == "true")
+                         & (table["position"] == "categorical_1cell")]  # fmt: skip
+        box = label.get_window_extent()
+        assert ax.get_window_extent().contains(box.x0, box.y0)
+        assert ax.get_window_extent().contains(box.x1, box.y1)
+        for y in rows["value"].astype(float):
+            assert not box.contains(*ax.transData.transform((-5.0, y)))
+
+
+def test_figure_3_values(figure_bundle: dict[str, object]) -> None:
+    """Every panel's x, value, SE, d and flags are the files' values; captions carry the notes."""
+    out_dir, paths = figure_bundle["args"]["output_dir"], figure_bundle["paths"]
+    table, caption = _fig3(figure_bundle, FIG_GENES[0])
+    for panel, file in (("c", "cole_on_large.h5ad"), ("d", "tintori_on_cole.h5ad")):
+        data = anndata.read_h5ad(out_dir / file)
+        column = list(data.var_names).index(FIG_WBGENE)
+        filled = (data.obs["fill_status"] == "filled").to_numpy()
+        d = data.layers["d"][:, column]
+        for method in ("b1", "b1g"):
+            rows = table.loc[(table["panel"] == panel) & (table["method"] == method)]
+            assert rows["node_id"].tolist() == list(data.obs_names)
+            value = data.layers[method][:, column]
+            np.testing.assert_allclose(_floats(rows["value"]), value, rtol=1e-9)
+            np.testing.assert_allclose(_floats(rows["se"]), data.layers["se_scaled"][:, column],
+                                       rtol=1e-9)  # fmt: skip
+            np.testing.assert_allclose(_floats(rows["d"]), d, rtol=1e-9)
+            assert rows["hollow"].tolist() == [
+                "true" if np.isfinite(x) and x != 0 else "false" for x in d
+            ]
+            assert rows["filled"].tolist() == ["true" if f else "false" for f in filled]
+            drawn = filled & np.isfinite(value)
+            assert rows["drawn"].tolist() == ["true" if f else "false" for f in drawn]
+            zero = rows.loc[(rows["drawn"] == "true").to_numpy() & (_floats(rows["d"]) == 0)]
+            assert len(zero) and set(zero["hollow"]) == {"false"}
+    source = anndata.read_h5ad(out_dir / "cole_nodes.h5ad")
+    column = list(source.var_names).index(FIG_WBGENE)
+    rows = table.loc[table["panel"] == "b"]
+    np.testing.assert_allclose(_floats(rows["value"]), source.X[:, column], rtol=1e-9)
+    np.testing.assert_allclose(_floats(rows["se"]), source.layers["se"][:, column], rtol=1e-9)
+    scaffold = anndata.read_h5ad(paths["large_scaffold"])
+    column = list(scaffold.var_names).index(FIG_WBGENE)
+    rows = table.loc[table["panel"] == "a"]
+    assert rows["node_id"].tolist() == [s[0] for s in SCAFFOLD]
+    tier_c = np.array([t == "C" for t in SCAFFOLD_TIER])
+    np.testing.assert_allclose(_floats(rows["value"]), scaffold.X[:, column], rtol=1e-9)
+    np.testing.assert_allclose(_floats(rows["x"]), [s[2] + 20.0 for s in SCAFFOLD], rtol=1e-9)
+    se = np.where(tier_c, np.nan, scaffold.layers["se"][:, column])
+    np.testing.assert_allclose(_floats(rows["se"]), se, rtol=1e-9)
+    assert rows["hollow"].tolist() == ["true" if c else "false" for c in tier_c]
+    assert f"Panels (b)–(d): {COLE_SOURCE}" in caption
+    assert ("B1 large circles and B1g small squares, at the same x and each at its own value; "
+            "hollow where d ≠ 0. Vertical bars: the source SE in (b), `se_scaled` in (c), (d).\n"
+            ) in caption and "inside" not in caption  # fmt: skip
+    fig = figure_bundle["captured"][f"fig3_{FIG_GENES[0]}"]
+    (legend,) = fig.legends
+    keys = [text.get_text() for text in legend.get_texts()]
+    assert "B1g (smaller square, same x as B1)" in keys
+    (handle,) = [h for h in legend.legend_handles if h.get_label().startswith("B1g")]
+    assert handle.get_marker() == "s"
+    assert (
+        "The label sits at the axis end farther from the 1-cell values; where that end is "
+        "crowded, the y axis is widened on that side. Left of the 1-cell marker, the bar "
+        "extends by the smaller of half the distance from the marker to the window's upper "
+        "bound and a tenth of the panel's x span.\n"
+    ) in caption
+    assert not any("inside" in key for key in keys)
+    assert "carry only the source SE, not the map's uncertainty" in caption
+    assert "Bin convention [start, start + 50), last bin closed." in caption
+    assert "Large's smoothed time is compressed and shifted early" in caption
+    for founder in CLADE_ORDER:
+        members = [(s[0], s[3]) for s, f in zip(SCAFFOLD, _scaffold_founders(), strict=True)
+                   if f == founder]  # fmt: skip
+        ids = {m[0] for m in members}
+        n_edges = sum(e[1] in ids for e in EDGES)
+        assert (f"nodes_{founder}: {len(members)}; cells_{founder}: "
+                f"{sum(m[1] for m in members)}; edges_{founder}: {n_edges}") in caption  # fmt: skip
+    assert "E has 1 label sets and no cell before 55 minutes." in caption
+    assert "Founder-wide panels dilute genes of sub-lineages." in caption
+    assert "\nno map in" not in caption
+    nodes = _table(out_dir / "own_nodes.tsv").set_index("node_id")
+    for row in table.loc[table["panel"] != "a"].itertuples(index=False):
+        node = nodes.loc[row.node_id]
+        lo, hi = float(node["window_lo"]), float(node["window_hi"])
+        if np.isneginf(lo):
+            own = nodes.loc[nodes["dataset"] == node["dataset"]]
+            two = own.loc[own["stage"].isin(["2", "2-cell"])].iloc[0]
+            two_lo, two_hi = float(two["window_lo"]), float(two["window_hi"])
+            assert (float(row.x), row.x_lo) == (two_lo - (two_hi - two_lo), "")
+        else:
+            assert (float(row.x), float(row.x_lo)) == ((lo + hi) / 2, lo)
+        assert float(row.x_hi) == hi
+
+
+def _scaffold_founders() -> list[str]:
+    return [SCAFFOLD_FOUNDER[next(k for k in sorted(SCAFFOLD_FOUNDER, key=len, reverse=True)
+            if s[1].startswith(k))] for s in SCAFFOLD]  # fmt: skip
+
+
+def _same_points(drawn: list[tuple[float, float]], expected: list[tuple[float, float]]) -> None:
+    assert len(drawn) == len(expected)
+    np.testing.assert_allclose(np.array(sorted(drawn)), np.array(sorted(expected)), rtol=1e-8)
+
+
+def test_figure_3_artists(figure_bundle: dict[str, object]) -> None:
+    """Each drawn row is one mark at its x and value, hollow as flagged, with its SE bar."""
+    table, _ = _fig3(figure_bundle, FIG_GENES[0])
+    fig = figure_bundle["captured"][f"fig3_{FIG_GENES[0]}"]
+    for panel, method, prefix in (("b", "source", "b|"), ("c", "b1", "c|b1|"),
+                                  ("c", "b1g", "c|b1g|"), ("d", "b1", "d|b1|"),
+                                  ("d", "b1g", "d|b1g|")):  # fmt: skip
+        rows = table.loc[(table["panel"] == panel) & (table["method"] == method)
+                         & (table["drawn"] == "true")]  # fmt: skip
+        marks = _marks(_axes(fig, panel), prefix)
+        _same_points(
+            [(m[0], m[1]) for m in marks],
+            list(zip(rows["x"].astype(float), rows["value"].astype(float), strict=True)),
+        )
+        for row in rows.itertuples(index=False):
+            (mark,) = [m for m in marks if np.isclose(m[0], float(row.x))
+                       and np.isclose(m[1], float(row.value), rtol=1e-8)]  # fmt: skip
+            assert mark[2] == (row.hollow == "true")
+            se = float(row.se) if row.se else np.nan
+            if np.isfinite(se):
+                assert len(mark[3]) == 1
+                assert mark[3][0][1][1] - mark[3][0][0][1] == pytest.approx(2 * se)
+            else:
+                assert mark[3] == []
+            gid = f"{prefix}window|{row.node_id}"
+            window = _lines(_axes(fig, panel), gid)[gid]
+            assert list(window.get_ydata()) == pytest.approx([float(row.value)] * 2, rel=1e-8)
+            if row.position == "window_midpoint":
+                assert list(window.get_xdata()) == [float(row.x_lo), float(row.x_hi)]
+    for panel in ("c", "d"):
+        b1 = {(m[0], m[1]) for m in _marks(_axes(fig, panel), f"{panel}|b1|")}
+        rows = table.loc[(table["panel"] == panel) & (table["drawn"] == "true")]
+        assert {float(x) for x in rows["x"]} == {m[0] for m in b1} | {
+            m[0] for m in _marks(_axes(fig, panel), f"{panel}|b1g|")
+        }  # fmt: skip
+    window = _lines(_axes(fig, "b"), "b|window|C0004")["b|window|C0004"]
+    assert list(window.get_xdata()) == [65.0, 95.0]
+    for panel in ("c", "d"):
+        style = {}
+        for container in _axes(fig, panel).containers:
+            line = container.lines[0]
+            method = container.get_label().split("|")[1]
+            style.setdefault(method, set()).add((line.get_marker(), line.get_markersize()))
+            assert line.get_alpha() == 0.8
+        ((b1_marker, b1_size),), ((b1g_marker, b1g_size),) = style["b1"], style["b1g"]
+        assert (b1_marker, b1g_marker) == ("o", "s") and b1g_size < b1_size
+    top = sorted((ax for ax in fig.axes if (ax.get_gid() or "").startswith("a|")),
+                 key=lambda ax: ax.get_position().x0)  # fmt: skip
+    assert [ax.get_gid() for ax in top] == [f"a|{f}" for f in CLADE_ORDER]
+    for ax in top[1:]:
+        assert ax.get_shared_x_axes().joined(ax, top[0])
+        assert ax.get_shared_y_axes().joined(ax, top[0])
+    from matplotlib.colors import to_rgba
+
+    from scripts.atlas_v1_scaffold_figures import FOUNDER_COLORS as STEP1_COLORS
+
+    colours = {**STEP1_COLORS, **dict.fromkeys(("P0", "P1", "EMS", "P2", "P3", "P4", "Z2/Z3"),
+                                               "0.35")}  # fmt: skip
+    for ax in fig.axes:
+        for container in ax.containers:
+            founder, kind = container.get_label().split("|")[-2:]
+            line, want = container.lines[0], to_rgba(colours[founder])
+            assert to_rgba(line.get_color()) == want
+            assert to_rgba(line.get_markeredgecolor()) == want
+            if kind == "solid":
+                assert to_rgba(line.get_markerfacecolor()) == want
+            else:
+                assert line.get_markerfacecolor() == "none"
+    row_b = [_axes(fig, p).get_position() for p in ("b", "c", "d")]
+    assert [p.x0 for p in row_b] == sorted(p.x0 for p in row_b)
+    assert all(p.y1 < top[0].get_position().y0 for p in row_b)
+    founders = dict(zip([s[0] for s in SCAFFOLD], _scaffold_founders(), strict=True))
+    rows = table.loc[table["panel"] == "a"].set_index("node_id")
+    for founder in CLADE_ORDER:
+        ax = _axes(fig, f"a|{founder}")
+        mine = [i for i, f in founders.items() if f == founder]
+        marks = _marks(ax, "a|")
+        _same_points(
+            [(m[0], m[1]) for m in marks],
+            [(float(rows.loc[i, "x"]), float(rows.loc[i, "value"])) for i in mine],
+        )
+        for i in mine:
+            mark = next(m for m in marks if np.isclose(m[0], float(rows.loc[i, "x"]))
+                        and np.isclose(m[1], float(rows.loc[i, "value"])))  # fmt: skip
+            assert mark[2] == (rows.loc[i, "hollow"] == "true")
+            if rows.loc[i, "se"] == "":
+                assert mark[3] == []
+            else:
+                assert len(mark[3]) == 1
+                value, se = float(rows.loc[i, "value"]), float(rows.loc[i, "se"])
+                ends = sorted([mark[3][0][0][1], mark[3][0][1][1]])
+                assert ends == pytest.approx([value - se, value + se])
+        first = _lines(ax, "first_bin|")[f"first_bin|{founder}"]
+        assert set(first.get_xdata()) == {min(s[2] for s in SCAFFOLD if s[0] in mine)}
+        assert first.get_linestyle() == "--"
+        edges = _lines(ax, "edge|")
+        assert set(edges) == {f"edge|{e[0]}" for e in EDGES if e[1] in mine}
+        for edge in EDGES:
+            if edge[1] in mine:
+                line = edges[f"edge|{edge[0]}"]
+                assert line.get_linestyle() == (":" if edge[3] else "-")
+                assert list(line.get_xdata()) == [float(rows.loc[edge[1], "x"]),
+                                                  float(rows.loc[edge[2], "x"])]  # fmt: skip
+                assert list(line.get_ydata()) == pytest.approx(
+                    [float(rows.loc[edge[1], "value"]), float(rows.loc[edge[2], "value"])], rel=1e-8
+                )
+
+
+def test_figure_3a_caption(figure_bundle: dict[str, object]) -> None:
+    """Panel (a)'s caption: E's label sets and earliest cell; an empty founder says so."""
+    import matplotlib.pyplot as plt
+
+    module = figure_bundle["module"]
+    obs = pd.DataFrame(
+        {"founder": ["E", "E", "E", "AB"], "label_set": ["E", "Ea", "Ea", "AB"],
+         "tier": ["A", "B", "C", "A"], "bin_start": [50.0, 100.0, 150.0, 0.0],
+         "time_min": [60.0, 105.0, 151.0, 2.0], "time_median": [70.0, 120.0, 160.0, 20.0],
+         "n_cells": [3, 4, 5, 9]},
+        index=pd.Index(["N1", "N2", "N3", "N4"], dtype=object),
+    )  # fmt: skip
+    var = pd.DataFrame({"n": [1]}, index=pd.Index(["W1"], dtype=object))
+    data = anndata.AnnData(np.ones((4, 1)), obs=obs, var=var, layers={"se": np.full((4, 1), 0.1)})
+    edges = pd.DataFrame({"edge_id": ["E1", "E2"], "from_node": ["N1", "N2"],
+                          "to_node": ["N2", "N3"], "bins_skipped": [0, 0]})  # fmt: skip
+    fig, axes = plt.subplots(1, 5)
+    try:
+        table, caption = module._panel_a(list(axes), data, edges, 0)
+    finally:
+        plt.close(fig)
+    assert caption.startswith("E has 2 label sets and no cell before 60 minutes. ")
+    assert "nodes_E: 3; cells_E: 12; edges_E: 2\n" in caption
+    assert "nodes_MS: 0; cells_MS: 0; edges_MS: 0\n" in caption
+    assert [t.get_text() for t in axes[1].texts] == ["no node"]
+    assert table["node_id"].tolist() == ["N1", "N2", "N3", "N4"]
+
+
+def test_figure_3_unfilled_not_drawn(figure_bundle: dict[str, object]) -> None:
+    """A finite value in an unfilled row stays undrawn (step 2 writes NaN there; check 3.empty)."""
+    import matplotlib.pyplot as plt
+
+    module, out_dir = figure_bundle["module"], figure_bundle["args"]["output_dir"]
+    paths = figure_bundle["paths"]
+    scaffold = anndata.read_h5ad(paths["large_scaffold"])
+    edges = _table(figure_bundle["edges"]).astype({"bins_skipped": int})
+    nodes = _table(out_dir / "own_nodes.tsv")
+    sources = {d: anndata.read_h5ad(out_dir / f"{d}_nodes.h5ad") for d in ("cole", "tintori")}
+    files = {"cl": "cole_on_large.h5ad", "tc": "tintori_on_cole.h5ad"}
+    corrected = {s: anndata.read_h5ad(out_dir / f) for s, f in files.items()}
+    data = corrected["cl"]
+    row = int(np.flatnonzero(data.obs["fill_status"].astype(str) != "filled")[0])
+    column = list(data.var_names).index(FIG_WBGENE)
+    for layer in ("b1", "b1g"):
+        data.layers[layer][row, column] = 1.0
+    positions = {d: module._positions(nodes, d) for d in ("cole", "tintori")}
+    fig, table, _ = module._gene(FIG_GENES[0], FIG_WBGENE, scaffold, edges, nodes, sources,
+                                 corrected, positions)  # fmt: skip
+    try:
+        rows = table.loc[(table["panel"] == "c") & (table["node_id"] == data.obs_names[row])]
+        assert rows["drawn"].tolist() == [False, False]
+        assert not _lines(_axes(fig, "c"), "c|b1|window|" + data.obs_names[row])
+        drawn = table.loc[(table["panel"] == "c") & table["drawn"]]
+        assert len(_marks(_axes(fig, "c"), "c|")) == len(drawn)
+    finally:
+        plt.close(fig)
+
+
+def test_figure_3_one_cell_label_side(
+    figure_bundle: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 1-cell label takes the axis end farther from the 1-cell values of B1 and B1g both."""
+    import matplotlib.pyplot as plt
+
+    module, out_dir = figure_bundle["module"], figure_bundle["args"]["output_dir"]
+    scaffold = anndata.read_h5ad(figure_bundle["paths"]["large_scaffold"])
+    edges = _table(figure_bundle["edges"]).astype({"bins_skipped": int})
+    nodes = _table(out_dir / "own_nodes.tsv")
+    sources = {d: anndata.read_h5ad(out_dir / f"{d}_nodes.h5ad") for d in ("cole", "tintori")}
+    files = {"cl": "cole_on_large.h5ad", "tc": "tintori_on_cole.h5ad"}
+    positions = {d: module._positions(nodes, d) for d in ("cole", "tintori")}
+    limits = {}  # axes -> (limits before the label, limits after it)
+    tick = module._one_cell_tick
+
+    def recorded(ax, points):
+        before = ax.get_ylim()
+        tick(ax, points)
+        limits[ax] = (before, ax.get_ylim())
+
+    monkeypatch.setattr(module, "_one_cell_tick", recorded)
+    data = anndata.read_h5ad(out_dir / files["tc"])
+    row = list(data.obs_names).index("T0010")
+    column = list(data.var_names).index(FIG_WBGENE)
+    filled = (data.obs["fill_status"].astype(str) == "filled").to_numpy()
+    values = data.layers["b1"][filled, column]
+    low, high = float(np.nanmin(values)), float(np.nanmax(values))
+    width = high - low
+    # Panel (d) as drawn from the fixture: its limits before the label is placed.
+    fig, _, _ = module._gene(FIG_GENES[0], FIG_WBGENE, scaffold, edges, nodes, sources,
+                             {"cl": anndata.read_h5ad(out_dir / files["cl"]), "tc": data},
+                             positions)  # fmt: skip
+    base_low, base_high = limits[_axes(fig, "d")][0]
+    plt.close(fig)
+    calm = (base_low + 0.25 * (base_high - base_low), base_low + 0.35 * (base_high - base_low))
+    # (B1, B1g) at the 1-cell row, and the end the label must take. The first case sits low
+    # inside the panel: the top keeps about 65% of the axis free, so no limit may change.
+    cases = [(calm, 1),
+             ((low - 5 * width, low - 5 * width), 1), ((high + 5 * width, high + 5 * width), 0),
+             ((low + width / 2, high + 10 * width), 0), ((high + 10 * width, low + width / 2), 0),
+             # far outside the data, so they set the limits; the freer end keeps about a
+             # quarter of the axis, too little for the label unless the axis is widened
+             ((high - 25 * width, high - 100 * width), 1),
+             ((low + 25 * width, low + 100 * width), 0),
+             ((low - 10 * width, high + 10 * width), None),
+             ((high + 10 * width, low - 10 * width), None)]  # fmt: skip
+    for (b1, b1g), end in cases:
+        changed = data.copy()
+        changed.layers["b1"][row, column] = b1
+        changed.layers["b1g"][row, column] = b1g
+        corrected = {"cl": anndata.read_h5ad(out_dir / files["cl"]), "tc": changed}
+        fig, _, _ = module._gene(FIG_GENES[0], FIG_WBGENE, scaffold, edges, nodes, sources,
+                                 corrected, positions)  # fmt: skip
+        try:
+            ax = _axes(fig, "d")
+            (label,) = [t for t in ax.texts if t.get_gid() == "one_cell_label"]
+            if end is not None:
+                assert label.xy[1] == end
+            fig.canvas.draw()
+            box, frame = label.get_window_extent(), ax.get_window_extent()
+            assert frame.contains(box.x0, box.y0) and frame.contains(box.x1, box.y1)
+            for value in (b1, b1g):
+                assert not box.contains(*ax.transData.transform((label.xy[0], value)))
+            before, after = limits[ax]
+            if (b1, b1g) == calm:
+                assert before == (base_low, base_high)  # the case did not move the limits
+                assert after == before
+            assert after[0] <= before[0] and after[1] >= before[1]  # never pulled inward
+            side = int(label.xy[1])  # the end the label took
+            assert after[1 - side] == before[1 - side]  # the end away from the label stays
+            (xlo, xhi), (ylo, yhi) = ax.get_xlim(), ax.get_ylim()
+            for line in ax.lines:  # every drawn point stays inside the plot, in x and in y
+                xs = np.asarray(line.get_xdata(), dtype=float)
+                ys = np.asarray(line.get_ydata(), dtype=float)
+                keep = np.isfinite(xs) & np.isfinite(ys)
+                assert ((xs >= xlo) & (xs <= xhi))[keep].all(), line.get_gid()
+                assert ((ys >= ylo) & (ys <= yhi))[keep].all(), line.get_gid()
+        finally:
+            plt.close(fig)
+
+
+def test_figure_3_no_map(figure_bundle: dict[str, object]) -> None:
+    """A gene without a map in a segment gets the words on the panel, and no rows for it."""
+    table, caption = _fig3(figure_bundle, "short-gap")
+    assert "no map in `tc`." in caption and "no map in `cl`." not in caption
+    assert set(table["panel"]) == {"a", "b", "c"}
+    fig = figure_bundle["captured"]["fig3_short-gap"]
+    assert [t.get_text() for t in _axes(fig, "d").texts if t.get_gid() == "no_map"] == [
+        "no map in `tc`"
+    ]
+    table, caption = _fig3(figure_bundle, "short-nm1")
+    assert "no map in `cl`." in caption and "no map in `tc`." in caption
+    assert set(table["panel"]) == {"a", "b"}
+    fig = figure_bundle["captured"]["fig3_short-nm1"]
+    for panel, segment in (("c", "cl"), ("d", "tc")):
+        texts = [t.get_text() for t in _axes(fig, panel).texts if t.get_gid() == "no_map"]
+        assert texts == [f"no map in `{segment}`"]
+
+
+def _refigure(bundle: dict[str, object], tmp_path: Path, genes: tuple[str, ...] = FIG_GENES,
+              output_dir: Path | None = None, runs_dir: Path | None = None) -> Path:  # fmt: skip
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bundle["module"], "GENES", genes)
+        return bundle["module"].run_figures(
+            output_dir or bundle["args"]["output_dir"],
+            runs_dir or bundle["args"]["runs_dir"],
+            tmp_path / "figs",
+        )
+
+
+def test_figure_guards(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """The figure run refuses an existing folder, a missing gene and a changed step-1 record."""
+    (tmp_path / "figs").mkdir()
+    with pytest.raises(DataContractError, match="^figures folder exists"):
+        _refigure(figure_bundle, tmp_path)
+    (tmp_path / "figs").rmdir()
+    with pytest.raises(DataContractError, match="^gene name not found: short-absent"):
+        _refigure(figure_bundle, tmp_path, ("short-absent",))
+    assert not (tmp_path / "figs").exists()
+    step1 = figure_bundle["paths"]["scaffold_record"]
+    text = step1.read_text()
+    try:
+        step1.write_text(text.replace(str(figure_bundle["paths"]["large_scaffold"]), "elsewhere"))
+        with pytest.raises(DataContractError, match="^step-1 record hash mismatch"):
+            _refigure(figure_bundle, tmp_path)
+    finally:
+        step1.write_text(text)
+
+
+def _runs_with(bundle: dict[str, object], tmp_path: Path, *records: dict) -> Path:
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    for index, record in enumerate(records):
+        (runs / f"2026121{index}T000000Z_atlas_v1_step2.json").write_text(json.dumps(record))
+    return runs
+
+
+def test_figure_record_lookup(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """The step-2 record is found by its outputs; any changed output stops the figure run."""
+    module, args = figure_bundle["module"], figure_bundle["args"]
+    with pytest.raises(DataContractError, match="^no step-2 run record"):
+        module.run_figures(args["output_dir"], tmp_path / "no-runs", tmp_path / "figs")
+    for name in ("relations.tsv", "library_assignment.tsv"):
+        target = args["output_dir"] / name
+        text = target.read_bytes()
+        try:
+            target.write_bytes(text + b"\n")
+            with pytest.raises(DataContractError, match="^output hash mismatch"):
+                _refigure(figure_bundle, tmp_path)
+        finally:
+            target.write_bytes(text)
+
+
+def test_figure_record_selection(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """Only a parsed record of this script with the 16 outputs once each is selected."""
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    other = copy.deepcopy(record)
+    for item in other["outputs"]:
+        item["path"] = str(tmp_path / "elsewhere" / Path(item["path"]).name)
+    runs = _runs_with(figure_bundle, tmp_path, record, other)
+    _refigure(figure_bundle, tmp_path, runs_dir=runs)
+    shutil.rmtree(tmp_path / "figs")
+    (runs / "20261219T000000Z_atlas_v1_step2.json").write_text("{")
+    with pytest.raises(DataContractError, match="^run record does not parse: .*20261219T"):
+        _refigure(figure_bundle, tmp_path, runs_dir=runs)
+    for bad in ([{"sha256": "0" * 64}], "x", [["a", "b"]], None):
+        changed = copy.deepcopy(record)
+        changed["outputs"] = bad
+        if bad is None:
+            del changed["outputs"]
+        shutil.rmtree(tmp_path / "runs")
+        runs = _runs_with(figure_bundle, tmp_path, changed)
+        with pytest.raises(DataContractError, match="^run record has a malformed outputs list"):
+            _refigure(figure_bundle, tmp_path, runs_dir=runs)
+    missing = copy.deepcopy(record)
+    del missing["inputs"]
+    shutil.rmtree(tmp_path / "runs")
+    runs = _runs_with(figure_bundle, tmp_path, missing)
+    message = r"^run record has a malformed inputs list: .*_atlas_v1_step2\.json"
+    with pytest.raises(DataContractError, match=message):
+        _refigure(figure_bundle, tmp_path, runs_dir=runs)
+    for change in (lambda r: r.update(script="atlas_v1_scaffold"),
+                   lambda r: r["outputs"].append(dict(r["outputs"][0]))):  # fmt: skip
+        changed = copy.deepcopy(record)
+        change(changed)
+        shutil.rmtree(tmp_path / "runs")
+        runs = _runs_with(figure_bundle, tmp_path, changed)
+        with pytest.raises(DataContractError, match="^no step-2 run record"):
+            _refigure(figure_bundle, tmp_path, runs_dir=runs)
+
+
+def test_figure_no_partial_output(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """A bad window bound stops the run before the figure folder is made."""
+    out = tmp_path / "out"
+    shutil.copytree(figure_bundle["args"]["output_dir"], out)
+    nodes = _table(out / "own_nodes.tsv")
+    nodes.loc[nodes["stage"] == "8-cell", "window_hi"] = ""
+    write_tsv(nodes, out / "own_nodes.tsv")
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    for item in record["outputs"]:
+        item["path"] = str(out / Path(item["path"]).name)
+        item["sha256"] = sha256_file(Path(item["path"]))
+    runs = _runs_with(figure_bundle, tmp_path, record)
+    with pytest.raises(DataContractError, match="^tintori: a window bound is missing"):
+        _refigure(figure_bundle, tmp_path, output_dir=out, runs_dir=runs)
+    assert not (tmp_path / "figs").exists()
+
+
+def test_figure_step1_record_link(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """A step-1 record listed under its own name but linked to other bytes' name still passes."""
+    paths = figure_bundle["paths"]
+    store = tmp_path / "store"
+    store.mkdir()
+    target = store / "backing.json"
+    shutil.copy(paths["scaffold_record"], target)
+    linked = tmp_path / "linked" / paths["scaffold_record"].name
+    linked.parent.mkdir()
+    linked.symlink_to(target)
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    for item in record["inputs"]:
+        if Path(item["path"]).name == linked.name:
+            item["path"] = str(linked)
+    runs = _runs_with(figure_bundle, tmp_path, record)
+    _refigure(figure_bundle, tmp_path, runs_dir=runs)
+    assert (tmp_path / "figs" / "fig1_support.png").is_file()
+
+
+def test_figure_output_aliases(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """Two output names on one file stop the run; a linked file is read under its own name."""
+    out = tmp_path / "out"
+    shutil.copytree(figure_bundle["args"]["output_dir"], out)
+    (out / "summary.tsv").unlink()
+    (out / "summary.tsv").symlink_to(out / "map_summary.tsv")
+    with pytest.raises(DataContractError, match="^two step-2 output names resolve to one file"):
+        _refigure(figure_bundle, tmp_path, output_dir=out)
+    (out / "summary.tsv").unlink()
+    store = tmp_path / "store"
+    store.mkdir()
+    shutil.copy(figure_bundle["args"]["output_dir"] / "summary.tsv", store / "s.tsv")
+    (out / "summary.tsv").symlink_to(store / "s.tsv")
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    for item in record["outputs"]:
+        item["path"] = str(out / Path(item["path"]).name)
+    runs = _runs_with(figure_bundle, tmp_path, record)
+    _refigure(figure_bundle, tmp_path, output_dir=out, runs_dir=runs)
+    assert (tmp_path / "figs" / "fig1_support.png").is_file()
+
+
+def test_figure_several_records(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """Two step-2 records naming the same outputs stop the figure run."""
+    module, args = figure_bundle["module"], figure_bundle["args"]
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    source = figure_bundle["step2_record"]
+    shutil.copy(source, runs / source.name)
+    shutil.copy(source, runs / source.name.replace("Z_", "Z0_"))
+    with pytest.raises(DataContractError, match="^several step-2 run records"):
+        module.run_figures(args["output_dir"], runs, tmp_path / "figs")
+
+
+def test_figure_paths(figure_bundle: dict[str, object], tmp_path: Path,
+                      monkeypatch: pytest.MonkeyPatch) -> None:  # fmt: skip
+    """Paths are resolved before they are compared, and the verified files are the ones read."""
+    module, args = figure_bundle["module"], figure_bundle["args"]
+    link = tmp_path / "link"
+    link.symlink_to(args["output_dir"], target_is_directory=True)
+    _refigure(figure_bundle, tmp_path, output_dir=link)
+    shutil.rmtree(tmp_path / "figs")
+    root, other = tmp_path / "root", tmp_path / "other"
+    for base in (root, other):
+        shutil.copytree(args["output_dir"], base / "rel" / "atlas_v1_step2")
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    for item in record["outputs"]:
+        item["path"] = "rel/atlas_v1_step2/" + Path(item["path"]).name
+    runs = _runs_with(figure_bundle, tmp_path, record)
+    monkeypatch.setattr(module, "PROJECT_ROOT", root)
+    monkeypatch.chdir(other)
+    with pytest.raises(DataContractError, match="^no step-2 run record"):
+        _refigure(figure_bundle, tmp_path, output_dir=Path("rel/atlas_v1_step2"), runs_dir=runs)
+    monkeypatch.chdir(root)
+    _refigure(figure_bundle, tmp_path, output_dir=Path("rel/atlas_v1_step2"), runs_dir=runs)
+
+
+def _link_record(bundle: dict[str, object], tmp_path: Path, outputs: list[dict] | None = None,
+                 drop: str | None = None, extra: dict | None = None,
+                 script: str = "atlas_v1_scaffold") -> dict:  # fmt: skip
+    paths = bundle["paths"]
+    scaffold, nodes, edges = paths["large_scaffold"], paths["scaffold_nodes"], bundle["edges"]
+    step1 = tmp_path / "20261215T102914Z_atlas_v1_scaffold.json"
+    if outputs is None:
+        outputs = [{"path": str(p), "sha256": sha256_file(p)} for p in (scaffold, nodes, edges)]
+    step1.write_text(json.dumps({"script": script, "outputs": outputs}))
+    inputs = [{"path": str(p), "sha256": sha256_file(p)} for p in (scaffold, nodes, step1)
+              if p.name != drop]  # fmt: skip
+    return {"inputs": inputs + ([extra] if extra else [])}
+
+
+def test_figure_scaffold_link(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """One scaffold, one nodes table and one step-1 record, each listed once with its hash."""
+    module, paths = figure_bundle["module"], figure_bundle["paths"]
+    scaffold, nodes, edges = (
+        paths["large_scaffold"],
+        paths["scaffold_nodes"],
+        figure_bundle["edges"],
+    )
+    where = tmp_path / "x_atlas_v1_step2.json"
+    good, field = module._scaffold(_link_record(figure_bundle, tmp_path), where)
+    assert field == "sha256_20261215T102914Z_atlas_v1_scaffold"
+    assert {k: v[0] for k, v in good.items()} == {
+        "scaffold": scaffold.resolve(), "nodes": nodes.resolve(),
+        "step1": (tmp_path / "20261215T102914Z_atlas_v1_scaffold.json").resolve(),
+        "edges": edges.resolve(),
+    }  # fmt: skip
+
+    def entry(path: Path, digest: str | None = None) -> dict:
+        return {"path": str(path), "sha256": digest or sha256_file(path)}
+
+    cases = [
+        ({"drop": "large_scaffold.h5ad"}, "^expected one large_scaffold.h5ad among the step-2"),
+        ({"extra": entry(scaffold)}, "^expected one large_scaffold.h5ad among the step-2"),
+        ({"drop": "nodes.tsv"}, "^expected one step-1 nodes.tsv among the step-2"),
+        ({"outputs": [entry(nodes), entry(edges)]}, "^the step-1 run record does not name .*large"),
+        ({"outputs": [entry(scaffold, "0" * 64), entry(nodes), entry(edges)]},
+         "^the step-1 run record does not name .*large"),
+        ({"outputs": [entry(scaffold), entry(scaffold), entry(nodes), entry(edges)]},
+         "^the step-1 run record does not name .*large"),
+        ({"outputs": [entry(scaffold), entry(edges)]},
+         "^the step-1 run record does not name .*nodes"),
+        ({"outputs": [entry(scaffold), entry(nodes)]}, "^expected one persistence_edges.tsv"),
+        ({"outputs": [entry(scaffold), entry(nodes), entry(edges, "0" * 64)]},
+         "^persistence edges hash mismatch"),
+        ({"script": "atlas_v1_step2"}, "^not a step-1 scaffold run record"),
+        ({"outputs": [entry(scaffold), entry(nodes), {"path": str(edges)}]},
+         "^run record has a malformed outputs list: .*_atlas_v1_scaffold.json"),
+        ({"extra": {"path": str(scaffold)}}, "^run record has a malformed inputs list: .*x_atlas"),
+    ]  # fmt: skip
+    for kwargs, message in cases:
+        with pytest.raises(DataContractError, match=message):
+            module._scaffold(_link_record(figure_bundle, tmp_path, **kwargs), where)
+    record = _link_record(figure_bundle, tmp_path)
+    record["inputs"][0]["sha256"] = "0" * 64
+    with pytest.raises(DataContractError, match="^scaffold hash mismatch"):
+        module._scaffold(record, where)
+
+
+def test_figure_uns_link(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """A second consistent scaffold and step-1 record, named in the step-2 record, is refused."""
+    paths = figure_bundle["paths"]
+    alt = tmp_path / "alt"
+    alt.mkdir()
+    scaffold = alt / "large_scaffold.h5ad"
+    _write_scaffold_nodes(scaffold, 8)
+    step1 = json.loads(paths["scaffold_record"].read_text())
+    for item in step1["outputs"]:
+        if Path(item["path"]).name == "large_scaffold.h5ad":
+            item.update(path=str(scaffold), sha256=sha256_file(scaffold))
+    step1_alt = alt / paths["scaffold_record"].name
+    step1_alt.write_text(json.dumps(step1))
+    record = json.loads(figure_bundle["step2_record"].read_text())
+    for item in record["inputs"]:
+        for path in (scaffold, step1_alt):
+            if Path(item["path"]).name == path.name:
+                item.update(path=str(path), sha256=sha256_file(path))
+    runs = _runs_with(figure_bundle, tmp_path, record)
+    with pytest.raises(DataContractError, match=r"uns sha256_large_scaffold does not match"):
+        _refigure(figure_bundle, tmp_path, runs_dir=runs)
+
+
+def test_figure_uns_each_file(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """Each of the six h5ad files must carry the scaffold, nodes and step-1 record hashes."""
+    module, out_dir = figure_bundle["module"], figure_bundle["args"]["output_dir"]
+    step2_record = figure_bundle["step2_record"]
+    step1, field_1 = module._scaffold(json.loads(step2_record.read_text()), step2_record)
+    files = {name: out_dir / name for name in OUTPUTS}
+    module._check_uns(files, step1, field_1)
+    stem = figure_bundle["paths"]["scaffold_record"].stem
+    h5ads = sorted(n for n in OUTPUTS if n.endswith(".h5ad"))
+    assert len(h5ads) == 6
+    for name in h5ads:
+        for field in ("sha256_large_scaffold", "sha256_nodes", f"sha256_{stem}"):
+            changed = tmp_path / name
+            shutil.copy(out_dir / name, changed)
+            with h5py.File(changed, "r+") as handle:
+                atlas = handle["uns/atlas"]
+                assert read_elem(atlas[field]) == sha256_file(
+                    {"sha256_large_scaffold": step1["scaffold"][0],
+                     "sha256_nodes": step1["nodes"][0]}.get(field, step1["step1"][0])
+                )  # fmt: skip
+                del atlas[field]
+                write_elem(atlas, field, "0" * 64)
+            with pytest.raises(DataContractError, match=f"^{name}: uns {field} does not match"):
+                module._check_uns({**files, name: changed}, step1, field_1)
+
+
+def test_figure_scaffold_checks(figure_bundle: dict[str, object]) -> None:
+    """A scaffold founder outside the five clades, or a malformed edge, stops the run."""
+    module = figure_bundle["module"]
+    obs = pd.DataFrame({"founder": pd.Categorical(["AB", "AB", "MS"])},
+                       index=pd.Index(["N1", "N2", "N3"], dtype=object))  # fmt: skip
+    data = anndata.AnnData(np.zeros((3, 1)), obs=obs,
+                           var=pd.DataFrame({"n": [1]},
+                                            index=pd.Index(["W1"], dtype=object)))  # fmt: skip
+    edges = pd.DataFrame({"from_node": ["N1"], "to_node": ["N2"]})
+    module._check_scaffold(data, edges)
+    with pytest.raises(DataContractError, match="^a persistence edge ends outside the scaffold"):
+        module._check_scaffold(data, pd.DataFrame({"from_node": ["N1"], "to_node": ["N9"]}))
+    with pytest.raises(DataContractError, match="^a persistence edge joins two founders"):
+        module._check_scaffold(data, pd.DataFrame({"from_node": ["N1"], "to_node": ["N3"]}))
+    bad = data.copy()
+    bad.obs["founder"] = pd.Categorical(["AB", "AB", "EMS"])
+    with pytest.raises(DataContractError, match=r"^scaffold founder outside .*\['EMS'\]"):
+        module._check_scaffold(bad, edges)
+
+
+def test_figure_scaffold_checks_run(figure_bundle: dict[str, object], tmp_path: Path) -> None:
+    """The figure run checks the scaffold and edges it read before drawing."""
+    module, seen = figure_bundle["module"], []
+
+    def refuse(scaffold: anndata.AnnData, edges: pd.DataFrame) -> None:
+        seen.append((scaffold.n_obs, edges["edge_id"].tolist()))
+        raise DataContractError("refused")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "_check_scaffold", refuse)
+        with pytest.raises(DataContractError, match="^refused"):
+            _refigure(figure_bundle, tmp_path)
+    assert seen == [(len(SCAFFOLD), [e[0] for e in EDGES])]
+    assert not (tmp_path / "figs").exists()
+
+
+def test_figure_imports() -> None:
+    """The figure script imports none of the forbidden modules; it alone imports matplotlib."""
+    forbidden = {"endpoint", "powersim", "benchmark", "benchmark_inputs", "markertest", "u0067"}
+    tree = ast.parse((PROJECT_ROOT / "scripts/atlas_v1_step2_figures.py").read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+            imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+    assert not any(f"lgi.{module}" in imported for module in forbidden)
+    assert "matplotlib" in imported
+
+
+def test_figure_helpers(figure_bundle: dict[str, object]) -> None:
+    """Founders, 1-cell placement, gene lookup and repeated genes each stop on bad input."""
+    module = figure_bundle["module"]
+    with pytest.raises(DataContractError, match=r"^founder outside .*\['XYZ'\]"):
+        module._founder_rank(pd.Series(["AB", "XYZ"]))
+    nodes = _table(figure_bundle["args"]["output_dir"] / "own_nodes.tsv")
+    for dataset, eight in (("cole", "8"), ("tintori", "8-cell")):
+        own = nodes.loc[nodes["dataset"] == dataset]
+        two = "2" if dataset == "cole" else "2-cell"
+        with pytest.raises(DataContractError, match=f"^{dataset} has no 2-cell node"):
+            module._positions(own.loc[own["stage"] != two], dataset)
+        opened = own.copy()
+        opened.loc[opened["stage"] == eight, "window_lo"] = "-inf"
+        with pytest.raises(DataContractError, match=f"^{dataset}: an open window other than"):
+            module._positions(opened, dataset)
+        opened = own.copy()
+        opened.loc[opened["stage"] == eight, "window_hi"] = "inf"
+        with pytest.raises(DataContractError, match=f"^{dataset}: an open window other than"):
+            module._positions(opened, dataset)
+        for bound in ("window_lo", "window_hi"):
+            for stage in (two, eight):
+                missing = own.copy()
+                missing.loc[missing["stage"] == stage, bound] = ""
+                with pytest.raises(DataContractError,
+                                   match=f"^{dataset}: a window bound is missing"):  # fmt: skip
+                    module._positions(missing, dataset)
+            spelled = own.copy()
+            spelled.loc[spelled["stage"] == eight, bound] = "nan"
+            with pytest.raises(DataContractError, match=f"^not a number in column {bound}"):
+                module._positions(spelled, dataset)
+    var = pd.DataFrame({"large_elegans_gene_short_name": ["a", "b", "b"]}, index=["W1", "W2", "W3"])
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(module, "GENES", ("a",))
+        assert module._wbgenes(var) == {"a": "W1"}
+        patch.setattr(module, "GENES", ("b",))
+        with pytest.raises(DataContractError, match="^gene name not unique: b"):
+            module._wbgenes(var)
+        patch.setattr(module, "GENES", ("c",))
+        with pytest.raises(DataContractError, match="^gene name not found: c"):
+            module._wbgenes(var)
+    with pytest.warns(UserWarning, match="Variable names are not unique"):
+        data = anndata.AnnData(
+            np.zeros((1, 3)),
+            obs=pd.DataFrame({"tier": ["A"]}, index=pd.Index(["n1"], dtype=object)),
+            var=pd.DataFrame({"n": [1, 2, 3]}, index=pd.Index(["W1", "W2", "W2"], dtype=object)),
+        )
+    assert module._gene_columns(data, "W1") == 0 and module._gene_columns(data, "W9") is None
+    with pytest.raises(DataContractError, match="^gene repeated in var: W2"):
+        module._gene_columns(data, "W2")
+
+
+def test_figure_record_parse(tmp_path: Path) -> None:
+    """A record that is not a JSON object stops with the file named."""
+    from scripts import atlas_v1_step2_figures as figures
+
+    path = tmp_path / "x_atlas_v1_step2.json"
+    path.write_text("[1]")
+    with pytest.raises(DataContractError, match="^run record is not an object: .*x_atlas"):
+        figures._load_record(path)
+    path.write_bytes(b"\xff\xfe")
+    with pytest.raises(DataContractError, match="^run record does not parse"):
+        figures._load_record(path)
